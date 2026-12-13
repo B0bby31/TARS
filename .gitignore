@@ -1,0 +1,24 @@
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Go build & test artifacts
+bin/
+*.test
+*.out
+coverage.*
+
+# Python / legacy caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Local secrets & runtime scratch
+.env
+.env.*
+oauth-tmp/

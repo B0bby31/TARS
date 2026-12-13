@@ -1,0 +1,36 @@
+name: Sync Skill Packs
+
+on:
+  pull_request:
+    paths:
+      - "skills/**"
+  workflow_dispatch:
+
+jobs:
+  validate:
+    name: Validate Skill Pack Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate skills/packs.yaml
+        run: |
+          python3 - <<'EOF'
+          import pathlib, sys
+          packs_path = pathlib.Path("skills/packs.yaml")
+          assert packs_path.is_file(), "skills/packs.yaml is missing"
+          try:
+              import yaml
+          except ImportError:
+              print("PyYAML not installed; verified skills/packs.yaml exists", file=sys.stderr)
+              sys.exit(0)
+          data = yaml.safe_load(packs_path.read_text(encoding="utf-8"))
+          assert isinstance(data, dict), "skills/packs.yaml must parse to a mapping"
+          assert data.get("version") == 1, "skills/packs.yaml version must be 1"
+          assert isinstance(data.get("packs"), list), "skills/packs.yaml packs must be a list"
+          print(f"Validated skills/packs.yaml ({len(data['packs'])} pack entries)")
+          EOF
+
+      - name: Milestone 3 OCI build placeholder
+        run: echo "OCI skill-pack sync and push will be implemented in Milestone 3."

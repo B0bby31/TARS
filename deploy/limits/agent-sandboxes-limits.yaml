@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: agent-sandboxes-defaults
+  namespace: agent-sandboxes
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "1"
+        memory: 2Gi
+      defaultRequest:
+        cpu: 100m
+        memory: 256Mi
+      max:
+        cpu: "4"
+        memory: 8Gi
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: agent-sandboxes-quota
+  namespace: agent-sandboxes
+spec:
+  hard:
+    pods: "12"
+    requests.cpu: "12"
+    requests.memory: 16Gi
+    limits.cpu: "24"
+    limits.memory: 32Gi

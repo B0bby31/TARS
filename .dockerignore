@@ -1,0 +1,13 @@
+.git/
+.github/
+.DS_Store
+legacy/
+docs/
+deploy/
+README.md
+LICENSE
+*.log
+.venv/
+.pytest_cache/
+__pycache__/
+*.egg-info/

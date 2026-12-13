@@ -1,0 +1,98 @@
+package contract
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+)
+
+func TestContractJSONRoundTrip(t *testing.T) {
+	caps := Capabilities{
+		DisableLocalTools:    true,
+		DisableWebTools:      true,
+		DisableSlashCommands: true,
+		AllowedTools:         []string{"mcp(sandbox/*)"},
+	}
+	if err := caps.Validate(); err != nil {
+		t.Fatalf("Capabilities.Validate failed: %v", err)
+	}
+
+	rawCaps, err := json.Marshal(caps)
+	if err != nil {
+		t.Fatalf("marshal Capabilities: %v", err)
+	}
+	var gotCaps Capabilities
+	if err := json.Unmarshal(rawCaps, &gotCaps); err != nil {
+		t.Fatalf("unmarshal Capabilities: %v", err)
+	}
+	if !reflect.DeepEqual(gotCaps, caps) {
+		t.Fatalf("Capabilities mismatch: got %+v, want %+v", gotCaps, caps)
+	}
+
+	mcpCfg := MCPConfig{
+		MCPServers: map[string]MCPServer{
+			"sandbox": {
+				ServerURL: "http://sandbox-router.agent-sandbox-system.svc.cluster.local:8080/mcp",
+				Headers: map[string]string{
+					"X-Sandbox-ID":        "sandbox-123",
+					"X-Sandbox-Namespace": "agent-sandboxes",
+					"X-Sandbox-Port":      "8000",
+				},
+			},
+		},
+	}
+	if err := mcpCfg.Validate(); err != nil {
+		t.Fatalf("MCPConfig.Validate failed: %v", err)
+	}
+
+	rawMCP, err := json.Marshal(mcpCfg)
+	if err != nil {
+		t.Fatalf("marshal MCPConfig: %v", err)
+	}
+	var gotMCP MCPConfig
+	if err := json.Unmarshal(rawMCP, &gotMCP); err != nil {
+		t.Fatalf("unmarshal MCPConfig: %v", err)
+	}
+	if !reflect.DeepEqual(gotMCP, mcpCfg) {
+		t.Fatalf("MCPConfig mismatch: got %+v, want %+v", gotMCP, mcpCfg)
+	}
+
+	skills := SkillsManifest{
+		Skills: []MountedSkill{
+			{
+				SkillPack:  "core-workflows",
+				SourcePath: "skills/verification-loop",
+				Name:       "verification-loop",
+			},
+		},
+	}
+	rawSkills, err := json.Marshal(skills)
+	if err != nil {
+		t.Fatalf("marshal SkillsManifest: %v", err)
+	}
+	var gotSkills SkillsManifest
+	if err := json.Unmarshal(rawSkills, &gotSkills); err != nil {
+		t.Fatalf("unmarshal SkillsManifest: %v", err)
+	}
+	if !reflect.DeepEqual(gotSkills, skills) {
+		t.Fatalf("SkillsManifest mismatch: got %+v, want %+v", gotSkills, skills)
+	}
+}
+
+func TestContractValidationErrors(t *testing.T) {
+	if err := (Capabilities{AllowedTools: []string{" "}}).Validate(); err == nil {
+		t.Fatal("expected error for blank allowedTools entry")
+	}
+
+	if err := (MCPConfig{}).Validate(); err == nil {
+		t.Fatal("expected error for empty mcpServers")
+	}
+
+	if err := (MCPConfig{
+		MCPServers: map[string]MCPServer{
+			"sandbox": {ServerURL: ""},
+		},
+	}).Validate(); err == nil {
+		t.Fatal("expected error for empty serverUrl")
+	}
+}

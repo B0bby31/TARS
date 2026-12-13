@@ -1,0 +1,89 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/b0bby31/tars/internal/hands"
+)
+
+func main() {
+	cfg, err := hands.LoadConfig(os.Getenv)
+	if err != nil {
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("invalid tars-hands configuration", "error", err)
+		os.Exit(1)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: parseSlogLevel(cfg.LogLevel),
+	}))
+	slog.SetDefault(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := hands.BootstrapWorkspace(ctx, cfg, os.Getenv, nil); err != nil {
+		logger.Error("workspace bootstrap failed", "error", err)
+		os.Exit(1)
+	}
+
+	tools, err := hands.NewTools(cfg)
+	if err != nil {
+		logger.Error("initialize workspace tools failed", "error", err)
+		os.Exit(1)
+	}
+
+	addr := net.JoinHostPort(cfg.MCPHost, strconv.Itoa(cfg.MCPPort))
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           hands.NewHTTPHandler(cfg, tools),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("tars-hands starting", "addr", addr, "mcp_path", cfg.MCPPath)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			logger.Error("tars-hands server failed", "error", err)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		logger.Info("tars-hands shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("tars-hands shutdown failed", "error", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func parseSlogLevel(level string) slog.Level {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "DEBUG":
+		return slog.LevelDebug
+	case "WARN", "WARNING":
+		return slog.LevelWarn
+	case "ERROR":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}

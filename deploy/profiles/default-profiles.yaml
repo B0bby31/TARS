@@ -1,0 +1,160 @@
+apiVersion: tars.io/v1alpha1
+kind: SkillPack
+metadata:
+  name: local-policies
+  namespace: agent-orchestrator
+spec:
+  description: "Small local skills and persona policies managed via ConfigMap."
+  source:
+    configMapRef:
+      name: tars-local-skills
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: k8s-gitops
+  namespace: agent-orchestrator
+spec:
+  description: "Implement Kubernetes/GitOps changes and open a Pull Request."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+    auth:
+      secretMount:
+        secretName: agy-oauth-bundle
+    effort: high
+    skills:
+      - skillPackRef: core-workflows
+        path: skills/verification-loop
+  policy: |
+    # Subagent Brain Execution Policy
+    - Perform all repository inspection, edits, dry-run validation, git operations,
+      and PR creation exclusively through the connected `sandbox` MCP tools.
+  hands:
+    provider: agent-sandbox
+    warmpool: agy-cluster-dev-pool
+    namespace: agent-sandboxes
+    workspaceDir: /workspace/repo
+    readOnly: false
+    allowedTools:
+      - "mcp(sandbox/*)"
+  promptTemplate: |
+    Using ONLY the 'sandbox' MCP tools on {{workspace_dir}}:
+    1) pull latest main, 2) create branch {{branch_prefix}}/{{task_id}},
+    3) implement: {{prompt}}, 4) validate manifests offline,
+    5) commit, push, and open a Pull Request with `gh pr create`.
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: security-reviewer
+  namespace: agent-orchestrator
+spec:
+  description: "Read-only security and manifest audit of a branch or PR."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+    auth:
+      secretMount:
+        secretName: agy-oauth-bundle
+    skills:
+      - skillPackRef: core-workflows
+        path: skills/security-review
+  policyFrom:
+    skillPackRef: local-policies
+    path: policies/security-reviewer.md
+  hands:
+    provider: agent-sandbox
+    warmpool: agy-cluster-dev-pool-ro
+    namespace: agent-sandboxes
+    workspaceDir: /workspace/repo
+    readOnly: true
+    allowedTools:
+      - "mcp(sandbox/read_file)"
+      - "mcp(sandbox/list_files)"
+      - "mcp(sandbox/search_files)"
+  outputSchema:
+    type: object
+    required: [risk_level, approved, findings]
+    properties:
+      risk_level:
+        type: string
+        enum: [low, medium, high, critical]
+      approved:
+        type: boolean
+      findings:
+        type: array
+        items:
+          type: object
+          required: [severity, file, summary]
+          properties:
+            severity:
+              type: string
+            file:
+              type: string
+            summary:
+              type: string
+  promptTemplate: "{{prompt}}"
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tdd-implementer
+  namespace: agent-orchestrator
+spec:
+  description: "Test-driven feature implementation using pluggable TDD workflow skills."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+    auth:
+      secretMount:
+        secretName: agy-oauth-bundle
+    skills:
+      - skillPackRef: core-workflows
+        path: skills/tdd-workflow
+      - skillPackRef: core-workflows
+        path: skills/verification-loop
+  policyFrom:
+    skillPackRef: local-policies
+    path: policies/tdd-implementer.md
+  hands:
+    provider: agent-sandbox
+    warmpool: agy-cluster-dev-pool
+    namespace: agent-sandboxes
+    workspaceDir: /workspace/repo
+    readOnly: false
+    allowedTools:
+      - "mcp(sandbox/*)"
+  promptTemplate: "{{prompt}}"
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: orchestrator
+  namespace: agent-orchestrator
+spec:
+  description: "Meta-orchestrator agent that plans and delegates to child profiles."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+    auth:
+      secretMount:
+        secretName: agy-oauth-bundle
+    skills:
+      - skillPackRef: core-workflows
+        path: skills/planning
+  policyFrom:
+    skillPackRef: local-policies
+    path: policies/orchestrator.md
+  hands:
+    provider: none
+    allowedTools:
+      - "mcp(tars/*)"
+  orchestration:
+    allowSpawn: true
+    maxChildren: 5
+    allowedChildProfiles:
+      - k8s-gitops
+      - tdd-implementer
+      - security-reviewer
+  promptTemplate: "{{prompt}}"

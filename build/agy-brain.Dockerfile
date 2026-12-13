@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS runner-builder
+
+ARG TARGETARCH
+
+WORKDIR /src
+COPY go.mod go.su[m] ./
+COPY cmd/tars-brain-runner/ ./cmd/tars-brain-runner/
+COPY pkg/ ./pkg/
+
+RUN go test -v ./cmd/tars-brain-runner/... ./pkg/... \
+    && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+       go build -trimpath -ldflags="-s -w" -o /out/tars-brain-runner ./cmd/tars-brain-runner
+
+COPY build/agy-brain/settings.json /out/app/settings.json
+RUN chmod 0755 /out/app \
+    && chmod 0444 /out/app/settings.json
+
+
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS agy-fetcher
+
+ARG TARGETARCH
+ARG AGY_MANIFEST_BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+ARG AGY_DOWNLOAD_URL=""
+ARG AGY_SHA512=""
+
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y \
+        ca-certificates \
+        curl \
+        jq \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    mkdir -p /tmp/agy /out; \
+    if [ -n "${AGY_DOWNLOAD_URL}" ]; then \
+        if [ -z "${AGY_SHA512}" ]; then \
+            echo "AGY_SHA512 is required when AGY_DOWNLOAD_URL is set" >&2; \
+            exit 1; \
+        fi; \
+        url="${AGY_DOWNLOAD_URL}"; \
+        sha512="${AGY_SHA512}"; \
+    else \
+        case "${TARGETARCH}" in \
+            amd64|arm64) ;; \
+            *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+        esac; \
+        manifest_url="${AGY_MANIFEST_BASE_URL}/manifests/linux_${TARGETARCH}.json"; \
+        manifest_json="$(curl -fsSL "${manifest_url}")"; \
+        url="$(printf '%s' "${manifest_json}" | jq -er '.url')"; \
+        sha512="$(printf '%s' "${manifest_json}" | jq -er '.sha512')"; \
+    fi; \
+    case "${url}" in \
+        *.tar.gz*) \
+            curl -fsSL -o /tmp/agy/payload.tar.gz "${url}"; \
+            actual_sha="$(sha512sum /tmp/agy/payload.tar.gz | cut -d' ' -f1)"; \
+            test "${actual_sha}" = "${sha512}"; \
+            tar -xzf /tmp/agy/payload.tar.gz -C /tmp/agy antigravity; \
+            mv /tmp/agy/antigravity /out/agy; \
+            ;; \
+        *) \
+            curl -fsSL -o /out/agy "${url}"; \
+            actual_sha="$(sha512sum /out/agy | cut -d' ' -f1)"; \
+            test "${actual_sha}" = "${sha512}"; \
+            ;; \
+    esac; \
+    chmod 0555 /out/agy; \
+    rm -rf /tmp/agy
+
+
+FROM gcr.io/distroless/cc-debian13:nonroot
+
+ENV HOME="/home/agy" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    AGY_CLI_DISABLE_AUTO_UPDATE="true" \
+    BRAIN_SETTINGS_FILE="/app/settings.json" \
+    BRAIN_AGY_BIN="/usr/local/bin/agy"
+
+WORKDIR /home/agy
+
+COPY --from=agy-fetcher --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
+COPY --from=runner-builder --chown=65532:65532 --chmod=0555 /out/tars-brain-runner /usr/local/bin/tars-brain-runner
+COPY --from=runner-builder --chown=65532:65532 /out/app /app
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/tars-brain-runner"]
+CMD ["run"]

@@ -1,0 +1,23 @@
+{
+  "agentMode": "",
+  "toolPermission": "request-review",
+  "enableTerminalSandbox": false,
+  "allowNonWorkspaceAccess": false,
+  "disableSlashCommands": true,
+  "notifications": false,
+  "showTips": false,
+  "showFeedbackSurvey": false,
+  "permissions": {
+    "allow": [
+      "mcp(sandbox/*)"
+    ],
+    "deny": [
+      "command(*)",
+      "read_file(*)",
+      "write_file(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)"
+    ]
+  }
+}

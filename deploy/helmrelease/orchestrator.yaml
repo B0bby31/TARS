@@ -1,0 +1,125 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: tars-orchestrator
+  namespace: agent-orchestrator
+spec:
+  interval: 30m
+  chartRef:
+    kind: OCIRepository
+    name: bjw-s-app-template
+  values:
+    controllers:
+      orchestrator:
+        replicas: 1
+        serviceAccount:
+          identifier: orchestrator
+        pod:
+          automountServiceAccountToken: true
+          labels:
+            app.kubernetes.io/name: tars-orchestrator
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+        containers:
+          app:
+            image:
+              repository: ghcr.io/b0bby31/tars/tars-orchestrator
+              tag: latest
+            env:
+              ORCHESTRATOR_NAMESPACE: agent-orchestrator
+              SANDBOX_NAMESPACE: agent-sandboxes
+              SANDBOX_WARMPOOL: agy-cluster-dev-pool
+              SANDBOX_ROUTER_URL: http://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080 # match Service name in agent-sandbox-system (e.g. sandbox-router-svc or sandbox-router)
+              BRAIN_IMAGE: ghcr.io/b0bby31/tars/agy-brain:latest
+              OAUTH_SECRET_NAME: agy-oauth-bundle
+            probes:
+              liveness:
+                enabled: true
+                custom: true
+                spec:
+                  httpGet:
+                    path: /healthz
+                    port: 8080
+                  initialDelaySeconds: 5
+                  periodSeconds: 15
+              readiness:
+                enabled: true
+                custom: true
+                spec:
+                  httpGet:
+                    path: /readyz
+                    port: 8080
+                  initialDelaySeconds: 3
+                  periodSeconds: 10
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+    service:
+      orchestrator:
+        controller: orchestrator
+        ports:
+          http:
+            port: 8080
+    serviceAccount:
+      orchestrator:
+        forceRename: tars-orchestrator
+    rbac:
+      roles:
+        orchestrator:
+          enabled: true
+          type: Role
+          rules:
+            - apiGroups: ["batch"]
+              resources: ["jobs"]
+              verbs: ["create", "get", "list", "watch", "delete"]
+            - apiGroups: [""]
+              resources: ["configmaps"]
+              verbs: ["create", "get", "delete"]
+            - apiGroups: [""]
+              resources: ["pods", "pods/log"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: ["tars.io"]
+              resources: ["agentprofiles", "skillpacks"]
+              verbs: ["get", "list", "watch"]
+      bindings:
+        orchestrator:
+          enabled: true
+          type: RoleBinding
+          roleRef:
+            identifier: orchestrator
+          subjects:
+            - identifier: orchestrator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tars-orchestrator-sandboxes
+  namespace: agent-sandboxes
+rules:
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tars-orchestrator-sandboxes
+  namespace: agent-sandboxes
+subjects:
+  - kind: ServiceAccount
+    name: tars-orchestrator
+    namespace: agent-orchestrator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tars-orchestrator-sandboxes

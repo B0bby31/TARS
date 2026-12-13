@@ -1,0 +1,15 @@
+# Pinned external skill and persona packs synced into OCI ImageVolume artifacts
+# by .github/workflows/sync-skill-packs.yml (implemented in Milestone 3).
+version: 1
+packs: []
+# Example:
+#   - name: core-workflows
+#     image: ghcr.io/b0bby31/tars-skill-pack-core
+#     sources:
+#       - repo: https://github.com/example/upstream-skills.git
+#         ref: 1a2b3c4d5e6f7890
+#         paths:
+#           - skills/verification-loop
+#           - skills/security-review
+#           - skills/tdd-workflow
+#           - skills/planning
