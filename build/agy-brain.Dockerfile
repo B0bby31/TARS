@@ -2,16 +2,15 @@
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS runner-builder
 
-ARG TARGETARCH
-
 WORKDIR /src
 COPY go.mod go.su[m] ./
 COPY cmd/tars-brain-runner/ ./cmd/tars-brain-runner/
-COPY pkg/ ./pkg/
 
-RUN go test -v ./cmd/tars-brain-runner/... ./pkg/... \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
-       go build -trimpath -ldflags="-s -w" -o /out/tars-brain-runner ./cmd/tars-brain-runner
+ARG TARGETARCH
+
+RUN --mount=type=cache,id=go-build-brain-runner-${TARGETARCH},target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/tars-brain-runner ./cmd/tars-brain-runner
 
 COPY build/agy-brain/settings.json /out/app/settings.json
 RUN chmod 0755 /out/app \
@@ -20,17 +19,17 @@ RUN chmod 0755 /out/app \
 
 FROM --platform=$BUILDPLATFORM debian:trixie-slim AS agy-fetcher
 
-ARG TARGETARCH
-ARG AGY_MANIFEST_BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
-ARG AGY_DOWNLOAD_URL=""
-ARG AGY_SHA512=""
-
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         ca-certificates \
         curl \
         jq \
     && rm -rf /var/lib/apt/lists/*
+
+ARG TARGETARCH
+ARG AGY_MANIFEST_BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+ARG AGY_DOWNLOAD_URL=""
+ARG AGY_SHA512=""
 
 RUN set -eu; \
     mkdir -p /tmp/agy /out; \

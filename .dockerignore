@@ -4,6 +4,8 @@
 legacy/
 docs/
 deploy/
+hack/
+test/
 README.md
 LICENSE
 *.log
