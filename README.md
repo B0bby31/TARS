@@ -49,12 +49,28 @@ docker build -f build/agy-brain.Dockerfile -t ghcr.io/b0bby31/tars/agy-brain:lat
 docker build -f build/tars-hands.Dockerfile -t ghcr.io/b0bby31/tars/tars-hands:latest .
 ```
 
+## HTTP API (Milestone 1)
+
+Unauthenticated health & observability routes (restrict via `CiliumNetworkPolicy` to probes / Prometheus):
+
+- `GET /healthz` — Liveness probe (`200 {"status":"ok"}`).
+- `GET /readyz` — Readiness probe (`200 {"status":"ready"}` when policy file exists and PostgreSQL is reachable; `503` otherwise).
+- `GET /metrics` — Prometheus metrics (`tars_tasks_total`, `tars_task_duration_seconds`, `tars_active_brain_jobs`, `tars_active_hands_claims`, `tars_hands_claim_duration_seconds`, `tars_reconciler_errors_total`).
+
+Bearer-authenticated task routes (`Authorization: Bearer <TARS_API_TOKEN>`):
+
+- `POST /v1/tasks` — Enqueue an async task and return `202 Accepted` with `task_id` and `Queued` status.
+- `GET /v1/tasks/{task_id}` — Fetch current task status, metadata, and `result_json`.
+- `GET /v1/tasks/{task_id}/logs` — Snapshot logs (`?tail=N`) or live SSE stream (`?follow=true`).
+- `POST /v1/tasks/{task_id}/cancel` — Cancel a task (and any children) and tear down Brain + Hands resources.
+
 ## Roadmap Status
 
 - **Repo Restructure (Complete):** Single Go module (`github.com/b0bby31/tars`), `tars-brain-runner` migrated, v2 scaffolds, CRDs, starter manifests, and CI workflows in place.
 - **Milestone 0 (Complete):** Pure-Go `tars-orchestrator` (`agent-sandbox` Go SDK + `client-go`, `batch/v1` Brain `Job`s with `ownerReferences` on `task-cfg-<id>`) and `tars-hands` (`go-sdk/mcp` stateless Streamable HTTP); `legacy/` Python services retired.
-- **Milestone 1 (Next):** PostgreSQL (`pgx/v5` + embedded `goose` migrations) async `202 Accepted` task engine, Bearer auth, SSE `/logs`, `/cancel`, reconciler loop, and Prometheus `/metrics`.
-- **Milestones 2–5:** Dynamic CRD informer & Brain Contract enforcement, OCI `SkillPack` integration, `/mcp` Meta-Orchestrator, and multi-repo warm/cold pools.
+- **Milestone 1 (Complete):** PostgreSQL (`pgx/v5` + embedded `goose` migrations) async `202 Accepted` task engine, reconciler loop & Job informer, Bearer auth, SSE `/logs`, `/cancel`, and Prometheus `/metrics`.
+- **Milestone 2 (Next):** Dynamic CRD informer (`AgentProfile` / `SkillPack`), Brain Contract enforcement (`capabilities.json`, `output_schema.json`), and `HANDS_READ_ONLY` / `PROTECTED_PATHS` in `tars-hands`.
+- **Milestones 3–5:** OCI `SkillPack` integration, `/mcp` Meta-Orchestrator, and multi-repo warm/cold pools.
 
 ## License
 

@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/b0bby31/tars/internal/orchestrator"
+	"github.com/b0bby31/tars/internal/store"
 )
 
 func main() {
@@ -29,6 +30,27 @@ func main() {
 		Level: parseSlogLevel(cfg.LogLevel),
 	}))
 	slog.SetDefault(logger)
+
+	if cfg.DatabaseURL == "" {
+		logger.Error("DATABASE_URL must be set")
+		os.Exit(1)
+	}
+	if cfg.APIToken == "" {
+		logger.Error("TARS_API_TOKEN must be set")
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	startupCtx, cancelStartup := context.WithTimeout(ctx, 30*time.Second)
+	pgStore, err := store.NewPostgresStore(startupCtx, cfg.DatabaseURL)
+	cancelStartup()
+	if err != nil {
+		logger.Error("initialize postgresql store failed", "error", err)
+		os.Exit(1)
+	}
+	defer pgStore.Close()
 
 	restConfig, err := loadKubeConfig()
 	if err != nil {
@@ -48,15 +70,19 @@ func main() {
 		os.Exit(1)
 	}
 
-	runner := orchestrator.NewRunner(cfg, kubeClient, handsProvider)
+	engine := orchestrator.NewEngine(cfg, pgStore, kubeClient, handsProvider)
+	engineDone := make(chan struct{})
+	go func() {
+		defer close(engineDone)
+		engine.Start(ctx)
+	}()
+
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           orchestrator.NewServer(cfg, runner),
+		Handler:           orchestrator.NewServer(cfg, engine, pgStore, engine.Metrics()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	srv.RegisterOnShutdown(engine.ShutdownStreams)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -71,6 +97,8 @@ func main() {
 	case err := <-errCh:
 		if err != nil {
 			logger.Error("tars-orchestrator server failed", "error", err)
+			stop()
+			<-engineDone
 			os.Exit(1)
 		}
 	case <-ctx.Done():
@@ -79,8 +107,10 @@ func main() {
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("tars-orchestrator shutdown failed", "error", err)
+			<-engineDone
 			os.Exit(1)
 		}
+		<-engineDone
 	}
 }
 

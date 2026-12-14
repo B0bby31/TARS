@@ -26,9 +26,14 @@ type Config struct {
 	SandboxReadyTimeoutSeconds int
 	PollIntervalSeconds        float64
 	SafetyTTLBufferSeconds     int
+	BrainJobTTLSeconds         int
 	BrainRunAsUser             int64
 	BrainRunAsGroup            int64
 	LogLevel                   string
+	DatabaseURL                string
+	APIToken                   string
+	MaxConcurrentTasks         int
+	LogRetentionDays           int
 }
 
 // LoadConfig loads Config from getenv, applying defaults and range validation.
@@ -56,9 +61,14 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SandboxReadyTimeoutSeconds: 180,
 		PollIntervalSeconds:        3.0,
 		SafetyTTLBufferSeconds:     300,
+		BrainJobTTLSeconds:         3600,
 		BrainRunAsUser:             65532,
 		BrainRunAsGroup:            65532,
 		LogLevel:                   strings.ToUpper(envOrDefault(getenv, "LOG_LEVEL", "INFO")),
+		DatabaseURL:                strings.TrimSpace(getenv("DATABASE_URL")),
+		APIToken:                   strings.TrimSpace(getenv("TARS_API_TOKEN")),
+		MaxConcurrentTasks:         4,
+		LogRetentionDays:           30,
 	}
 
 	var err error
@@ -74,10 +84,19 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if cfg.SafetyTTLBufferSeconds, err = parseIntMin(getenv, "SAFETY_TTL_BUFFER_SECONDS", cfg.SafetyTTLBufferSeconds, 0); err != nil {
 		return Config{}, err
 	}
+	if cfg.BrainJobTTLSeconds, err = parseIntMin(getenv, "BRAIN_JOB_TTL_SECONDS", cfg.BrainJobTTLSeconds, 60); err != nil {
+		return Config{}, err
+	}
 	if cfg.BrainRunAsUser, err = parseInt64Min(getenv, "BRAIN_RUN_AS_USER", cfg.BrainRunAsUser, 1); err != nil {
 		return Config{}, err
 	}
 	if cfg.BrainRunAsGroup, err = parseInt64Min(getenv, "BRAIN_RUN_AS_GROUP", cfg.BrainRunAsGroup, 1); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxConcurrentTasks, err = parseIntRange(getenv, "MAX_CONCURRENT_TASKS", cfg.MaxConcurrentTasks, 1, 100); err != nil {
+		return Config{}, err
+	}
+	if cfg.LogRetentionDays, err = parseIntRange(getenv, "LOG_RETENTION_DAYS", cfg.LogRetentionDays, 1, 3650); err != nil {
 		return Config{}, err
 	}
 	if raw := strings.TrimSpace(getenv("POLL_INTERVAL_SECONDS")); raw != "" {

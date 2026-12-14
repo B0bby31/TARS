@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
 )
@@ -25,12 +27,13 @@ type ClaimedHands struct {
 	Terminate func(ctx context.Context) error
 }
 
-// HandsProvider abstracts claiming an isolated Hands sandbox for a task.
+// HandsProvider abstracts claiming and deleting isolated Hands sandboxes.
 type HandsProvider interface {
 	Claim(ctx context.Context, req ClaimRequest) (*ClaimedHands, error)
+	DeleteClaim(ctx context.Context, claimName, namespace string) error
 }
 
-// AgentSandboxProvider claims Sandboxes via sigs.k8s.io/agent-sandbox/clients/go/sandbox.
+// AgentSandboxProvider claims and deletes Sandboxes via sigs.k8s.io/agent-sandbox/clients/go/sandbox.
 type AgentSandboxProvider struct {
 	k8sHelper *sandbox.K8sHelper
 	routerURL string
@@ -86,4 +89,17 @@ func (p *AgentSandboxProvider) Claim(ctx context.Context, req ClaimRequest) (*Cl
 		SandboxID: sb.SandboxName(),
 		Terminate: sb.Close,
 	}, nil
+}
+
+// DeleteClaim deletes a SandboxClaim by name in namespace, ignoring NotFound errors.
+// Used by the reconciler and cancel paths when the original Sandbox handle is gone.
+func (p *AgentSandboxProvider) DeleteClaim(ctx context.Context, claimName, namespace string) error {
+	if claimName == "" {
+		return nil
+	}
+	err := p.k8sHelper.ExtensionsClient.SandboxClaims(namespace).Delete(ctx, claimName, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete sandboxclaim %s/%s: %w", namespace, claimName, err)
+	}
+	return nil
 }
