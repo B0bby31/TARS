@@ -22,6 +22,10 @@ func TestMatchProtected(t *testing.T) {
 		{".github/workflows", ".github/workflows/ci.yml", true}, // directory protects contents
 		{".git/**", ".git/config", true},
 		{".git/**", ".gitignore", false},
+		{".git", ".git/config", true}, // AlwaysProtectedPaths: any depth
+		{".git", "vendor/lib/.git/hooks/pre-commit", true},
+		{".git", ".gitignore", false},
+		{".git", ".github/workflows/ci.yml", false},
 		{"*.pem", "certs/server.pem", true}, // no slash: any depth
 		{"*.pem", "server.pem", true},
 		{"*.pem", "server.pem.txt", false},
@@ -61,7 +65,7 @@ func TestLoadConfigGuardrails(t *testing.T) {
 	if !cfg.ReadOnly {
 		t.Fatal("HANDS_READ_ONLY=TRUE not honored")
 	}
-	if want := []string{".github/workflows/**", "deploy/secrets", ".git/**"}; !slices.Equal(cfg.ProtectedPaths, want) {
+	if want := []string{".github/workflows/**", "deploy/secrets", ".git/**", ".git"}; !slices.Equal(cfg.ProtectedPaths, want) {
 		t.Fatalf("protected = %v, want %v", cfg.ProtectedPaths, want)
 	}
 
@@ -69,6 +73,9 @@ func TestLoadConfigGuardrails(t *testing.T) {
 		"typo in read-only flag": {"HANDS_READ_ONLY": "ture"},
 		"bad glob":               {"PROTECTED_PATHS": "src/[a-"},
 		"partial double star":    {"PROTECTED_PATHS": "src/a**"},
+		"leading dot segment":    {"PROTECTED_PATHS": "./.github/workflows/**"},
+		"dot-dot segment":        {"PROTECTED_PATHS": "deploy/../secrets"},
+		"bare slash":             {"PROTECTED_PATHS": "/"},
 	} {
 		if _, err := LoadConfig(env(kv)); err == nil {
 			t.Errorf("%s: expected config error", name)
@@ -148,8 +155,15 @@ func TestProtectedPathsBlockFileTools(t *testing.T) {
 		t.Fatal("edit of protected path succeeded")
 	}
 	// .git is always protected, even when PROTECTED_PATHS does not list it.
-	if _, err := tools.WriteFile("repo/.git/hooks/pre-commit", "#!/bin/sh\n"); err == nil || !strings.Contains(err.Error(), ".git/**") {
+	if _, err := tools.WriteFile("repo/.git/hooks/pre-commit", "#!/bin/sh\n"); err == nil || !strings.Contains(err.Error(), `pattern ".git"`) {
 		t.Fatalf("write into .git: %v", err)
+	}
+	// ...at any depth: submodules and nested clones have their own .git.
+	if _, err := tools.WriteFile("repo/vendor/sub/.git/config", "[core]\n"); err == nil {
+		t.Fatal("write into nested .git succeeded")
+	}
+	if _, err := tools.WriteFile("repo/.gitignore", "*.log\n"); err != nil {
+		t.Fatalf(".gitignore must stay writable: %v", err)
 	}
 	// A symlink must not be a way around the guardrail.
 	if err := os.Symlink(filepath.Join(repo, ".github", "workflows"), filepath.Join(repo, "docs")); err != nil {

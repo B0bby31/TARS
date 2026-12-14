@@ -122,13 +122,23 @@ func handsReadOnly(containers []corev1.Container) bool {
 		if c.Name != "hands" && len(containers) > 1 {
 			continue
 		}
+		// Kubernetes applies the last entry when a name repeats (e.g. after a
+		// kustomize patch appends one), so only the final HANDS_READ_ONLY counts.
+		readOnly := false
 		for _, env := range c.Env {
-			if env.Name == "HANDS_READ_ONLY" && env.ValueFrom == nil {
+			if env.Name != "HANDS_READ_ONLY" {
+				continue
+			}
+			readOnly = false
+			if env.ValueFrom == nil {
 				switch strings.ToLower(strings.TrimSpace(env.Value)) {
 				case "true", "1", "yes":
-					return true
+					readOnly = true
 				}
 			}
+		}
+		if readOnly {
+			return true
 		}
 	}
 	return false

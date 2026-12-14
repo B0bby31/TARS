@@ -140,7 +140,7 @@ func BuildTaskConfigMapForTask(
 			Name:      cmName,
 			Namespace: namespace,
 			Labels: map[string]string{
-				"task-id":                    taskID,
+				"task-id":                      taskID,
 				"app.kubernetes.io/managed-by": ManagedByLabel,
 			},
 		},
@@ -213,9 +213,9 @@ func BuildBrainJobWithSettings(
 	backoffLimit := int32(0)
 
 	labels := map[string]string{
-		"task-id":                    taskID,
-		"role":                       "brain",
-		"depth":                      "1",
+		"task-id":                      taskID,
+		"role":                         "brain",
+		"depth":                        "1",
 		"app.kubernetes.io/managed-by": ManagedByLabel,
 	}
 
@@ -244,6 +244,32 @@ func BuildBrainJobWithSettings(
 			SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: brain.EnvSecretName}},
 		})
 	}
+
+	// /oauth-seed exists only for profiles that mount OAuth state; API-key
+	// (secretEnvRef) profiles get no OAuth secret at all. seed-home treats a
+	// missing /oauth-seed as "nothing to seed".
+	seedMounts := []corev1.VolumeMount{{Name: "agy-home", MountPath: "/home/agy"}}
+	volumes := []corev1.Volume{
+		{Name: "agy-home", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+	}
+	if brain.OAuthSecretName != "" {
+		seedMounts = append(seedMounts, corev1.VolumeMount{Name: "oauth-seed", MountPath: "/oauth-seed", ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{
+			Name:         "oauth-seed",
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: brain.OAuthSecretName}},
+		})
+	}
+	seedMounts = append(seedMounts,
+		corev1.VolumeMount{Name: "task-cfg", MountPath: "/task-cfg", ReadOnly: true},
+		corev1.VolumeMount{Name: "tmp", MountPath: "/tmp"},
+	)
+	volumes = append(volumes, corev1.Volume{
+		Name: "task-cfg",
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: cmName},
+		}},
+	})
 	if cfg.BrainOutputFormat != "" {
 		agyEnv = append(agyEnv, corev1.EnvVar{Name: "AGY_OUTPUT_FORMAT", Value: cfg.BrainOutputFormat})
 	}
@@ -285,12 +311,7 @@ func BuildBrainJobWithSettings(
 							Command:         []string{BrainRunnerBin, "seed-home"},
 							Env:             []corev1.EnvVar{{Name: "HOME", Value: "/home/agy"}},
 							SecurityContext: containerSecurity.DeepCopy(),
-							VolumeMounts: []corev1.VolumeMount{
-								{Name: "agy-home", MountPath: "/home/agy"},
-								{Name: "oauth-seed", MountPath: "/oauth-seed", ReadOnly: true},
-								{Name: "task-cfg", MountPath: "/task-cfg", ReadOnly: true},
-								{Name: "tmp", MountPath: "/tmp"},
-							},
+							VolumeMounts:    seedMounts,
 						},
 					},
 					Containers: []corev1.Container{
@@ -309,34 +330,7 @@ func BuildBrainJobWithSettings(
 							},
 						},
 					},
-					Volumes: []corev1.Volume{
-						{
-							Name:         "agy-home",
-							VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-						},
-						{
-							Name:         "tmp",
-							VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-						},
-						{
-							Name: "oauth-seed",
-							VolumeSource: corev1.VolumeSource{
-								Secret: &corev1.SecretVolumeSource{
-									SecretName: brain.OAuthSecretName,
-								},
-							},
-						},
-						{
-							Name: "task-cfg",
-							VolumeSource: corev1.VolumeSource{
-								ConfigMap: &corev1.ConfigMapVolumeSource{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: cmName,
-									},
-								},
-							},
-						},
-					},
+					Volumes: volumes,
 				},
 			},
 		},

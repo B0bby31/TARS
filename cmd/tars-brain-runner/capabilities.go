@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,9 +48,7 @@ func buildAgySettings(baseSettingsPath, capabilitiesPath string) ([]byte, error)
 	switch {
 	case err == nil:
 		var caps contract.Capabilities
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&caps); err != nil {
+		if err := contract.DecodeObject(raw, &caps, true); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", contract.CapabilitiesFile, err)
 		}
 		if err := caps.Validate(); err != nil {

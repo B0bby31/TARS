@@ -30,8 +30,10 @@ type Config struct {
 }
 
 // AlwaysProtectedPaths are protected regardless of PROTECTED_PATHS: file tools
-// must never edit git internals (hooks, config, credentials helpers).
-var AlwaysProtectedPaths = []string{".git/**"}
+// must never edit git internals (hooks, config, credentials helpers). ".git"
+// has no slash, so it matches a .git directory at any depth (submodules,
+// nested clones) and everything beneath it, but not .gitignore or .github.
+var AlwaysProtectedPaths = []string{".git"}
 
 // LoadConfig loads Config from getenv, applying defaults and range validation.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -129,8 +131,15 @@ func parseProtectedPaths(raw string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
 	add := func(p string) error {
-		p = strings.Trim(strings.TrimSpace(p), "/")
-		if p == "" || seen[p] {
+		raw := strings.TrimSpace(p)
+		if raw == "" {
+			return nil
+		}
+		p = strings.Trim(raw, "/")
+		if p == "" {
+			return fmt.Errorf("PROTECTED_PATHS pattern %q protects nothing (use a path or a glob such as **)", raw)
+		}
+		if seen[p] {
 			return nil
 		}
 		if err := validateGlob(p); err != nil {

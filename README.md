@@ -71,7 +71,7 @@ Tasks run with an `AgentProfile` (`tars.io/v1alpha1`) from the orchestrator name
 
 Read-only profiles (`hands.readOnly: true`) are enforced on both sides: the Brain gets a read-only tool allowlist via `capabilities.json`, the Hands template must set `HANDS_READ_ONLY=true` (which removes `write_file`, `edit_file` and `run_command`), and the orchestrator refuses to start the Brain if the claimed sandbox is not read-only. Profiles with an `outputSchema` only succeed when the Brain's JSON result validates against it.
 
-`tars-hands` also honors `PROTECTED_PATHS` (comma-separated globs, e.g. `.github/workflows/**`): `write_file` and `edit_file` refuse matching paths, and `.git/**` is always protected. `run_command` is not restricted by it, so keep branch protection as the real boundary on writable templates.
+`tars-hands` also honors `PROTECTED_PATHS` (comma-separated globs, e.g. `.github/workflows/**`): `write_file` and `edit_file` refuse matching paths, and `.git` directories are always protected at any depth (including submodules). A pattern without a `/` (such as `*.pem`) matches at any depth; `.`/`..` segments are rejected. `run_command` is not restricted by it, so keep branch protection as the real boundary on writable templates.
 
 ## Roadmap Status
 

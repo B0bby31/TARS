@@ -111,6 +111,10 @@ func validateGlob(pattern string) error {
 		if seg == "" {
 			return fmt.Errorf("empty path segment")
 		}
+		// Paths are compared after cleaning, so these would silently match nothing.
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("%q segments are not allowed; write the path relative to the repository", seg)
+		}
 		if seg == "**" {
 			continue
 		}

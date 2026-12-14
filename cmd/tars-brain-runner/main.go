@@ -113,8 +113,12 @@ func runAgyHeadless() error {
 	// Prefer the settings seed-home rendered from capabilities.json; fall back to
 	// the image's base settings when seed-home did not run.
 	settingsFile := seededSettingsPath(homeDir)
-	if _, err := os.Stat(settingsFile); err != nil {
+	if _, err := os.Stat(settingsFile); errors.Is(err, os.ErrNotExist) {
 		settingsFile = envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile)
+	} else if err != nil {
+		// Fail closed: never fall back to the looser base settings because the
+		// task's rendered settings could not be read.
+		return fmt.Errorf("stat %s: %w", settingsFile, err)
 	}
 
 	outputSchemaPath := filepath.Join(taskCfgDir, contract.OutputSchemaFile)

@@ -50,12 +50,16 @@ func seedHome(cfg seedConfig) error {
 		return fmt.Errorf("copy mcp_config.json: %w", err)
 	}
 
-	if err := copyFile(
-		filepath.Join(cfg.TaskCfgDir, "GEMINI.md"),
-		filepath.Join(geminiDir, "GEMINI.md"),
-		0o600,
-	); err != nil {
-		return fmt.Errorf("copy GEMINI.md: %w", err)
+	// The Brain Contract's policy is POLICY.md; agy reads it as GEMINI.md.
+	// Older orchestrators only wrote GEMINI.md, so fall back to it.
+	policySrc := filepath.Join(cfg.TaskCfgDir, contract.PolicyFile)
+	if _, err := os.Stat(policySrc); errors.Is(err, os.ErrNotExist) {
+		policySrc = filepath.Join(cfg.TaskCfgDir, "GEMINI.md")
+	} else if err != nil {
+		return fmt.Errorf("stat %s: %w", policySrc, err)
+	}
+	if err := copyFile(policySrc, filepath.Join(geminiDir, "GEMINI.md"), 0o600); err != nil {
+		return fmt.Errorf("copy policy %s: %w", filepath.Base(policySrc), err)
 	}
 
 	// Render agy settings from the image's base settings plus the task's

@@ -445,8 +445,10 @@ func (e *Engine) enforceOutputSchema(
 ) (store.TaskStatus, string, []byte) {
 	spec, err := e.taskProfile(task)
 	if err != nil {
+		// Fail closed: without the profile we cannot tell whether a schema applies,
+		// and a corrupted snapshot must not turn into an unvalidated success.
 		slog.Warn("cannot load task profile for output validation", "task_id", task.TaskID, "error", err)
-		return status, errMsg, resultJSON
+		return store.StatusFailed, "cannot validate result: " + err.Error(), nil
 	}
 	if len(spec.OutputSchema) == 0 {
 		return status, errMsg, resultJSON

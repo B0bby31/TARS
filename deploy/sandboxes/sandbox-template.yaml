@@ -28,7 +28,7 @@ spec:
               value: https://github.com/<your-user>/<your-repo>.git
             - name: HANDS_READ_ONLY
               value: "false"
-            # write_file/edit_file refuse these paths (.git/** is always protected).
+            # write_file/edit_file refuse these paths (.git dirs are always protected, at any depth).
             # run_command is not restricted, so keep branch protection/CODEOWNERS too.
             - name: PROTECTED_PATHS
               value: ".github/workflows/**"

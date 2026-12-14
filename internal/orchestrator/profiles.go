@@ -1,7 +1,6 @@
 package orchestrator
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -206,6 +205,14 @@ func (e *Engine) profileProblems(p *v1alpha1.AgentProfile) []string {
 	if strings.TrimSpace(spec.Brain.Image) == "" {
 		problems = append(problems, "brain.image must be set")
 	}
+	if auth := spec.Brain.Auth; auth != nil {
+		if auth.SecretMount != nil && strings.TrimSpace(auth.SecretMount.SecretName) == "" {
+			problems = append(problems, "brain.auth.secretMount.secretName must be set")
+		}
+		if auth.SecretEnvRef != nil && strings.TrimSpace(auth.SecretEnvRef.SecretName) == "" {
+			problems = append(problems, "brain.auth.secretEnvRef.secretName must be set")
+		}
+	}
 	switch spec.Hands.Provider {
 	case providerAgentSandbox:
 		if strings.TrimSpace(spec.Hands.Warmpool) == "" {
@@ -265,6 +272,9 @@ func (e *Engine) profileWarnings(p *v1alpha1.AgentProfile) []string {
 	sort.Strings(missing)
 	for _, ref := range missing {
 		warnings = append(warnings, fmt.Sprintf("SkillPack %q not found", ref))
+	}
+	if p.Spec.PolicyFrom != nil && strings.TrimSpace(p.Spec.Policy) != "" {
+		warnings = append(warnings, "both policy and policyFrom are set; policyFrom is ignored")
 	}
 	if p.Spec.Hands.ReadOnly && slices.ContainsFunc(p.Spec.Hands.AllowedTools, allowsSandboxWrites) {
 		warnings = append(warnings, "hands.readOnly is true but allowedTools permit sandbox writes; Hands will reject them")
@@ -368,8 +378,7 @@ func renderPrompt(template, prompt, branchPrefix, taskID, workspaceDir string) s
 // compileOutputSchema parses and resolves a profile's outputSchema.
 func compileOutputSchema(raw json.RawMessage) (*jsonschema.Resolved, error) {
 	var schema jsonschema.Schema
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := dec.Decode(&schema); err != nil {
+	if err := contract.DecodeObject(raw, &schema, false); err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
 	resolved, err := schema.Resolve(nil)

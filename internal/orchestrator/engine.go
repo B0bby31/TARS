@@ -725,12 +725,16 @@ func (e *Engine) brainSettings(spec *v1alpha1.AgentProfileSpec) BrainSettings {
 	if spec.Brain.Effort != "" {
 		settings.Effort = spec.Brain.Effort
 	}
+	// A profile that declares brain.auth gets exactly the credentials it names:
+	// the orchestrator's default OAuth bundle is only used when the profile says
+	// nothing about auth, so an API-key profile never receives OAuth state.
 	if auth := spec.Brain.Auth; auth != nil {
-		if auth.SecretMount != nil && auth.SecretMount.SecretName != "" {
-			settings.OAuthSecretName = auth.SecretMount.SecretName
+		settings.OAuthSecretName = ""
+		if auth.SecretMount != nil {
+			settings.OAuthSecretName = strings.TrimSpace(auth.SecretMount.SecretName)
 		}
 		if auth.SecretEnvRef != nil {
-			settings.EnvSecretName = auth.SecretEnvRef.SecretName
+			settings.EnvSecretName = strings.TrimSpace(auth.SecretEnvRef.SecretName)
 		}
 	}
 	return settings
@@ -871,10 +875,25 @@ func extractResultJSON(logs string) json.RawMessage {
 	if obj := parseJSONObject(trimmed); obj != nil {
 		return obj
 	}
-	// Harnesses may log progress before printing the structured result; accept a
-	// JSON object on the final line.
-	if i := strings.LastIndexByte(trimmed, '\n'); i >= 0 {
-		return parseJSONObject(strings.TrimSpace(trimmed[i+1:]))
+	// Pod logs merge stdout and stderr, so a harness may print progress lines
+	// before the structured result, which itself may be pretty-printed over
+	// several lines. Accept the trailing JSON object: try each line that starts
+	// with '{', from the last one backwards, as the start of an object running to
+	// the end of the logs. The attempts are capped to bound the work on huge logs.
+	if !strings.HasSuffix(trimmed, "}") {
+		return nil
+	}
+	const maxCandidates = 64
+	end := len(trimmed)
+	for attempts := 0; attempts < maxCandidates; attempts++ {
+		i := strings.LastIndex(trimmed[:end], "\n{")
+		if i < 0 {
+			return nil
+		}
+		if obj := parseJSONObject(strings.TrimSpace(trimmed[i+1:])); obj != nil {
+			return obj
+		}
+		end = i
 	}
 	return nil
 }
