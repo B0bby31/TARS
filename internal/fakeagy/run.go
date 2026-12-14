@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/b0bby31/tars/pkg/contract"
@@ -42,11 +45,19 @@ func (r *runner) close() {
 }
 
 // run executes every step, then prints the result. It does not apply ExitCode.
+// Cancellation is checked before every step and before the result, so a
+// SIGTERM or print timeout is never masked by the script's own exit code.
 func (r *runner) run(ctx context.Context, s Script) error {
 	for i, st := range s.Steps {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("before step %d (%s): %w", i, describe(st), err)
+		}
 		if err := r.step(ctx, st); err != nil {
 			return fmt.Errorf("step %d (%s): %w", i, describe(st), err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("before result: %w", err)
 	}
 	if len(s.Result) > 0 {
 		if _, err := fmt.Fprintf(r.stdout, "%s\n", compactJSON(s.Result)); err != nil {
@@ -105,13 +116,20 @@ func (r *runner) call(ctx context.Context, st Step) error {
 		return ctx.Err()
 	}
 
+	// failed means the server answered with an error. Anything else that
+	// prevented an answer (HTTP errors from the router, dropped connections)
+	// fails the step even when ExpectError is set.
 	var text string
-	failed := callErr != nil
-	if callErr != nil {
-		text = callErr.Error()
-	} else {
+	var failed bool
+	switch {
+	case callErr == nil:
 		text = contentText(res.Content)
 		failed = res.IsError
+	case isServerError(callErr):
+		text = callErr.Error()
+		failed = true
+	default:
+		return fmt.Errorf("transport error: %w", callErr)
 	}
 
 	switch {
@@ -210,6 +228,25 @@ func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return base.RoundTrip(req)
 }
 
+// isServerError reports whether err is a JSON-RPC error the MCP server sent
+// (e.g. unknown tool, invalid params). The SDK also wraps client-side
+// transport failures in jsonrpc.Error, using implementation-defined codes in
+// the -32000..-32099 range (e.g. -32005 "rejected by transport" for an HTTP
+// 502 from sandbox-router), so only the predefined JSON-RPC 2.0 codes count.
+func isServerError(err error) bool {
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	switch rpcErr.Code {
+	case jsonrpc.CodeParseError, jsonrpc.CodeInvalidRequest, jsonrpc.CodeMethodNotFound,
+		jsonrpc.CodeInvalidParams, jsonrpc.CodeInternalError:
+		return true
+	default:
+		return false
+	}
+}
+
 func contentText(content []mcp.Content) string {
 	var parts []string
 	for _, c := range content {
@@ -243,7 +280,11 @@ func truncate(s string) string {
 	if len(s) <= limit {
 		return s
 	}
-	return s[:limit] + "...(truncated)"
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...(truncated)"
 }
 
 func compactJSON(raw []byte) string {

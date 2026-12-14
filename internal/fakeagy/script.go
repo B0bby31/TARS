@@ -25,7 +25,10 @@ import (
 // ScriptMarker prefixes the base64url-encoded Script inside a task prompt.
 const ScriptMarker = "fake-agy-script:"
 
-var scriptTokenRE = regexp.MustCompile(regexp.QuoteMeta(ScriptMarker) + `([A-Za-z0-9_-]+)`)
+// scriptTokenRE captures the base64url token after the marker. The token ends at
+// the first character outside the base64url alphabet, because the orchestrator
+// wraps the prompt and may follow it with punctuation (e.g. "..., 4) validate").
+var scriptTokenRE = regexp.MustCompile(regexp.QuoteMeta(ScriptMarker) + `([A-Za-z0-9_-]*)(.?)`)
 
 // ErrNoScript is returned by ExtractScript when the prompt carries no script marker.
 var ErrNoScript = errors.New("prompt does not contain a " + ScriptMarker + " token")
@@ -54,9 +57,10 @@ const DefaultServer = "sandbox"
 type Script struct {
 	// Steps run in order; the first failing step aborts the run with exit code 1.
 	Steps []Step `json:"steps,omitempty"`
-	// Result, when set, is written to stdout as a single compact JSON line after
-	// all steps succeed. The orchestrator only extracts result_json when the whole
-	// log is one JSON object, so scripts that need it should not print anything else.
+	// Result, when set, must be a JSON object. It is written to stdout as a single
+	// compact JSON line after all steps succeed. The orchestrator only extracts
+	// result_json when the whole log is one JSON object, so scripts that need it
+	// should not print anything else.
 	Result json.RawMessage `json:"result,omitempty"`
 	// ExitCode is returned after all steps succeed.
 	ExitCode int `json:"exit_code,omitempty"`
@@ -78,7 +82,9 @@ type Step struct {
 	// OpCall
 	Tool string         `json:"tool,omitempty"`
 	Args map[string]any `json:"args,omitempty"`
-	// ExpectError makes the step succeed only if the call fails.
+	// ExpectError makes the step succeed only if the server reports an error:
+	// a tool error result (isError) or a JSON-RPC error. Transport failures
+	// (router 5xx, dropped connections) always fail the step.
 	ExpectError bool `json:"expect_error,omitempty"`
 	// ExpectContains must appear in the tool's text output (or error message).
 	ExpectContains string `json:"expect_contains,omitempty"`
@@ -112,8 +118,11 @@ func (s Script) Validate() error {
 			return fmt.Errorf("steps[%d] (%s): %w", i, st.Op, err)
 		}
 	}
-	if len(s.Result) > 0 && !json.Valid(s.Result) {
-		return errors.New("result is not valid JSON")
+	if len(s.Result) > 0 {
+		var obj map[string]any
+		if err := json.Unmarshal(s.Result, &obj); err != nil || obj == nil {
+			return errors.New("result must be a JSON object")
+		}
 	}
 	if s.ExitCode < 0 || s.ExitCode > 255 {
 		return fmt.Errorf("exit_code %d out of range 0-255", s.ExitCode)
@@ -131,8 +140,12 @@ func (st Step) validate() error {
 		}
 		return nil
 	case OpSleep:
-		if _, err := time.ParseDuration(st.Duration); err != nil {
+		d, err := time.ParseDuration(st.Duration)
+		if err != nil {
 			return fmt.Errorf("invalid duration: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("duration %s must not be negative", d)
 		}
 		return nil
 	case OpCall:
@@ -161,12 +174,21 @@ func (s Script) Prompt() string {
 }
 
 // ExtractScript finds, decodes, and validates the script embedded in prompt.
+// It returns ErrNoScript only when the marker is absent; a marker with an
+// empty or malformed token is an error, never a silent fallback.
 func ExtractScript(prompt string) (Script, error) {
 	m := scriptTokenRE.FindStringSubmatch(prompt)
 	if m == nil {
 		return Script{}, ErrNoScript
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(m[1])
+	token, next := m[1], m[2]
+	if token == "" {
+		return Script{}, fmt.Errorf("empty or malformed %s token", ScriptMarker)
+	}
+	if next == "+" || next == "/" || next == "=" {
+		return Script{}, fmt.Errorf("%s token uses standard base64 (%q); use base64url without padding (Script.Prompt)", ScriptMarker, next)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return Script{}, fmt.Errorf("decode script token: %w", err)
 	}

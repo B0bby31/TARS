@@ -78,15 +78,17 @@ COPY cmd/fake-agy/ ./cmd/fake-agy/
 COPY internal/fakeagy/ ./internal/fakeagy/
 COPY pkg/ ./pkg/
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+# Cache mounts keep downloaded modules and build output across builds, so
+# editing internal/fakeagy does not re-download the MCP SDK.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/agy ./cmd/fake-agy
 
 
-# End-to-end test image: identical to the production image except that
-# /usr/local/bin/agy is the scripted fake (internal/fakeagy), so no model
-# credentials or agy download are needed. Build with `--target e2e`.
-# Must stay above the production stage: an untargeted build uses the last stage.
-FROM gcr.io/distroless/cc-debian13:nonroot AS e2e
+# Shared runtime for the e2e and production images. Everything except the agy
+# binary lives here so the two images cannot drift apart.
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime-base
 
 ENV HOME="/home/agy" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
@@ -95,32 +97,25 @@ ENV HOME="/home/agy" \
     BRAIN_AGY_BIN="/usr/local/bin/agy"
 
 WORKDIR /home/agy
+
+COPY --from=runner-builder --chown=65532:65532 --chmod=0555 /out/tars-brain-runner /usr/local/bin/tars-brain-runner
+COPY --from=runner-builder --chown=65532:65532 /out/app /app
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/tars-brain-runner"]
+CMD ["run"]
+
+
+# End-to-end test image: /usr/local/bin/agy is the scripted fake
+# (internal/fakeagy), so no model credentials or agy download are needed.
+# Build with `--target e2e`.
+FROM runtime-base AS e2e
 
 COPY --from=fake-agy-builder --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
-COPY --from=runner-builder --chown=65532:65532 --chmod=0555 /out/tars-brain-runner /usr/local/bin/tars-brain-runner
-COPY --from=runner-builder --chown=65532:65532 /out/app /app
-
-USER 65532:65532
-
-ENTRYPOINT ["/usr/local/bin/tars-brain-runner"]
-CMD ["run"]
 
 
-FROM gcr.io/distroless/cc-debian13:nonroot AS production
-
-ENV HOME="/home/agy" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    AGY_CLI_DISABLE_AUTO_UPDATE="true" \
-    BRAIN_SETTINGS_FILE="/app/settings.json" \
-    BRAIN_AGY_BIN="/usr/local/bin/agy"
-
-WORKDIR /home/agy
+# Production image. Must stay the last stage: an untargeted build uses it.
+FROM runtime-base AS production
 
 COPY --from=agy-fetcher --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
-COPY --from=runner-builder --chown=65532:65532 --chmod=0555 /out/tars-brain-runner /usr/local/bin/tars-brain-runner
-COPY --from=runner-builder --chown=65532:65532 /out/app /app
-
-USER 65532:65532
-
-ENTRYPOINT ["/usr/local/bin/tars-brain-runner"]
-CMD ["run"]

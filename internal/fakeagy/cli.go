@@ -37,8 +37,13 @@ type Flags struct {
 	LogFile              string
 }
 
-// ParseArgs parses agy argv (without argv[0]). Unknown flags and positional
-// arguments are rejected so drift in tars-brain-runner's argv fails loudly.
+// requiredFlags are always passed by tars-brain-runner; dropping one would
+// weaken the Brain's lockdown, so their absence is drift too.
+var requiredFlags = []string{"p", "settings", "disable-slash-commands"}
+
+// ParseArgs parses agy argv (without argv[0]). Unknown flags, positional
+// arguments and missing required flags are rejected so drift in
+// tars-brain-runner's argv fails loudly in either direction.
 func ParseArgs(args []string) (Flags, error) {
 	var f Flags
 	fs := flag.NewFlagSet("agy", flag.ContinueOnError)
@@ -58,8 +63,24 @@ func ParseArgs(args []string) (Flags, error) {
 	if fs.NArg() > 0 {
 		return Flags{}, fmt.Errorf("unexpected positional arguments: %q", fs.Args())
 	}
+	set := map[string]bool{}
+	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	for _, name := range requiredFlags {
+		if !set[name] {
+			return Flags{}, fmt.Errorf("required flag -%s not passed", name)
+		}
+	}
 	if strings.TrimSpace(f.Prompt) == "" {
-		return Flags{}, errors.New("-p must be set and non-empty")
+		return Flags{}, errors.New("-p must be non-empty")
+	}
+	if strings.TrimSpace(f.Settings) == "" {
+		return Flags{}, errors.New("--settings must be non-empty")
+	}
+	if !f.DisableSlashCommands {
+		return Flags{}, errors.New("--disable-slash-commands must be true")
+	}
+	if f.PrintTimeout < 0 {
+		return Flags{}, fmt.Errorf("--print-timeout %s must not be negative", f.PrintTimeout)
 	}
 	return f, nil
 }
@@ -77,10 +98,8 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		return fail(ExitUsage, "%v", err)
 	}
 
-	if flags.Settings != "" {
-		if err := checkJSONFile(flags.Settings); err != nil {
-			return fail(ExitStepFailed, "settings: %v", err)
-		}
+	if err := checkJSONFile(flags.Settings); err != nil {
+		return fail(ExitStepFailed, "settings: %v", err)
 	}
 
 	home := getenv("HOME")
@@ -123,12 +142,26 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 	return script.ExitCode
 }
 
-// loadSeededHome checks the files tars-brain-runner seed-home copies into
+// loadSeededHome checks everything tars-brain-runner seed-home writes into
 // $HOME and returns the parsed MCP config.
 func loadSeededHome(home string) (contract.MCPConfig, error) {
 	geminiDir := filepath.Join(home, ".gemini")
-	if _, err := os.Stat(filepath.Join(geminiDir, "GEMINI.md")); err != nil {
+	agyCliDir := filepath.Join(geminiDir, "antigravity-cli")
+
+	if err := checkNonEmptyFile(filepath.Join(geminiDir, "GEMINI.md")); err != nil {
 		return contract.MCPConfig{}, fmt.Errorf("policy: %w", err)
+	}
+	if err := checkJSONFile(filepath.Join(agyCliDir, "settings.json")); err != nil {
+		return contract.MCPConfig{}, fmt.Errorf("settings: %w", err)
+	}
+	// seed-home makes the MCP schema cache read-only so agy loads tools eagerly.
+	mcpCache := filepath.Join(agyCliDir, "mcp")
+	info, err := os.Stat(mcpCache)
+	if err != nil {
+		return contract.MCPConfig{}, fmt.Errorf("mcp cache dir: %w", err)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o500 {
+		return contract.MCPConfig{}, fmt.Errorf("mcp cache dir %s: want directory with mode 0500, got %s", mcpCache, info.Mode())
 	}
 
 	raw, err := os.ReadFile(filepath.Join(geminiDir, "config", contract.MCPConfigFile))
@@ -143,6 +176,20 @@ func loadSeededHome(home string) (contract.MCPConfig, error) {
 		return contract.MCPConfig{}, fmt.Errorf("validate %s: %w", contract.MCPConfigFile, err)
 	}
 	return cfg, nil
+}
+
+func checkNonEmptyFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("%s is empty", path)
+	}
+	return nil
 }
 
 func checkJSONFile(path string) error {

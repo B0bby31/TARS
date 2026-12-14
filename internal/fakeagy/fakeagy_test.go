@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -73,9 +75,23 @@ func newHandsEnv(t *testing.T) *handsEnv {
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)
 
+	// flaky serves MCP normally but fails every tools/call with 502, like a
+	// sandbox-router that lost its backend after the session was set up.
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte(`"tools/call"`)) {
+			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handsHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(flaky.Close)
+
 	mcpCfg := orchestrator.BuildMCPConfig(srv.URL, testSandboxID, testSandboxNS, 8000, "mcp")
+	mcpCfg.MCPServers["flaky"] = contract.MCPServer{ServerURL: flaky.URL + "/mcp"}
 	writeJSON(t, filepath.Join(env.home, ".gemini", "config", contract.MCPConfigFile), mcpCfg)
-	writeFile(t, filepath.Join(env.home, ".gemini", "GEMINI.md"), "# policy\n")
+	seedHome(t, env.home)
 	env.settings = filepath.Join(root, "settings.json")
 	writeFile(t, env.settings, `{"disableSlashCommands": true}`)
 
@@ -114,9 +130,49 @@ func (e *handsEnv) argv(s Script) []string {
 
 func (e *handsEnv) run(t *testing.T, ctx context.Context, s Script) (int, string, string) {
 	t.Helper()
+	return e.runArgv(ctx, e.argv(s))
+}
+
+func (e *handsEnv) runArgv(ctx context.Context, argv []string) (int, string, string) {
 	var stdout, stderr bytes.Buffer
-	code := Main(ctx, e.argv(s), e.getenv, &stdout, &stderr)
+	code := Main(ctx, argv, e.getenv, &stdout, &stderr)
 	return code, stdout.String(), stderr.String()
+}
+
+// seedHome writes the files tars-brain-runner seed-home leaves besides mcp_config.json.
+func seedHome(t *testing.T, home string) {
+	t.Helper()
+	writeFile(t, filepath.Join(home, ".gemini", "GEMINI.md"), "# policy\n")
+	agyCli := filepath.Join(home, ".gemini", "antigravity-cli")
+	writeFile(t, filepath.Join(agyCli, "settings.json"), `{"disableSlashCommands": true}`)
+	mcpCache := filepath.Join(agyCli, "mcp")
+	if err := os.MkdirAll(mcpCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(mcpCache, 0o500); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// withFlag returns a copy of argv with the value after name replaced (or removed with name when drop).
+func withFlag(t *testing.T, argv []string, name, value string, drop bool) []string {
+	t.Helper()
+	out := slices.Clone(argv)
+	for i, a := range out {
+		if a != name {
+			continue
+		}
+		if drop {
+			if i+1 < len(out) && !strings.HasPrefix(out[i+1], "-") {
+				return slices.Delete(out, i, i+2)
+			}
+			return slices.Delete(out, i, i+1)
+		}
+		out[i+1] = value
+		return out
+	}
+	t.Fatalf("flag %s not in argv %q", name, argv)
+	return nil
 }
 
 func TestScriptSurvivesTaskInstructionWrapping(t *testing.T) {
@@ -168,7 +224,7 @@ func TestMainDrivesHandsOverMCP(t *testing.T) {
 		Call("write_file", map[string]any{"path": "repo/hello.txt", "content": "hello hands\n"}),
 		Call("edit_file", map[string]any{"path": "repo/hello.txt", "target": "hands", "replacement": "e2e"}),
 		{Op: OpCall, Tool: "read_file", Args: map[string]any{"path": "repo/hello.txt"}, ExpectContains: "hello e2e", Print: true},
-		{Op: OpCall, Tool: "read_file", Args: map[string]any{"path": "../../etc/passwd"}, ExpectError: true},
+		{Op: OpCall, Tool: "read_file", Args: map[string]any{"path": "../../etc/passwd"}, ExpectError: true, ExpectContains: "outside workspace"},
 		Raw([]byte("nul\x00byte\n")),
 	}, Result: json.RawMessage(`{ "status": "done" }`)}
 
@@ -240,12 +296,10 @@ func TestMainExitCodes(t *testing.T) {
 	})
 
 	t.Run("print timeout", func(t *testing.T) {
-		argv := env.argv(Script{Steps: []Step{Sleep(time.Minute)}})
-		argv[len(argv)-3] = "100ms" // --print-timeout value
-		var stdout, stderr bytes.Buffer
-		code := Main(context.Background(), argv, env.getenv, &stdout, &stderr)
+		argv := withFlag(t, env.argv(Script{Steps: []Step{Sleep(time.Minute)}}), "--print-timeout", "100ms", false)
+		code, _, stderr := env.runArgv(context.Background(), argv)
 		if code != ExitTimeout {
-			t.Fatalf("exit %d, stderr %q", code, stderr.String())
+			t.Fatalf("exit %d, stderr %q", code, stderr)
 		}
 	})
 
@@ -271,7 +325,8 @@ func TestMainRequiresSeededHome(t *testing.T) {
 func TestMainWithoutScriptListsTools(t *testing.T) {
 	env := newHandsEnv(t)
 	var stdout, stderr bytes.Buffer
-	code := Main(context.Background(), []string{"-p", "fix the bug please"}, env.getenv, &stdout, &stderr)
+	argv := withFlag(t, env.argv(Script{}), "-p", "fix the bug please", false)
+	code := Main(context.Background(), argv, env.getenv, &stdout, &stderr)
 	if code != 0 || !strings.HasPrefix(stdout.String(), "tools[sandbox]: ") || !strings.Contains(stdout.String(), "write_file") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
 	}
@@ -293,5 +348,159 @@ func writeFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExtractScriptRejectsMalformedMarkers(t *testing.T) {
+	valid := Script{Steps: []Step{Log("x")}}.Prompt()
+	for name, prompt := range map[string]string{
+		"empty at end":          "implement: " + ScriptMarker,
+		"empty before space":    ScriptMarker + " and more",
+		"padding only":          ScriptMarker + "===",
+		"standard base64 +":     ScriptMarker + "eyJzdGVw+cyI6W119",
+		"standard base64 /":     ScriptMarker + "eyJzdGVw/cyI6W119",
+		"padded":                valid + "==",
+		"not base64 JSON":       ScriptMarker + "bm90IGpzb24",
+		"truncated base64 JSON": valid[:len(valid)-3],
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ExtractScript(prompt)
+			if err == nil || errors.Is(err, ErrNoScript) {
+				t.Fatalf("want decode error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestScriptValidateErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		script Script
+		want   string
+	}{
+		"negative sleep":     {Script{Steps: []Step{{Op: OpSleep, Duration: "-1s"}}}, "must not be negative"},
+		"bad sleep":          {Script{Steps: []Step{{Op: OpSleep, Duration: "soon"}}}, "invalid duration"},
+		"bad raw base64":     {Script{Steps: []Step{{Op: OpRaw, Base64: "!!"}}}, "invalid base64"},
+		"call without tool":  {Script{Steps: []Step{{Op: OpCall}}}, "tool must be set"},
+		"missing op":         {Script{Steps: []Step{{}}}, "op must be set"},
+		"invalid result":     {Script{Result: json.RawMessage(`{"a":`)}, "JSON object"},
+		"non-object result":  {Script{Result: json.RawMessage(`[1,2]`)}, "JSON object"},
+		"null result":        {Script{Result: json.RawMessage(`null`)}, "JSON object"},
+		"exit code too high": {Script{ExitCode: 256}, "out of range"},
+		"exit code negative": {Script{ExitCode: -1}, "out of range"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := tc.script.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestParseArgsRequiresRunnerFlags(t *testing.T) {
+	env := newHandsEnv(t)
+	base := env.argv(Script{})
+	if _, err := ParseArgs(base); err != nil {
+		t.Fatalf("runner argv rejected: %v", err)
+	}
+	for name, argv := range map[string][]string{
+		"missing -p":                       withFlag(t, base, "-p", "", true),
+		"empty -p":                         withFlag(t, base, "-p", "  ", false),
+		"missing --settings":               withFlag(t, base, "--settings", "", true),
+		"missing --disable-slash-commands": withFlag(t, base, "--disable-slash-commands", "", true),
+		"negative --print-timeout":         withFlag(t, base, "--print-timeout", "-5s", false),
+		"slash commands explicitly false":  append(withFlag(t, base, "--disable-slash-commands", "", true), "--disable-slash-commands=false"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseArgs(argv); err == nil {
+				t.Fatalf("argv accepted: %q", argv)
+			}
+		})
+	}
+}
+
+func TestMainStepExpectationFailures(t *testing.T) {
+	env := newHandsEnv(t)
+	for name, tc := range map[string]struct {
+		step Step
+		want string
+	}{
+		"expect_error but tool succeeds": {
+			Step{Op: OpCall, Tool: "list_files", ExpectError: true}, "expected tool error",
+		},
+		"expect_contains mismatch": {
+			Step{Op: OpCall, Tool: "list_files", ExpectContains: "no-such-file.txt"}, "does not contain",
+		},
+		"expect_tools missing": {
+			ListTools("write_file", "teleport"), "missing tools [teleport]",
+		},
+		"unknown tool is an expected server error": {
+			Step{Op: OpCall, Tool: "teleport", ExpectError: true, ExpectContains: "teleport"}, "",
+		},
+		"router 502 does not satisfy expect_error": {
+			Step{Op: OpCall, Server: "flaky", Tool: "list_files", ExpectError: true}, "transport error",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, _, stderr := env.run(t, context.Background(), Script{Steps: []Step{tc.step}})
+			if tc.want == "" {
+				if code != 0 {
+					t.Fatalf("exit %d, stderr %q", code, stderr)
+				}
+				return
+			}
+			if code != ExitStepFailed || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("exit %d, want stderr containing %q, got %q", code, tc.want, stderr)
+			}
+		})
+	}
+}
+
+func TestMainCancelledBeforeOutputDoesNotMaskInterrupt(t *testing.T) {
+	env := newHandsEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	code, stdout, _ := env.run(t, ctx, Script{
+		Steps:  []Step{Log("must not print"), Raw([]byte("nor this"))},
+		Result: json.RawMessage(`{"ok":true}`),
+	})
+	if code != ExitInterrupted || stdout != "" {
+		t.Fatalf("exit %d, stdout %q", code, stdout)
+	}
+}
+
+func TestMainRejectsIncompleteSeededHome(t *testing.T) {
+	for name, breakHome := range map[string]func(t *testing.T, home string){
+		"empty GEMINI.md": func(t *testing.T, home string) {
+			writeFile(t, filepath.Join(home, ".gemini", "GEMINI.md"), "")
+		},
+		"GEMINI.md is a directory": func(t *testing.T, home string) {
+			p := filepath.Join(home, ".gemini", "GEMINI.md")
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing agy settings": func(t *testing.T, home string) {
+			if err := os.Remove(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"writable mcp cache": func(t *testing.T, home string) {
+			if err := os.Chmod(filepath.Join(home, ".gemini", "antigravity-cli", "mcp"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newHandsEnv(t)
+			breakHome(t, env.home)
+			code, _, stderr := env.run(t, context.Background(), Script{})
+			if code != ExitStepFailed || !strings.Contains(stderr, "seeded home") {
+				t.Fatalf("exit %d, stderr %q", code, stderr)
+			}
+		})
 	}
 }
