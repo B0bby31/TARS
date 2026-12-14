@@ -17,10 +17,11 @@ import (
 const maxTarExtractBytes int64 = 64 << 20 // 64 MiB
 
 type seedConfig struct {
-	HomeDir      string
-	OAuthSeedDir string
-	TaskCfgDir   string
-	SettingsFile string
+	HomeDir       string
+	OAuthSeedDir  string
+	TaskCfgDir    string
+	SkillPacksDir string
+	SettingsFile  string
 }
 
 func seedHome(cfg seedConfig) error {
@@ -50,16 +51,21 @@ func seedHome(cfg seedConfig) error {
 		return fmt.Errorf("copy mcp_config.json: %w", err)
 	}
 
-	// The Brain Contract's policy is POLICY.md; agy reads it as GEMINI.md.
-	// Older orchestrators only wrote GEMINI.md, so fall back to it.
-	policySrc := filepath.Join(cfg.TaskCfgDir, contract.PolicyFile)
-	if _, err := os.Stat(policySrc); errors.Is(err, os.ErrNotExist) {
-		policySrc = filepath.Join(cfg.TaskCfgDir, "GEMINI.md")
-	} else if err != nil {
-		return fmt.Errorf("stat %s: %w", policySrc, err)
+	manifest, err := loadSkillsManifest(cfg.TaskCfgDir)
+	if err != nil {
+		return err
+	}
+
+	policySrc, policyLabel, err := resolvePolicySource(cfg, manifest)
+	if err != nil {
+		return err
 	}
 	if err := copyFile(policySrc, filepath.Join(geminiDir, "GEMINI.md"), 0o600); err != nil {
-		return fmt.Errorf("copy policy %s: %w", filepath.Base(policySrc), err)
+		return fmt.Errorf("copy policy %s: %w", policyLabel, err)
+	}
+
+	if err := seedSkills(cfg.SkillPacksDir, geminiConfigDir, manifest); err != nil {
+		return fmt.Errorf("seed skills: %w", err)
 	}
 
 	// Render agy settings from the image's base settings plus the task's

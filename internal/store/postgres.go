@@ -82,13 +82,13 @@ const taskSelectColumns = `
 	task_id, parent_task_id, depth, profile, status, prompt, branch_prefix,
 	repo_url, branch_name, timeout_seconds, hands_claim_name, hands_namespace,
 	hands_sandbox_id, brain_job_name, error_message, created_at, started_at,
-	running_at, finished_at, result_json, logs_text, profile_spec
+	running_at, finished_at, result_json, logs_text, profile_spec, skill_packs
 `
 
 func scanTask(row pgx.Row) (*Task, error) {
 	var t Task
 	var status string
-	var resultBytes, profileSpecBytes []byte
+	var resultBytes, profileSpecBytes, skillPacksBytes []byte
 
 	err := row.Scan(
 		&t.TaskID,
@@ -113,6 +113,7 @@ func scanTask(row pgx.Row) (*Task, error) {
 		&resultBytes,
 		&t.LogsText,
 		&profileSpecBytes,
+		&skillPacksBytes,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -128,17 +129,23 @@ func scanTask(row pgx.Row) (*Task, error) {
 	if len(profileSpecBytes) > 0 {
 		t.ProfileSpec = json.RawMessage(profileSpecBytes)
 	}
+	if len(skillPacksBytes) > 0 {
+		t.SkillPacks = json.RawMessage(skillPacksBytes)
+	}
 	return &t, nil
 }
 
 // CreateTask inserts a new task record.
 func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
-	var resultArg, profileSpecArg any
+	var resultArg, profileSpecArg, skillPacksArg any
 	if len(task.ResultJSON) > 0 {
 		resultArg = []byte(task.ResultJSON)
 	}
 	if len(task.ProfileSpec) > 0 {
 		profileSpecArg = []byte(task.ProfileSpec)
+	}
+	if len(task.SkillPacks) > 0 {
+		skillPacksArg = []byte(task.SkillPacks)
 	}
 	createdAt := task.CreatedAt
 	if createdAt.IsZero() {
@@ -150,12 +157,12 @@ func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
 			task_id, parent_task_id, depth, profile, status, prompt, branch_prefix,
 			repo_url, branch_name, timeout_seconds, hands_claim_name, hands_namespace,
 			hands_sandbox_id, brain_job_name, error_message, created_at, started_at,
-			running_at, finished_at, result_json, logs_text, profile_spec
+			running_at, finished_at, result_json, logs_text, profile_spec, skill_packs
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11, $12,
 			$13, $14, $15, $16, $17,
-			$18, $19, $20, $21, $22
+			$18, $19, $20, $21, $22, $23
 		)
 	`,
 		task.TaskID,
@@ -180,6 +187,7 @@ func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
 		resultArg,
 		task.LogsText,
 		profileSpecArg,
+		skillPacksArg,
 	)
 	return err
 }

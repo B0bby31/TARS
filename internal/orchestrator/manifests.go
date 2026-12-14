@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"path"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -11,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 	"github.com/b0bby31/tars/pkg/contract"
 )
 
@@ -64,6 +67,8 @@ type TaskConfigFiles struct {
 	MCP          contract.MCPConfig
 	Policy       string
 	Capabilities contract.Capabilities
+	// Skills is written as skills.json when non-nil and non-empty.
+	Skills *contract.SkillsManifest
 	// OutputSchema is written as output_schema.json when non-empty.
 	OutputSchema json.RawMessage
 }
@@ -121,11 +126,25 @@ func BuildTaskConfigMapForTask(
 	if err != nil {
 		return nil, fmt.Errorf("marshal capabilities.json: %w", err)
 	}
+	hasInlinePolicy := strings.TrimSpace(files.Policy) != ""
+	hasPolicyFrom := files.Skills != nil && files.Skills.PolicyFrom != nil
 	data := map[string]string{
 		contract.MCPConfigFile:    string(mcpJSON),
 		contract.CapabilitiesFile: string(capsJSON),
-		contract.PolicyFile:       files.Policy,
-		"GEMINI.md":               files.Policy, // agy reads its policy from GEMINI.md
+	}
+	if hasInlinePolicy || !hasPolicyFrom {
+		data[contract.PolicyFile] = files.Policy
+		data["GEMINI.md"] = files.Policy // agy reads its policy from GEMINI.md
+	}
+	if files.Skills != nil && (len(files.Skills.Skills) > 0 || files.Skills.PolicyFrom != nil) {
+		if err := files.Skills.Validate(); err != nil {
+			return nil, fmt.Errorf("validate skills: %w", err)
+		}
+		skillsJSON, err := json.MarshalIndent(files.Skills, "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("marshal skills.json: %w", err)
+		}
+		data[contract.SkillsFile] = string(skillsJSON)
 	}
 	if len(files.OutputSchema) > 0 {
 		var schema bytes.Buffer
@@ -163,6 +182,12 @@ func BuildTaskConfigMapForTask(
 	return cm, nil
 }
 
+// SkillPackMount binds a resolved SkillPack CR name to its volume source.
+type SkillPackMount struct {
+	Name   string                   `json:"name"`
+	Source v1alpha1.SkillPackSource `json:"source"`
+}
+
 // BrainSettings are the per-profile Brain container settings.
 type BrainSettings struct {
 	Image  string
@@ -173,6 +198,9 @@ type BrainSettings struct {
 	// EnvSecretName, when set, is injected into the agy container with envFrom
 	// (brain.auth.secretEnvRef, e.g. API keys).
 	EnvSecretName string
+	// SkillPacks are mounted read-only under /skill-packs/<name> on the seed-home
+	// initContainer ONLY so the Brain container only receives declared skills.
+	SkillPacks []SkillPackMount
 }
 
 // DefaultBrainSettings returns the Brain settings from orchestrator config.
@@ -270,6 +298,46 @@ func BuildBrainJobWithSettings(
 			LocalObjectReference: corev1.LocalObjectReference{Name: cmName},
 		}},
 	})
+	if len(brain.SkillPacks) > 0 {
+		packs := append([]SkillPackMount(nil), brain.SkillPacks...)
+		sort.Slice(packs, func(i, j int) bool { return packs[i].Name < packs[j].Name })
+		seenPacks := make(map[string]bool, len(packs))
+		idx := 0
+		for _, pack := range packs {
+			if pack.Name == "" || seenPacks[pack.Name] {
+				continue
+			}
+			seenPacks[pack.Name] = true
+			var src corev1.VolumeSource
+			switch {
+			case pack.Source.OCI != nil:
+				src = corev1.VolumeSource{
+					Image: &corev1.ImageVolumeSource{
+						Reference:  pack.Source.OCI.Reference,
+						PullPolicy: corev1.PullPolicy(pack.Source.OCI.PullPolicy),
+					},
+				}
+			case pack.Source.ConfigMapRef != nil:
+				src = corev1.VolumeSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{
+							Name: pack.Source.ConfigMapRef.Name,
+						},
+					},
+				}
+			default:
+				continue
+			}
+			volName := fmt.Sprintf("skillpack-%d", idx)
+			idx++
+			volumes = append(volumes, corev1.Volume{Name: volName, VolumeSource: src})
+			seedMounts = append(seedMounts, corev1.VolumeMount{
+				Name:      volName,
+				MountPath: path.Join(contract.SkillPacksDir, pack.Name),
+				ReadOnly:  true,
+			})
+		}
+	}
 	if cfg.BrainOutputFormat != "" {
 		agyEnv = append(agyEnv, corev1.EnvVar{Name: "AGY_OUTPUT_FORMAT", Value: cfg.BrainOutputFormat})
 	}

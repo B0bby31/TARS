@@ -306,7 +306,7 @@ func (e *Engine) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.
 	if branchPrefix == "" {
 		branchPrefix = "feat"
 	}
-	profile, profileSpec, err := e.resolveProfileForSubmit(strings.TrimSpace(req.Profile))
+	profile, profileSpec, skillPacks, err := e.resolveProfileForSubmit(strings.TrimSpace(req.Profile))
 	if err != nil {
 		return nil, err
 	}
@@ -328,6 +328,7 @@ func (e *Engine) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.
 		TimeoutSeconds: timeoutSeconds,
 		CreatedAt:      e.now().UTC(),
 		ProfileSpec:    profileSpec,
+		SkillPacks:     skillPacks,
 	}
 
 	if err := e.store.CreateTask(ctx, task); err != nil {
@@ -740,8 +741,9 @@ func (e *Engine) createBrainResources(
 	brainName := "agy-brain-" + task.TaskID
 	cmName := "task-cfg-" + task.TaskID
 
+	skillsManifest := skillsManifestFor(spec)
 	policy := spec.Policy
-	if strings.TrimSpace(policy) == "" {
+	if strings.TrimSpace(policy) == "" && (skillsManifest == nil || skillsManifest.PolicyFrom == nil) {
 		policyBytes, err := os.ReadFile(e.cfg.PolicyFile)
 		if err != nil {
 			return "", fmt.Errorf("read policy file %s: %w", e.cfg.PolicyFile, err)
@@ -749,9 +751,16 @@ func (e *Engine) createBrainResources(
 		policy = string(policyBytes)
 	}
 
+	packs, err := e.taskSkillPacks(task, spec)
+	if err != nil {
+		return "", err
+	}
+	brain := e.brainSettings(spec)
+	brain.SkillPacks = packs
+
 	workspaceDir := orDefault(spec.Hands.WorkspaceDir, e.cfg.SandboxWorkspaceDir)
 	instruction := renderPrompt(spec.PromptTemplate, task.Prompt, task.BranchPrefix, task.TaskID, workspaceDir)
-	jobManifest := BuildBrainJobWithSettings(e.cfg, e.brainSettings(spec), task.TaskID, brainName, cmName, instruction, task.TimeoutSeconds)
+	jobManifest := BuildBrainJobWithSettings(e.cfg, brain, task.TaskID, brainName, cmName, instruction, task.TimeoutSeconds)
 
 	createdJob, err := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Create(
 		ctx,
@@ -781,6 +790,7 @@ func (e *Engine) createBrainResources(
 			MCP:          mcpCfg,
 			Policy:       policy,
 			Capabilities: capabilitiesFor(spec),
+			Skills:       skillsManifest,
 			OutputSchema: spec.OutputSchema,
 		},
 		createdJob,

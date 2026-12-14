@@ -87,16 +87,18 @@ func (s *StaticProfileSource) HasSynced() bool { return true }
 
 // ProfileInfo is the GET /v1/profiles representation of a profile.
 type ProfileInfo struct {
-	Name         string           `json:"name"`
-	Description  string           `json:"description,omitempty"`
-	Source       string           `json:"source"`
-	Harness      string           `json:"harness"`
-	Image        string           `json:"image"`
-	Hands        ProfileHandsInfo `json:"hands"`
-	OutputSchema json.RawMessage  `json:"output_schema,omitempty"`
-	Runnable     bool             `json:"runnable"`
-	Problems     []string         `json:"problems,omitempty"`
-	Warnings     []string         `json:"warnings,omitempty"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	Source       string                 `json:"source"`
+	Harness      string                 `json:"harness"`
+	Image        string                 `json:"image"`
+	Skills       []v1alpha1.SkillRef    `json:"skills,omitempty"`
+	PolicyFrom   *v1alpha1.PolicyFromRef `json:"policy_from,omitempty"`
+	Hands        ProfileHandsInfo       `json:"hands"`
+	OutputSchema json.RawMessage        `json:"output_schema,omitempty"`
+	Runnable     bool                   `json:"runnable"`
+	Problems     []string               `json:"problems,omitempty"`
+	Warnings     []string               `json:"warnings,omitempty"`
 }
 
 // ProfileHandsInfo summarizes a profile's Hands configuration.
@@ -150,27 +152,72 @@ func (e *Engine) lookupProfile(name string) (*v1alpha1.AgentProfile, string, err
 	return nil, "", fmt.Errorf("%w: %q", ErrProfileNotFound, name)
 }
 
-// resolveProfileForSubmit looks up and validates a profile for a new task and
-// returns the spec snapshot stored with the task.
-func (e *Engine) resolveProfileForSubmit(name string) (string, json.RawMessage, error) {
+// resolveProfileForSubmit looks up and validates a profile (and any referenced
+// SkillPacks) for a new task, returning the profile and skill-pack snapshots
+// stored on the task.
+func (e *Engine) resolveProfileForSubmit(name string) (string, json.RawMessage, json.RawMessage, error) {
 	if name == "" {
 		name = DefaultProfileName
 	}
 	if e.profiles != nil && !e.profiles.HasSynced() {
-		return "", nil, ErrProfilesNotSynced
+		return "", nil, nil, ErrProfilesNotSynced
 	}
 	p, _, err := e.lookupProfile(name)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if problems := e.profileProblems(p); len(problems) > 0 {
-		return "", nil, fmt.Errorf("%w: %q: %s", ErrProfileNotRunnable, name, strings.Join(problems, "; "))
+		return "", nil, nil, fmt.Errorf("%w: %q: %s", ErrProfileNotRunnable, name, strings.Join(problems, "; "))
 	}
 	snapshot, err := json.Marshal(p.Spec)
 	if err != nil {
-		return "", nil, fmt.Errorf("snapshot profile %q: %w", name, err)
+		return "", nil, nil, fmt.Errorf("snapshot profile %q: %w", name, err)
 	}
-	return name, snapshot, nil
+	var packsSnapshot json.RawMessage
+	if refs := referencedSkillPacks(&p.Spec); len(refs) > 0 {
+		mounts := make([]SkillPackMount, 0, len(refs))
+		for _, ref := range refs {
+			sp, ok := e.profiles.GetSkillPack(ref)
+			if !ok {
+				return "", nil, nil, fmt.Errorf("%w: %q: SkillPack %q not found", ErrProfileNotRunnable, name, ref)
+			}
+			mounts = append(mounts, SkillPackMount{Name: sp.Metadata.Name, Source: sp.Spec.Source})
+		}
+		packsSnapshot, err = json.Marshal(mounts)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("snapshot skill packs for %q: %w", name, err)
+		}
+	}
+	return name, snapshot, packsSnapshot, nil
+}
+
+// taskSkillPacks returns the SkillPack mounts resolved for a task: its
+// submit-time snapshot, or live lookup for tasks created before SkillPack
+// snapshots existed.
+func (e *Engine) taskSkillPacks(task *store.Task, spec *v1alpha1.AgentProfileSpec) ([]SkillPackMount, error) {
+	if len(task.SkillPacks) > 0 {
+		var mounts []SkillPackMount
+		if err := json.Unmarshal(task.SkillPacks, &mounts); err != nil {
+			return nil, fmt.Errorf("decode skill_packs snapshot: %w", err)
+		}
+		return mounts, nil
+	}
+	refs := referencedSkillPacks(spec)
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	if e.profiles == nil {
+		return nil, fmt.Errorf("resolve skill packs %v: no ProfileSource configured", refs)
+	}
+	mounts := make([]SkillPackMount, 0, len(refs))
+	for _, ref := range refs {
+		sp, ok := e.profiles.GetSkillPack(ref)
+		if !ok {
+			return nil, fmt.Errorf("SkillPack %q not found", ref)
+		}
+		mounts = append(mounts, SkillPackMount{Name: sp.Metadata.Name, Source: sp.Spec.Source})
+	}
+	return mounts, nil
 }
 
 // taskProfile returns the profile a task runs with: its submit-time snapshot,
@@ -226,8 +273,24 @@ func (e *Engine) profileProblems(p *v1alpha1.AgentProfile) []string {
 	if spec.Orchestration != nil && spec.Orchestration.AllowSpawn {
 		problems = append(problems, "orchestration.allowSpawn is not supported until Milestone 4 (/mcp)")
 	}
-	if spec.PolicyFrom != nil && strings.TrimSpace(spec.Policy) == "" {
-		problems = append(problems, "policyFrom is not supported until Milestone 3 (SkillPack mounts); set spec.policy")
+	if manifest := skillsManifestFor(&spec); manifest != nil {
+		if err := manifest.Validate(); err != nil {
+			problems = append(problems, "skills/policyFrom: "+err.Error())
+		}
+	}
+	for _, ref := range referencedSkillPacks(&spec) {
+		if e.profiles == nil {
+			problems = append(problems, fmt.Sprintf("SkillPack %q cannot be resolved without a ProfileSource", ref))
+			continue
+		}
+		sp, ok := e.profiles.GetSkillPack(ref)
+		if !ok {
+			problems = append(problems, fmt.Sprintf("SkillPack %q not found", ref))
+			continue
+		}
+		for _, prob := range SkillPackProblems(sp) {
+			problems = append(problems, fmt.Sprintf("SkillPack %q: %s", ref, prob))
+		}
 	}
 	if t := spec.PromptTemplate; t != "" && !strings.Contains(t, "{{prompt}}") {
 		problems = append(problems, "promptTemplate must contain {{prompt}}")
@@ -243,38 +306,49 @@ func (e *Engine) profileProblems(p *v1alpha1.AgentProfile) []string {
 	return problems
 }
 
+// SkillPackProblems lists the reasons a SkillPack CR is invalid.
+func SkillPackProblems(sp *v1alpha1.SkillPack) []string {
+	var problems []string
+	if sp == nil {
+		return []string{"skill pack is nil"}
+	}
+	if err := contract.ValidateSkillPackName(sp.Metadata.Name); err != nil {
+		problems = append(problems, err.Error())
+	}
+	hasOCI := sp.Spec.Source.OCI != nil
+	hasCM := sp.Spec.Source.ConfigMapRef != nil
+	switch {
+	case !hasOCI && !hasCM:
+		problems = append(problems, "source must configure oci or configMapRef")
+	case hasOCI && hasCM:
+		problems = append(problems, "source must set only one of oci or configMapRef")
+	case hasOCI:
+		if strings.TrimSpace(sp.Spec.Source.OCI.Reference) == "" {
+			problems = append(problems, "source.oci.reference must be set")
+		}
+		switch sp.Spec.Source.OCI.PullPolicy {
+		case "", "Always", "IfNotPresent", "Never":
+		default:
+			problems = append(problems, fmt.Sprintf("source.oci.pullPolicy %q is invalid", sp.Spec.Source.OCI.PullPolicy))
+		}
+	case hasCM:
+		if strings.TrimSpace(sp.Spec.Source.ConfigMapRef.Name) == "" {
+			problems = append(problems, "source.configMapRef.name must be set")
+		}
+	}
+	return problems
+}
+
 // profileWarnings lists non-fatal issues worth surfacing in GET /v1/profiles.
 func (e *Engine) profileWarnings(p *v1alpha1.AgentProfile) []string {
 	var warnings []string
-	if len(p.Spec.Brain.Skills) > 0 {
-		warnings = append(warnings, "brain.skills are not mounted until Milestone 3 (SkillPack mounts)")
-	}
-	refs := map[string]bool{}
-	for _, s := range p.Spec.Brain.Skills {
-		refs[s.SkillPackRef] = true
-	}
-	if p.Spec.PolicyFrom != nil {
-		refs[p.Spec.PolicyFrom.SkillPackRef] = true
-	}
-	var missing []string
-	for ref := range refs {
-		if ref == "" {
-			continue
-		}
-		if e.profiles == nil {
-			missing = append(missing, ref)
-			continue
-		}
-		if _, ok := e.profiles.GetSkillPack(ref); !ok {
-			missing = append(missing, ref)
-		}
-	}
-	sort.Strings(missing)
-	for _, ref := range missing {
-		warnings = append(warnings, fmt.Sprintf("SkillPack %q not found", ref))
-	}
 	if p.Spec.PolicyFrom != nil && strings.TrimSpace(p.Spec.Policy) != "" {
 		warnings = append(warnings, "both policy and policyFrom are set; policyFrom is ignored")
+		if ref := p.Spec.PolicyFrom.SkillPackRef; ref != "" && e.profiles != nil {
+			if _, ok := e.profiles.GetSkillPack(ref); !ok {
+				warnings = append(warnings, fmt.Sprintf("SkillPack %q not found", ref))
+			}
+		}
 	}
 	if p.Spec.Hands.ReadOnly && slices.ContainsFunc(p.Spec.Hands.AllowedTools, allowsSandboxWrites) {
 		warnings = append(warnings, "hands.readOnly is true but allowedTools permit sandbox writes; Hands will reject them")
@@ -314,6 +388,8 @@ func (e *Engine) ListProfiles() []ProfileInfo {
 			Source:      sources[p.Metadata.Name],
 			Harness:     orDefault(p.Spec.Brain.Harness, harnessAgy),
 			Image:       p.Spec.Brain.Image,
+			Skills:      slices.Clone(p.Spec.Brain.Skills),
+			PolicyFrom:  p.Spec.PolicyFrom,
 			Hands: ProfileHandsInfo{
 				Provider:     p.Spec.Hands.Provider,
 				Warmpool:     p.Spec.Hands.Warmpool,
@@ -354,6 +430,48 @@ func capabilitiesFor(spec *v1alpha1.AgentProfileSpec) contract.Capabilities {
 		DisableSlashCommands: true,
 		AllowedTools:         allowed,
 	}
+}
+
+func skillsManifestFor(spec *v1alpha1.AgentProfileSpec) *contract.SkillsManifest {
+	hasPolicyFrom := spec.PolicyFrom != nil && strings.TrimSpace(spec.Policy) == ""
+	if !hasPolicyFrom && len(spec.Brain.Skills) == 0 {
+		return nil
+	}
+	m := &contract.SkillsManifest{}
+	if hasPolicyFrom {
+		m.PolicyFrom = &contract.MountedPolicy{
+			SkillPack:  spec.PolicyFrom.SkillPackRef,
+			SourcePath: spec.PolicyFrom.Path,
+		}
+	}
+	for _, s := range spec.Brain.Skills {
+		m.Skills = append(m.Skills, contract.MountedSkill{
+			SkillPack:  s.SkillPackRef,
+			SourcePath: s.Path,
+		})
+	}
+	return m
+}
+
+func referencedSkillPacks(spec *v1alpha1.AgentProfileSpec) []string {
+	seen := map[string]bool{}
+	for _, s := range spec.Brain.Skills {
+		if s.SkillPackRef != "" {
+			seen[s.SkillPackRef] = true
+		}
+	}
+	if spec.PolicyFrom != nil && strings.TrimSpace(spec.Policy) == "" && spec.PolicyFrom.SkillPackRef != "" {
+		seen[spec.PolicyFrom.SkillPackRef] = true
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // renderPrompt renders a profile's promptTemplate. An empty template keeps the

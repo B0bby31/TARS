@@ -58,13 +58,24 @@ func TestContractJSONRoundTrip(t *testing.T) {
 	}
 
 	skills := SkillsManifest{
+		PolicyFrom: &MountedPolicy{
+			SkillPack:  "local-policies",
+			SourcePath: "policies/security-reviewer.md",
+		},
 		Skills: []MountedSkill{
 			{
 				SkillPack:  "core-workflows",
 				SourcePath: "skills/verification-loop",
 				Name:       "verification-loop",
 			},
+			{
+				SkillPack:  "core-workflows",
+				SourcePath: "rules/go-style.md",
+			},
 		},
+	}
+	if err := skills.Validate(); err != nil {
+		t.Fatalf("SkillsManifest.Validate failed: %v", err)
 	}
 	rawSkills, err := json.Marshal(skills)
 	if err != nil {
@@ -94,5 +105,49 @@ func TestContractValidationErrors(t *testing.T) {
 		},
 	}).Validate(); err == nil {
 		t.Fatal("expected error for empty serverUrl")
+	}
+
+	for name, m := range map[string]SkillsManifest{
+		"empty": {},
+		"bad pack name": {
+			Skills: []MountedSkill{{SkillPack: "Bad_Pack", SourcePath: "skills/a"}},
+		},
+		"leading slash": {
+			Skills: []MountedSkill{{SkillPack: "core", SourcePath: "/skills/a"}},
+		},
+		"traversal": {
+			Skills: []MountedSkill{{SkillPack: "core", SourcePath: "skills/../etc/passwd"}},
+		},
+		"backslash": {
+			Skills: []MountedSkill{{SkillPack: `core`, SourcePath: `skills\a`}},
+		},
+		"bad explicit name": {
+			Skills: []MountedSkill{{SkillPack: "core", SourcePath: "skills/a", Name: "../evil"}},
+		},
+		"duplicate skill target": {
+			Skills: []MountedSkill{
+				{SkillPack: "pack-a", SourcePath: "skills/review"},
+				{SkillPack: "pack-b", SourcePath: "other/review"},
+			},
+		},
+		"duplicate rule target": {
+			Skills: []MountedSkill{
+				{SkillPack: "pack-a", SourcePath: "rules/style.md"},
+				{SkillPack: "pack-b", SourcePath: "rules/nested/style.md"},
+			},
+		},
+		"bad policyFrom": {
+			PolicyFrom: &MountedPolicy{SkillPack: "local-policies", SourcePath: "../secret"},
+		},
+	} {
+		if name == "empty" {
+			if err := m.Validate(); err != nil {
+				t.Fatalf("empty SkillsManifest should validate cleanly: %v", err)
+			}
+			continue
+		}
+		if err := m.Validate(); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
 	}
 }

@@ -1,9 +1,90 @@
-# Starter AgentProfiles and SkillPacks (tars.io/v1alpha1).
+# Starter AgentProfiles, SkillPacks, and local skills/policies ConfigMap (tars.io/v1alpha1).
 #
-# Runnable as of Milestone 2: k8s-gitops, security-reviewer, tdd-implementer.
-# brain.skills are listed for Milestone 3 (SkillPack mounts) and ignored until
-# then; `orchestrator` needs Milestone 4 (/mcp) and shows as not runnable in
-# GET /v1/profiles.
+# Runnable as of Milestone 3: k8s-gitops, security-reviewer, tdd-implementer.
+# `orchestrator` needs Milestone 4 (/mcp) and shows as not runnable in GET /v1/profiles.
+# Note: keep data keys in ConfigMap tars-local-skills synced with skills/local/
+# (enforced by TestStarterProfilesManifest).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-local-skills
+  namespace: agent-orchestrator
+data:
+  policies--security-reviewer.md: |
+    # Security Reviewer Policy
+
+    - You are reviewing, not changing: never attempt to modify files, run commands, commit, push, or open pull requests. The sandbox is read-only and will refuse.
+    - Inspect the repository exclusively through the `sandbox` MCP tools `read_file`, `list_files`, and `search_files`.
+    - Report concrete findings with exact file paths and concise summaries.
+    - Reply with a single JSON object matching the required output schema and nothing else.
+  policies--tdd-implementer.md: |
+    # TDD Implementer Policy
+
+    - Perform all repository inspection, edits, test runs, git operations, and PR creation exclusively through the connected `sandbox` MCP tools.
+    - Write or update a failing test first, make it pass with minimal clean code, then refactor.
+    - Run the relevant test suite before committing; never commit failing tests.
+  policies--orchestrator.md: |
+    # Meta-Orchestrator Policy
+
+    - You coordinate autonomous engineering work solely through the connected `tars` MCP server (`list_profiles`, `spawn_task`, `get_task`, `wait_for_tasks`, `get_task_logs`, `cancel_task`).
+    - Break large goals into bounded child tasks on specialized profiles (e.g., implementer followed by read-only `security-reviewer`), wait on waves, and synthesize results cleanly.
+    - Never claim unverified test runs or files you did not observe in child task results or logs.
+  skills--verification-loop--SKILL.md: |
+    ---
+    name: verification-loop
+    description: >-
+      Run build, lint, static validation, and test checks before committing or
+      opening a pull request. Use whenever making code or Kubernetes manifest
+      changes.
+    ---
+
+    # Verification Loop
+
+    1. Identify the checks applicable to the modified files (unit tests, linters, `kubectl --dry-run=client`, `kustomize build`, `helm lint`).
+    2. Run every check inside the `sandbox` using `run_command` after your final edit.
+    3. Never report checks as passing unless all commands exited 0 after the final edit.
+  skills--security-review--SKILL.md: |
+    ---
+    name: security-review
+    description: >-
+      Read-only security audit checklist for Kubernetes manifests, RBAC, container
+      hardening, and code changes. Use when reviewing a repository, branch, or PR.
+    ---
+
+    # Security Review
+
+    1. Inspect workloads for Pod Security Admission (`restricted`) compliance (`runAsNonRoot`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `automountServiceAccountToken: false`).
+    2. Audit RBAC roles for least privilege and namespace scoping.
+    3. Check for hardcoded secrets, unsafe shell interpolation, and path traversal or symlink-escape risks.
+    4. Classify each verified finding by severity (`critical`, `high`, `medium`, `low`) with exact file paths and concise summaries.
+  skills--tdd-workflow--SKILL.md: |
+    ---
+    name: tdd-workflow
+    description: >-
+      Test-driven implementation workflow (red, green, refactor) inside a writable
+      Hands sandbox. Use when implementing new features or bug fixes with tests.
+    ---
+
+    # TDD Workflow
+
+    1. Inspect existing code and tests in `/workspace/repo` first.
+    2. Add or update focused unit/integration tests covering the desired behavior and edge cases, and observe them fail.
+    3. Implement the minimal clean change to make the suite pass.
+    4. Refactor any duplication while keeping tests green, then commit and open a PR.
+  skills--planning--SKILL.md: |
+    ---
+    name: planning
+    description: >-
+      Decompose complex multi-step engineering goals into safe, parallelizable child
+      tasks and verification gates. Use when acting as the Meta-Orchestrator.
+    ---
+
+    # Orchestration Planning
+
+    1. Call `list_profiles` to inspect runnable worker and reviewer profiles and their capabilities.
+    2. Break the goal into independent child tasks on writable worker profiles, then schedule read-only `security-reviewer` checks against resulting branches/PRs.
+    3. Wait for waves using `wait_for_tasks` and inspect logs or `result_json` before synthesizing the final report.
+---
 apiVersion: tars.io/v1alpha1
 kind: SkillPack
 metadata:
@@ -14,6 +95,21 @@ spec:
   source:
     configMapRef:
       name: tars-local-skills
+---
+apiVersion: tars.io/v1alpha1
+kind: SkillPack
+metadata:
+  name: core-workflows
+  namespace: agent-orchestrator
+spec:
+  description: "Core TARS workflow skills (switch to oci.reference once synced to GHCR)."
+  source:
+    configMapRef:
+      name: tars-local-skills
+    # Alternative on Kubernetes 1.31+ with ImageVolume once sync-skill-packs pushes:
+    # oci:
+    #   reference: ghcr.io/b0bby31/tars-skill-pack-core:sha-1a2b3c4
+    #   pullPolicy: IfNotPresent
 ---
 apiVersion: tars.io/v1alpha1
 kind: AgentProfile
@@ -66,15 +162,9 @@ spec:
     skills:
       - skillPackRef: core-workflows
         path: skills/security-review
-  # Inline until Milestone 3 mounts SkillPacks (then: policyFrom local-policies/policies/security-reviewer.md).
-  policy: |
-    # Security Reviewer Policy
-    - You are reviewing, not changing: never attempt to modify files, run commands,
-      commit, push, or open pull requests. The sandbox is read-only and will refuse.
-    - Inspect the repository only through the `sandbox` MCP tools read_file,
-      list_files and search_files.
-    - Report concrete findings with the file path and a one-line summary.
-    - Reply with a single JSON object matching the required output schema and nothing else.
+  policyFrom:
+    skillPackRef: local-policies
+    path: policies/security-reviewer.md
   hands:
     provider: agent-sandbox
     warmpool: agy-cluster-dev-pool-ro
@@ -126,13 +216,9 @@ spec:
         path: skills/tdd-workflow
       - skillPackRef: core-workflows
         path: skills/verification-loop
-  # Inline until Milestone 3 mounts SkillPacks (then: policyFrom local-policies/policies/tdd-implementer.md).
-  policy: |
-    # TDD Implementer Policy
-    - Perform all repository inspection, edits, test runs, git operations and PR
-      creation exclusively through the connected `sandbox` MCP tools.
-    - Write or update a failing test first, make it pass, then refactor.
-    - Run the relevant test suite before committing; never commit failing tests.
+  policyFrom:
+    skillPackRef: local-policies
+    path: policies/tdd-implementer.md
   hands:
     provider: agent-sandbox
     warmpool: agy-cluster-dev-pool
