@@ -588,6 +588,180 @@ func TestCascadeCancellationAndReconcileTermination(t *testing.T) {
 			t.Fatalf("child status = %s, want Cancelled", gotChild.Status)
 		}
 	})
+
+	t.Run("child that already succeeded in same tick keeps Succeeded status and result_json", func(t *testing.T) {
+		cfg := makeEngineTestConfig(t)
+		memStore := store.NewMemoryStore()
+		kube := fake.NewSimpleClientset()
+		hands := &mockHandsProvider{sandboxID: "sb-done"}
+		var seq atomic.Int64
+		engine := NewEngine(cfg, memStore, kube, hands,
+			WithProfileSource(src),
+			WithTaskIDGenerator(func() (string, error) {
+				return "sc00000" + string(rune('0'+seq.Add(1))), nil
+			}),
+			WithPodLogReader(func(_ context.Context, _, podName, _ string) (string, error) {
+				if strings.Contains(podName, "sc000002") {
+					return `{"ok":true}`, nil
+				}
+				return "", nil
+			}),
+		)
+
+		ctx := context.Background()
+		parent, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "parent", Profile: "orchestrator"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.processQueuedTask(ctx, parent.TaskID)
+
+		child, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "child"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.processQueuedTask(ctx, child.TaskID)
+
+		// Parent pod failed due to DeadlineExceeded in the same tick that child's pod Succeeded.
+		parentPod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+parent.TaskID+"-pod", parent.TaskID, corev1.PodFailed)
+		parentPod.Labels["role"] = "orchestrator"
+		parentPod.Labels["depth"] = "0"
+		if _, err := kube.CoreV1().Pods(cfg.OrchestratorNamespace).Create(ctx, parentPod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		pJob, err := kube.BatchV1().Jobs(cfg.OrchestratorNamespace).Get(ctx, "agy-brain-"+parent.TaskID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pJob.Status.Conditions = []batchv1.JobCondition{{
+			Type:   batchv1.JobFailed,
+			Status: corev1.ConditionTrue,
+			Reason: "DeadlineExceeded",
+		}}
+		if _, err := kube.BatchV1().Jobs(cfg.OrchestratorNamespace).UpdateStatus(ctx, pJob, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		childPod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+child.TaskID+"-pod", child.TaskID, corev1.PodSucceeded)
+		childPod.Labels["depth"] = "1"
+		if _, err := kube.CoreV1().Pods(cfg.OrchestratorNamespace).Create(ctx, childPod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := engine.ReconcileOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		engine.waitForCascades()
+
+		gotParent, _ := memStore.GetTask(ctx, parent.TaskID)
+		gotChild, _ := memStore.GetTask(ctx, child.TaskID)
+		if gotParent.Status != store.StatusTimedOut {
+			t.Fatalf("parent status = %s, want TimedOut", gotParent.Status)
+		}
+		if gotChild.Status != store.StatusSucceeded {
+			t.Fatalf("child status = %s, want Succeeded (must not clobber finished child)", gotChild.Status)
+		}
+		if string(gotChild.ResultJSON) != `{"ok":true}` {
+			t.Fatalf("child result_json = %q, want {\"ok\":true}", string(gotChild.ResultJSON))
+		}
+	})
+
+	t.Run("orphan child with JobComplete keeps Succeeded status on ReconcileOnce", func(t *testing.T) {
+		cfg := makeEngineTestConfig(t)
+		memStore := store.NewMemoryStore()
+		kube := fake.NewSimpleClientset()
+		hands := &mockHandsProvider{sandboxID: "sb-orphan-done"}
+		engine := NewEngine(cfg, memStore, kube, hands, WithProfileSource(src))
+
+		ctx := context.Background()
+		now := time.Now().UTC()
+		parentID := "doneparent"
+		if err := memStore.CreateTask(ctx, &store.Task{
+			TaskID: parentID, Profile: "orchestrator", Status: store.StatusSucceeded,
+			Prompt: "p", BranchPrefix: "feat", TimeoutSeconds: 60, CreatedAt: now, FinishedAt: &now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := kube.BatchV1().Jobs(cfg.OrchestratorNamespace).Create(ctx, &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "agy-brain-orphan03",
+				Namespace: cfg.OrchestratorNamespace,
+				Labels: map[string]string{
+					"task-id":                      "orphan03",
+					"app.kubernetes.io/managed-by": ManagedByLabel,
+				},
+			},
+			Status: batchv1.JobStatus{
+				Conditions: []batchv1.JobCondition{{
+					Type:   batchv1.JobComplete,
+					Status: corev1.ConditionTrue,
+				}},
+			},
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := memStore.CreateTask(ctx, &store.Task{
+			TaskID: "orphan03", ParentTaskID: &parentID, Depth: 1, Profile: "k8s-gitops",
+			Status: store.StatusRunning, Prompt: "c", BranchPrefix: "feat", TimeoutSeconds: 60,
+			HandsClaimName: "agy-hands-orphan03", HandsNamespace: cfg.SandboxNamespace,
+			BrainJobName: "agy-brain-orphan03", CreatedAt: now, StartedAt: &now, RunningAt: &now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := engine.ReconcileOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		engine.waitForCascades()
+
+		orphan, _ := memStore.GetTask(ctx, "orphan03")
+		if orphan.Status != store.StatusSucceeded {
+			t.Fatalf("orphan status = %s, want Succeeded", orphan.Status)
+		}
+	})
+}
+
+func TestAdmissionPreservesFIFOOrder(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	cfg.MaxConcurrentTasks = 1
+	memStore := store.NewMemoryStore()
+	kube := fake.NewSimpleClientset()
+	hands := &mockHandsProvider{sandboxID: "sb-fifo"}
+	engine := NewEngine(cfg, memStore, kube, hands)
+
+	ctx := context.Background()
+	t0 := time.Now().UTC().Add(-time.Minute)
+	for _, task := range []*store.Task{
+		{TaskID: "running1", Status: store.StatusRunning, RunningAt: &t0, CreatedAt: t0},
+		{TaskID: "older", Status: store.StatusQueued, CreatedAt: t0.Add(time.Second)},
+		{TaskID: "newer", Status: store.StatusQueued, CreatedAt: t0.Add(2 * time.Second)},
+	} {
+		task.Profile, task.Prompt, task.BranchPrefix, task.TimeoutSeconds = "default", "p", "feat", 60
+		if err := memStore.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Free the single worker slot, then let the newer task attempt admission first.
+	if _, err := memStore.MarkTerminal(ctx, "running1", store.StatusSucceeded, t0.Add(3*time.Second), "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	engine.processQueuedTask(ctx, "newer")
+
+	gotNewer, _ := memStore.GetTask(ctx, "newer")
+	if gotNewer.Status != store.StatusQueued {
+		t.Fatalf("newer jumped ahead of older queued task: status=%s", gotNewer.Status)
+	}
+	if !engine.isQueued("older") {
+		t.Fatal("expected deferred newer task to wake/enqueue older queued task")
+	}
+
+	// Drain queueCh and let older admit cleanly.
+	<-engine.queueCh
+	engine.processQueuedTask(ctx, "older")
+	gotOlder, _ := memStore.GetTask(ctx, "older")
+	if gotOlder.Status != store.StatusRunning {
+		t.Fatalf("older status = %s, want Running", gotOlder.Status)
+	}
 }
 
 func TestRecoverClaimingHandsNeverReadsSecrets(t *testing.T) {

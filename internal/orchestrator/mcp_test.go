@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -462,5 +463,87 @@ func TestSpawnChildPreRunFailuresExcludedFromMaxChildren(t *testing.T) {
 	// A child that reached Running and then Failed STILL consumes maxChildren=1.
 	if _, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "exceeds"}); !errors.Is(err, ErrMaxChildrenExceeded) {
 		t.Fatalf("expected ErrMaxChildrenExceeded after post-start failure, got %v", err)
+	}
+
+	// Second parent with maxChildren=1 (maxTotalAttempts=2): repeated pre-run failures are bounded by 2*maxChildren.
+	parent2, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "root 2", Profile: "orchestrator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = memStore.MarkClaimingHands(ctx, parent2.TaskID, "", "", now)
+	_, _ = memStore.MarkRunning(ctx, parent2.TaskID, "", "agy-brain-"+parent2.TaskID, now)
+
+	for i := 0; i < 2; i++ {
+		c, err := engine.SpawnChildTask(ctx, parent2.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "broken warmpool"})
+		if err != nil {
+			t.Fatalf("attempt %d failed unexpectedly: %v", i+1, err)
+		}
+		_, _ = memStore.MarkClaimingHands(ctx, c.TaskID, "agy-hands-"+c.TaskID, cfg.SandboxNamespace, now)
+		_, _ = memStore.MarkTerminal(ctx, c.TaskID, store.StatusFailed, now, "hands claim failed", nil, nil)
+	}
+	if _, err := engine.SpawnChildTask(ctx, parent2.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "runaway"}); !errors.Is(err, ErrMaxChildrenExceeded) {
+		t.Fatalf("expected ErrMaxChildrenExceeded on 3rd pre-run attempt (2*maxChildren), got %v", err)
+	}
+}
+
+type stubParentVerifier struct {
+	err error
+}
+
+func (s stubParentVerifier) VerifyParentToken(context.Context, string) (*MCPCaller, error) {
+	return nil, s.err
+}
+
+func TestMCPAuthTransientErrorsReturn503(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	transientErrs := []struct {
+		name string
+		err  error
+	}{
+		{name: "db error", err: errors.New("connection refused")},
+		{name: "context deadline", err: context.DeadlineExceeded},
+		{name: "wrapped db timeout", err: fmt.Errorf("load parent task p1: %w", context.DeadlineExceeded)},
+	}
+	for _, tc := range transientErrs {
+		t.Run("transient/"+tc.name, func(t *testing.T) {
+			handler := MCPAuthMiddleware("admin-token", stubParentVerifier{err: tc.err}, okHandler)
+			rec := httptest.NewRecorder()
+			req := newAuthedRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`), "tars_pt1.p1.deadbeef")
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503", rec.Code)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+				t.Fatalf("unexpected WWW-Authenticate header on 503: %q", got)
+			}
+		})
+	}
+
+	rejectionErrs := []struct {
+		name string
+		err  error
+	}{
+		{name: "invalid token", err: ErrInvalidParentToken},
+		{name: "parent terminal", err: ErrParentNotActive},
+		{name: "max depth", err: ErrMaxDepthExceeded},
+		{name: "spawn disallowed", err: ErrParentSpawnNotAllowed},
+		{name: "wrapped store not found", err: fmt.Errorf("load parent task p1: %w", store.ErrNotFound)},
+	}
+	for _, tc := range rejectionErrs {
+		t.Run("rejection/"+tc.name, func(t *testing.T) {
+			handler := MCPAuthMiddleware("admin-token", stubParentVerifier{err: tc.err}, okHandler)
+			rec := httptest.NewRecorder()
+			req := newAuthedRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`), "tars_pt1.p1.deadbeef")
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got == "" {
+				t.Fatal("missing WWW-Authenticate header on 401")
+			}
+		})
 	}
 }

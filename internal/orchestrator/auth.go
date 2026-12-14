@@ -7,11 +7,28 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 )
+
+var (
+	// ErrInvalidParentToken indicates a malformed, untrusted, or forged per-parent MCP token.
+	ErrInvalidParentToken = errors.New("invalid parent token")
+	// ErrParentSpawnNotAllowed indicates the parent's profile disables child spawning.
+	ErrParentSpawnNotAllowed = errors.New("parent profile does not permit spawning")
+)
+
+func isParentAuthRejection(err error) bool {
+	return errors.Is(err, ErrInvalidParentToken) ||
+		errors.Is(err, ErrParentNotActive) ||
+		errors.Is(err, ErrMaxDepthExceeded) ||
+		errors.Is(err, ErrParentSpawnNotAllowed) ||
+		errors.Is(err, store.ErrNotFound)
+}
 
 const (
 	parentTokenPrefix = "tars_pt1."
@@ -121,8 +138,14 @@ func MCPAuthMiddleware(expectedAdminToken string, verifier ParentTokenVerifier, 
 		}
 
 		if verifier != nil {
-			if caller, err := verifier.VerifyParentToken(r.Context(), token); err == nil && caller != nil {
+			caller, err := verifier.VerifyParentToken(r.Context(), token)
+			if err == nil && caller != nil {
 				next.ServeHTTP(w, r.WithContext(withMCPCaller(r.Context(), caller)))
+				return
+			}
+			if err != nil && !isParentAuthRejection(err) {
+				slog.Warn("transient error verifying parent MCP token", "error", err)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "service temporarily unavailable"})
 				return
 			}
 		}

@@ -181,11 +181,12 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 	}
 
 	activeIDs := make(map[string]bool, len(active))
+	metaByID := make(map[string]bool, len(active))
 	var activeJobs, activeClaims, inFlightWorkers, inFlightOrchestrators int
 	for _, task := range active {
 		activeIDs[task.TaskID] = true
-		taskUsesHands := e.taskUsesHands(task)
-		isMeta := e.isMetaOrchestratorTask(task)
+		isMeta, taskUsesHands := e.classifyTask(task)
+		metaByID[task.TaskID] = isMeta
 		switch task.Status {
 		case store.StatusClaimingHands:
 			if taskUsesHands {
@@ -211,20 +212,39 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 	e.metrics.ActiveBrainJobs.Set(float64(activeJobs))
 	e.metrics.ActiveHandsClaims.Set(float64(activeClaims))
 
+	terminatedInPass := make(map[string]store.TaskStatus)
+	terminalParentStatus := make(map[string]store.TaskStatus)
 	for _, task := range active {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if task.ParentTaskID != nil {
-			if parent, pErr := e.store.GetTask(ctx, *task.ParentTaskID); pErr == nil && parent.Status.IsTerminal() {
-				e.dispatchChildCancel(task.TaskID, "parent task "+string(parent.Status))
+			parentID := *task.ParentTaskID
+			parentTermStatus, hasParentTerm := terminatedInPass[parentID]
+			if !hasParentTerm && !activeIDs[parentID] {
+				if cached, cachedOK := terminalParentStatus[parentID]; cachedOK {
+					parentTermStatus = cached
+				} else if parent, pErr := e.store.GetTask(ctx, parentID); pErr == nil && parent.Status.IsTerminal() {
+					parentTermStatus = parent.Status
+					terminalParentStatus[parentID] = parentTermStatus
+				} else {
+					terminalParentStatus[parentID] = ""
+				}
+			}
+			if parentTermStatus.IsTerminal() {
+				if task.Status == store.StatusRunning {
+					if childTerm, rErr := e.reconcileRunningTaskLocked(ctx, task, true); rErr == nil && childTerm.IsTerminal() {
+						continue
+					}
+				}
+				e.dispatchChildCancel(task.TaskID, "parent task "+string(parentTermStatus))
 				continue
 			}
 		}
 		switch task.Status {
 		case store.StatusQueued:
 			if !e.hasActiveWorker(task.TaskID) && !e.isQueued(task.TaskID) {
-				isMeta := e.isMetaOrchestratorTask(task)
+				isMeta := metaByID[task.TaskID]
 				inFlight := &inFlightWorkers
 				if isMeta {
 					inFlight = &inFlightOrchestrators
@@ -238,9 +258,12 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 				e.recoverClaimingHandsTask(ctx, task)
 			}
 		case store.StatusRunning:
-			if err := e.reconcileRunningTask(ctx, task); err != nil {
+			termStatus, err := e.reconcileRunningTask(ctx, task)
+			if err != nil {
 				e.metrics.ReconcilerErrorsTotal.Inc()
 				slog.Warn("reconcile task failed", "task_id", task.TaskID, "error", err)
+			} else if termStatus.IsTerminal() {
+				terminatedInPass[task.TaskID] = termStatus
 			}
 		}
 	}
@@ -290,18 +313,18 @@ func (e *Engine) sweepTerminalJobs(ctx context.Context, activeIDs map[string]boo
 	}
 }
 
-func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) error {
-	termStatus, err := e.reconcileRunningTaskLocked(ctx, task)
+func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) (store.TaskStatus, error) {
+	termStatus, err := e.reconcileRunningTaskLocked(ctx, task, false)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if termStatus.IsTerminal() {
 		e.dispatchCascadeCancel(task.TaskID, "parent task "+string(termStatus))
 	}
-	return nil
+	return termStatus, nil
 }
 
-func (e *Engine) reconcileRunningTaskLocked(ctx context.Context, task *store.Task) (store.TaskStatus, error) {
+func (e *Engine) reconcileRunningTaskLocked(ctx context.Context, task *store.Task, onlyCompleted bool) (store.TaskStatus, error) {
 	lock := e.taskLock(task.TaskID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -370,6 +393,10 @@ func (e *Engine) reconcileRunningTaskLocked(ctx context.Context, task *store.Tas
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
 			return e.finishRunningTask(ctx, latest, store.StatusSucceeded, "", logs), nil
 		}
+	}
+
+	if onlyCompleted {
+		return "", nil
 	}
 
 	if jobMissing && len(pods.Items) == 0 {

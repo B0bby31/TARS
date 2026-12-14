@@ -239,7 +239,7 @@ func (e *Engine) MintParentToken(parentTaskID string) (string, error) {
 func (e *Engine) VerifyParentToken(ctx context.Context, token string) (*MCPCaller, error) {
 	parentTaskID, ok := parseAndVerifyParentToken(e.cfg.APIToken, token)
 	if !ok {
-		return nil, errors.New("invalid parent token")
+		return nil, ErrInvalidParentToken
 	}
 	parentTask, err := e.store.GetTask(ctx, parentTaskID)
 	if err != nil {
@@ -256,7 +256,7 @@ func (e *Engine) VerifyParentToken(ctx context.Context, token string) (*MCPCalle
 		return nil, fmt.Errorf("load parent profile %q: %w", parentTask.Profile, err)
 	}
 	if parentSpec.Orchestration == nil || !parentSpec.Orchestration.AllowSpawn {
-		return nil, errors.New("parent profile does not permit spawning")
+		return nil, ErrParentSpawnNotAllowed
 	}
 	return &MCPCaller{
 		IsAdmin:      false,
@@ -485,8 +485,9 @@ func (e *Engine) SpawnChildTask(ctx context.Context, parentTaskID string, req Su
 	}
 	// Children that failed before ever starting a Brain (e.g. dispatch queue
 	// full or Hands claim failure) do not consume the parent's lifetime
-	// maxChildren budget; queued/running/succeeded/timed-out/cancelled and
-	// post-start failed children still count.
+	// maxChildren budget, while queued/running/succeeded/timed-out/cancelled and
+	// post-start failed children do. To prevent runaway retries against a broken
+	// warmpool or full queue, total spawn attempts are also capped at 2*maxChildren.
 	countedChildren := 0
 	for _, child := range existing {
 		if child.Status == store.StatusFailed && child.RunningAt == nil {
@@ -494,7 +495,8 @@ func (e *Engine) SpawnChildTask(ctx context.Context, parentTaskID string, req Su
 		}
 		countedChildren++
 	}
-	if countedChildren >= maxChildren {
+	maxTotalAttempts := maxChildren * 2
+	if countedChildren >= maxChildren || len(existing) >= maxTotalAttempts {
 		return nil, fmt.Errorf("%w (%d)", ErrMaxChildrenExceeded, maxChildren)
 	}
 
@@ -669,10 +671,7 @@ func (e *Engine) cancelTaskWithReason(ctx context.Context, taskID, reason string
 	}
 	if task.Status.IsTerminal() {
 		lock.Unlock()
-		spawnLock := e.parentSpawnLock(taskID)
-		spawnLock.Lock()
-		spawnLock.Unlock()
-		e.cascadeCancelChildren(taskID, "parent task "+string(task.Status))
+		e.dispatchCascadeCancel(taskID, "parent task "+string(task.Status))
 		return task, nil
 	}
 
@@ -794,6 +793,16 @@ func (e *Engine) dispatchChildCancel(childTaskID, reason string) {
 		}()
 		cancelCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
+		if child, gErr := e.store.GetTask(cancelCtx, childTaskID); gErr == nil {
+			if child.Status.IsTerminal() {
+				return
+			}
+			if child.Status == store.StatusRunning {
+				if termStatus, rErr := e.reconcileRunningTaskLocked(cancelCtx, child, true); rErr == nil && termStatus.IsTerminal() {
+					return
+				}
+			}
+		}
 		if _, err := e.cancelTaskWithReason(cancelCtx, childTaskID, reason); err != nil {
 			slog.Warn("failed cascade-cancelling orphaned child task",
 				"child_task_id", childTaskID,
@@ -813,17 +822,24 @@ func (e *Engine) cascadeCancelChildren(parentTaskID, reason string) {
 		return
 	}
 	for _, child := range children {
-		if !child.Status.IsTerminal() {
-			childCtx, cancelChild := context.WithTimeout(context.Background(), cleanupTimeout)
-			_, cErr := e.cancelTaskWithReason(childCtx, child.TaskID, reason)
-			cancelChild()
-			if cErr != nil {
-				slog.Warn("failed cascade-cancelling child task",
-					"parent_task_id", parentTaskID,
-					"child_task_id", child.TaskID,
-					"error", cErr,
-				)
+		if child.Status.IsTerminal() {
+			continue
+		}
+		childCtx, cancelChild := context.WithTimeout(context.Background(), cleanupTimeout)
+		if child.Status == store.StatusRunning {
+			if termStatus, rErr := e.reconcileRunningTaskLocked(childCtx, child, true); rErr == nil && termStatus.IsTerminal() {
+				cancelChild()
+				continue
 			}
+		}
+		_, cErr := e.cancelTaskWithReason(childCtx, child.TaskID, reason)
+		cancelChild()
+		if cErr != nil {
+			slog.Warn("failed cascade-cancelling child task",
+				"parent_task_id", parentTaskID,
+				"child_task_id", child.TaskID,
+				"error", cErr,
+			)
 		}
 	}
 }
@@ -1012,23 +1028,66 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 	e.triggerReconcile()
 }
 
-// tryAdmitTask atomically admits taskID into ClaimingHands when its partition
-// (meta-orchestrator parents vs. worker/child tasks) is below capacity. When at
-// capacity it returns ok=false immediately so the worker goroutine is never
-// held while waiting; ReconcileOnce re-enqueues the task when a slot opens.
+// tryAdmitTask atomically admits taskID into ClaimingHands in FIFO (CreatedAt) order
+// when its partition (meta-orchestrator parents vs. worker/child tasks) is below capacity.
+// When deferred behind full capacity or older queued tasks, it returns ok=false
+// immediately so the worker goroutine is never held while waiting.
 func (e *Engine) tryAdmitTask(ctx context.Context, taskID, claimName, claimNamespace string, isMeta bool) (time.Time, bool, error) {
 	e.admitMu.Lock()
-	defer e.admitMu.Unlock()
 
-	inFlight, err := e.countInFlight(ctx, isMeta)
+	active, err := e.store.ListActiveTasks(ctx)
 	if err != nil {
-		return time.Time{}, false, fmt.Errorf("count in-flight tasks: %w", err)
+		e.admitMu.Unlock()
+		return time.Time{}, false, fmt.Errorf("list active tasks: %w", err)
 	}
-	if inFlight >= e.partitionLimit(isMeta) {
+
+	var self *store.Task
+	for _, t := range active {
+		if t.TaskID == taskID {
+			self = t
+			break
+		}
+	}
+	if self == nil || self.Status != store.StatusQueued {
+		e.admitMu.Unlock()
 		return time.Time{}, false, nil
 	}
+
+	inFlight := 0
+	olderQueued := 0
+	oldestQueuedID := ""
+	var oldestQueuedAt time.Time
+	for _, t := range active {
+		taskIsMeta, _ := e.classifyTask(t)
+		if taskIsMeta != isMeta {
+			continue
+		}
+		switch t.Status {
+		case store.StatusClaimingHands, store.StatusRunning:
+			inFlight++
+		case store.StatusQueued:
+			if t.TaskID != taskID && t.CreatedAt.Before(self.CreatedAt) {
+				olderQueued++
+				if oldestQueuedID == "" || t.CreatedAt.Before(oldestQueuedAt) {
+					oldestQueuedID = t.TaskID
+					oldestQueuedAt = t.CreatedAt
+				}
+			}
+		}
+	}
+
+	limit := e.partitionLimit(isMeta)
+	if inFlight+olderQueued >= limit {
+		e.admitMu.Unlock()
+		if inFlight < limit && oldestQueuedID != "" && !e.hasActiveWorker(oldestQueuedID) {
+			e.enqueueTask(oldestQueuedID)
+		}
+		return time.Time{}, false, nil
+	}
+
 	startedAt := e.now().UTC()
 	ok, err := e.store.MarkClaimingHands(ctx, taskID, claimName, claimNamespace, startedAt)
+	e.admitMu.Unlock()
 	if err != nil {
 		return time.Time{}, false, fmt.Errorf("mark task ClaimingHands: %w", err)
 	}
@@ -1048,41 +1107,30 @@ func (e *Engine) partitionLimit(isMeta bool) int {
 	return 1
 }
 
-// countInFlight counts active tasks holding resources in the given concurrency
-// partition (meta-orchestrator parents vs. worker/child tasks).
-func (e *Engine) countInFlight(ctx context.Context, isMeta bool) (int, error) {
-	active, err := e.store.ListActiveTasks(ctx)
+// classifyTask determines a task's admission partition (isMeta) and Hands usage
+// with at most a single profile snapshot decode.
+func (e *Engine) classifyTask(t *store.Task) (isMeta bool, usesHands bool) {
+	hasExplicitHands := t.HandsClaimName != "" || t.HandsSandboxID != ""
+	if t.Depth != 0 && hasExplicitHands {
+		return false, true
+	}
+	spec, err := e.taskProfile(t)
 	if err != nil {
-		return 0, err
+		return false, true
 	}
-	n := 0
-	for _, t := range active {
-		if t.Status != store.StatusClaimingHands && t.Status != store.StatusRunning {
-			continue
-		}
-		if e.isMetaOrchestratorTask(t) == isMeta {
-			n++
-		}
-	}
-	return n, nil
+	isMeta = t.Depth == 0 && spec.Orchestration != nil && spec.Orchestration.AllowSpawn
+	usesHands = hasExplicitHands || spec.Hands.Provider != providerNone
+	return isMeta, usesHands
 }
 
 func (e *Engine) isMetaOrchestratorTask(t *store.Task) bool {
-	if t.Depth != 0 {
-		return false
-	}
-	spec, err := e.taskProfile(t)
-	return err == nil && spec.Orchestration != nil && spec.Orchestration.AllowSpawn
+	isMeta, _ := e.classifyTask(t)
+	return isMeta
 }
 
 func (e *Engine) taskUsesHands(t *store.Task) bool {
-	if t.HandsClaimName != "" || t.HandsSandboxID != "" {
-		return true
-	}
-	if spec, err := e.taskProfile(t); err == nil && spec.Hands.Provider == providerNone {
-		return false
-	}
-	return true
+	_, usesHands := e.classifyTask(t)
+	return usesHands
 }
 
 func (e *Engine) pollInterval() time.Duration {
