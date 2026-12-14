@@ -56,11 +56,7 @@ func (e *Engine) Start(ctx context.Context) {
 	factory.Start(ctx.Done())
 	factory.WaitForCacheSync(ctx.Done())
 
-	pollInterval := time.Duration(e.cfg.PollIntervalSeconds * float64(time.Second))
-	if pollInterval < 100*time.Millisecond {
-		pollInterval = 100 * time.Millisecond
-	}
-	reconcileTicker := time.NewTicker(pollInterval)
+	reconcileTicker := time.NewTicker(e.pollInterval())
 	defer reconcileTicker.Stop()
 
 	pruneTicker := time.NewTicker(1 * time.Hour)
@@ -294,10 +290,16 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 			termStatus := store.StatusSucceeded
 			errMsg := ""
 			if pod.Status.Phase == corev1.PodFailed {
-				if jobHasDeadlineExceeded(job) {
+				switch {
+				case jobHasDeadlineExceeded(job):
 					termStatus = store.StatusTimedOut
 					errMsg = "brain job exceeded activeDeadlineSeconds"
-				} else {
+				case e.taskDeadlinePassed(latest):
+					// The harness enforces AGY_PRINT_TIMEOUT (= timeout_seconds) itself and
+					// exits non-zero before activeDeadlineSeconds (timeout + buffer) fires.
+					termStatus = store.StatusTimedOut
+					errMsg = e.timeoutMessage(latest)
+				default:
 					termStatus = store.StatusFailed
 					errMsg = "brain pod failed"
 				}
@@ -315,6 +317,10 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 		}
 		if jobHasCondition(job, batchv1.JobFailed) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
+			if e.taskDeadlinePassed(latest) {
+				e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs)
+				return nil
+			}
 			e.finishRunningTask(ctx, latest, store.StatusFailed, "brain job failed", logs)
 			return nil
 		}
@@ -336,20 +342,32 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 		return nil
 	}
 
-	deadlineStart := latest.StartedAt
-	if latest.RunningAt != nil {
-		deadlineStart = latest.RunningAt
-	}
-	if deadlineStart != nil {
-		deadline := deadlineStart.Add(time.Duration(latest.TimeoutSeconds) * time.Second)
-		if e.now().UTC().After(deadline) {
-			logs := e.bestEffortPodLogs(ctx, pods.Items)
-			e.finishRunningTask(ctx, latest, store.StatusTimedOut, fmt.Sprintf("%s after %ds", ErrTaskTimeout.Error(), latest.TimeoutSeconds), logs)
-			return nil
-		}
+	if e.taskDeadlinePassed(latest) {
+		logs := e.bestEffortPodLogs(ctx, pods.Items)
+		e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs)
+		return nil
 	}
 
 	return nil
+}
+
+// taskDeadlinePassed reports whether the task has exceeded timeout_seconds,
+// measured from when the Brain was launched (running_at), falling back to
+// started_at for rows written before running_at existed.
+func (e *Engine) taskDeadlinePassed(task *store.Task) bool {
+	deadlineStart := task.StartedAt
+	if task.RunningAt != nil {
+		deadlineStart = task.RunningAt
+	}
+	if deadlineStart == nil {
+		return false
+	}
+	deadline := deadlineStart.Add(time.Duration(task.TimeoutSeconds) * time.Second)
+	return e.now().UTC().After(deadline)
+}
+
+func (e *Engine) timeoutMessage(task *store.Task) string {
+	return fmt.Sprintf("%s after %ds", ErrTaskTimeout.Error(), task.TimeoutSeconds)
 }
 
 func (e *Engine) bestEffortPodLogs(ctx context.Context, pods []corev1.Pod) *string {

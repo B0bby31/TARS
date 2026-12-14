@@ -128,6 +128,10 @@ type Engine struct {
 
 	taskLocks [taskLockStripes]sync.Mutex
 
+	// admitMu serializes the in-flight count and the Queued -> ClaimingHands
+	// transition across workers (see admitTask).
+	admitMu sync.Mutex
+
 	mu             sync.Mutex
 	queuedTasks    map[string]struct{}
 	activeWorkers  map[string]struct{}
@@ -468,11 +472,13 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 
 	claimName := "agy-hands-" + taskID
 	claimNamespace := orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace)
-	startedAt := e.now().UTC()
 
-	ok, err := e.store.MarkClaimingHands(parentCtx, taskID, claimName, claimNamespace, startedAt)
+	startedAt, ok, err := e.admitTask(parentCtx, taskID, claimName, claimNamespace)
 	if err != nil {
-		slog.Warn("failed marking task ClaimingHands", "task_id", taskID, "error", err)
+		if parentCtx.Err() == nil {
+			slog.Warn("failed admitting task", "task_id", taskID, "error", err)
+		}
+		// The task stays Queued; ReconcileOnce re-enqueues it once this worker exits.
 		return
 	}
 	if !ok {
@@ -551,6 +557,10 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
+	// Stamp running_at before the Job exists: the harness starts its own
+	// AGY_PRINT_TIMEOUT clock only after the pod starts, so the timeout deadline
+	// (running_at + timeout_seconds) can never fall after the harness gives up.
+	runningAt := e.now().UTC()
 	brainName, err := e.createBrainResources(taskCtx, task, spec, hands.SandboxID)
 	if err != nil {
 		if parentCtx.Err() != nil {
@@ -570,7 +580,7 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
-	marked, err := e.store.MarkRunning(parentCtx, taskID, hands.SandboxID, brainName, e.now().UTC())
+	marked, err := e.store.MarkRunning(parentCtx, taskID, hands.SandboxID, brainName, runningAt)
 	if err != nil {
 		if parentCtx.Err() != nil {
 			return
@@ -595,6 +605,83 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 	}
 
 	e.triggerReconcile()
+}
+
+// admitTask waits until fewer than MaxConcurrentTasks tasks hold Hands or Brain
+// resources (ClaimingHands or Running), then moves taskID from Queued to
+// ClaimingHands. Worker goroutines alone only bound concurrent provisioning: a
+// worker is freed as soon as its task reaches Running.
+//
+// admitMu makes the count and the transition atomic across this process's
+// workers. That is sufficient because the orchestrator runs as a single replica.
+//
+// It returns ok=false without error when the task left Queued while waiting
+// (for example, it was cancelled).
+func (e *Engine) admitTask(ctx context.Context, taskID, claimName, claimNamespace string) (time.Time, bool, error) {
+	ticker := time.NewTicker(e.pollInterval())
+	defer ticker.Stop()
+
+	loggedWait := false
+	for {
+		e.admitMu.Lock()
+		inFlight, err := e.countInFlight(ctx)
+		if err != nil {
+			e.admitMu.Unlock()
+			return time.Time{}, false, fmt.Errorf("count in-flight tasks: %w", err)
+		}
+		if inFlight < e.cfg.MaxConcurrentTasks {
+			startedAt := e.now().UTC()
+			ok, err := e.store.MarkClaimingHands(ctx, taskID, claimName, claimNamespace, startedAt)
+			e.admitMu.Unlock()
+			if err != nil {
+				return time.Time{}, false, fmt.Errorf("mark task ClaimingHands: %w", err)
+			}
+			return startedAt, ok, nil
+		}
+		e.admitMu.Unlock()
+
+		if !loggedWait {
+			slog.Info("task waiting for capacity",
+				"task_id", taskID,
+				"in_flight", inFlight,
+				"max_concurrent_tasks", e.cfg.MaxConcurrentTasks,
+			)
+			loggedWait = true
+		}
+
+		select {
+		case <-ctx.Done():
+			return time.Time{}, false, ctx.Err()
+		case <-ticker.C:
+		}
+
+		task, err := e.store.GetTask(ctx, taskID)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		if task.Status != store.StatusQueued {
+			return time.Time{}, false, nil
+		}
+	}
+}
+
+// countInFlight counts tasks that currently hold Hands or Brain resources.
+func (e *Engine) countInFlight(ctx context.Context) (int, error) {
+	active, err := e.store.ListActiveTasks(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, t := range active {
+		if t.Status == store.StatusClaimingHands || t.Status == store.StatusRunning {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (e *Engine) pollInterval() time.Duration {
+	return max(time.Duration(e.cfg.PollIntervalSeconds*float64(time.Second)), 100*time.Millisecond)
 }
 
 func (e *Engine) failBeforeRunning(task *store.Task, errMsg string) {

@@ -84,6 +84,11 @@ spec:
             - apiGroups: ["batch"]
               resources: ["jobs"]
               verbs: ["create", "get", "list", "watch", "delete"]
+            # task-cfg ConfigMaps set blockOwnerDeletion on their owning Job; clusters
+            # with OwnerReferencesPermissionEnforcement require update on the owner's finalizers.
+            - apiGroups: ["batch"]
+              resources: ["jobs/finalizers"]
+              verbs: ["update"]
             - apiGroups: [""]
               resources: ["configmaps"]
               verbs: ["create", "get", "delete"]

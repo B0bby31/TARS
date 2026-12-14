@@ -70,7 +70,26 @@ RUN set -eu; \
     rm -rf /tmp/agy
 
 
-FROM gcr.io/distroless/cc-debian13:nonroot
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS fake-agy-builder
+
+WORKDIR /src
+COPY go.mod go.su[m] ./
+RUN go mod download
+
+COPY cmd/fake-agy/ ./cmd/fake-agy/
+COPY internal/fakeagy/ ./internal/fakeagy/
+COPY pkg/ ./pkg/
+
+ARG TARGETARCH
+
+RUN --mount=type=cache,id=go-build-fake-agy-${TARGETARCH},target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/agy ./cmd/fake-agy
+
+
+# Shared runtime for the e2e and production images. Everything except the agy
+# binary lives here so the two images cannot drift apart.
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime-base
 
 ENV HOME="/home/agy" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
@@ -80,7 +99,6 @@ ENV HOME="/home/agy" \
 
 WORKDIR /home/agy
 
-COPY --from=agy-fetcher --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
 COPY --from=runner-builder --chown=65532:65532 --chmod=0555 /out/tars-brain-runner /usr/local/bin/tars-brain-runner
 COPY --from=runner-builder --chown=65532:65532 /out/app /app
 
@@ -88,3 +106,17 @@ USER 65532:65532
 
 ENTRYPOINT ["/usr/local/bin/tars-brain-runner"]
 CMD ["run"]
+
+
+# End-to-end test image: /usr/local/bin/agy is the scripted fake
+# (internal/fakeagy), so no model credentials or agy download are needed.
+# Build with `--target e2e`.
+FROM runtime-base AS e2e
+
+COPY --from=fake-agy-builder --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
+
+
+# Production image. Must stay the last stage: an untargeted build uses it.
+FROM runtime-base AS production
+
+COPY --from=agy-fetcher --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
