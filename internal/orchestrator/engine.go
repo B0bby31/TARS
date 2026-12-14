@@ -741,7 +741,10 @@ func (e *Engine) createBrainResources(
 	brainName := "agy-brain-" + task.TaskID
 	cmName := "task-cfg-" + task.TaskID
 
-	skillsManifest := skillsManifestFor(spec)
+	packs, skillsManifest, err := e.taskSkillPacksAndManifest(task, spec)
+	if err != nil {
+		return "", err
+	}
 	policy := spec.Policy
 	if strings.TrimSpace(policy) == "" && (skillsManifest == nil || skillsManifest.PolicyFrom == nil) {
 		policyBytes, err := os.ReadFile(e.cfg.PolicyFile)
@@ -751,10 +754,6 @@ func (e *Engine) createBrainResources(
 		policy = string(policyBytes)
 	}
 
-	packs, err := e.taskSkillPacks(task, spec)
-	if err != nil {
-		return "", err
-	}
 	brain := e.brainSettings(spec)
 	brain.SkillPacks = packs
 

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -242,5 +243,121 @@ func TestInformerSkillPackChangesLive(t *testing.T) {
 	idx := slices.IndexFunc(infos, func(i ProfileInfo) bool { return i.Name == "security-reviewer" })
 	if idx < 0 || infos[idx].PolicyFrom == nil {
 		t.Fatalf("ListProfiles missing policyFrom: %+v", infos)
+	}
+}
+
+func TestMilestone2QueuedTaskIgnoresSkillsWithoutSnapshot(t *testing.T) {
+	// Pre-M3 profile snapshot with brain.skills referencing a pack that did not
+	// exist under Milestone 2, and no SkillPacks snapshot.
+	m2Spec := securityReviewer().Spec
+	m2Spec.Brain.Skills = []v1alpha1.SkillRef{
+		{SkillPackRef: "core-workflows", Path: "skills/security-review"},
+	}
+	specRaw, err := json.Marshal(m2Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kube := fake.NewSimpleClientset()
+	var job *batchv1.Job
+	var cm *corev1.ConfigMap
+	kube.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		job = a.(k8stesting.CreateAction).GetObject().(*batchv1.Job).DeepCopy()
+		return false, nil, nil
+	})
+	kube.PrependReactor("create", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm = a.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+		return false, nil, nil
+	})
+
+	hands := &mockHandsProvider{sandboxID: "ro-sb", readOnly: true}
+	e, memStore := newProfileEngine(t, &StaticProfileSource{}, kube, hands)
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	if err := memStore.CreateTask(ctx, &store.Task{
+		TaskID:         "m2000001",
+		Profile:        "security-reviewer",
+		Status:         store.StatusQueued,
+		Prompt:         "audit",
+		BranchPrefix:   "tars",
+		TimeoutSeconds: 600,
+		CreatedAt:      now,
+		ProfileSpec:    specRaw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.processQueuedTask(ctx, "m2000001")
+	task, _ := memStore.GetTask(ctx, "m2000001")
+	if task.Status != store.StatusRunning {
+		t.Fatalf("expected M2 queued task to reach Running, got %s (%s)", task.Status, task.ErrorMessage)
+	}
+	if _, ok := cm.Data[contract.SkillsFile]; ok {
+		t.Fatalf("pre-M3 task should not write %s", contract.SkillsFile)
+	}
+	if cm.Data[contract.PolicyFile] != m2Spec.Policy || cm.Data["GEMINI.md"] != m2Spec.Policy {
+		t.Fatalf("pre-M3 task missing POLICY.md/GEMINI.md")
+	}
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if strings.HasPrefix(v.Name, "skillpack-") {
+			t.Fatalf("pre-M3 task unexpectedly mounted SkillPack volume %q", v.Name)
+		}
+	}
+}
+
+func TestProfileWarningsIgnoredPolicyFromAndBrainImageSkew(t *testing.T) {
+	pIgnored := securityReviewer()
+	pIgnored.Metadata.Name = "ignored-policy-from"
+	pIgnored.Spec.Policy = "# Inline policy wins\n"
+	pIgnored.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "missing-pack", Path: "policies/x.md"}
+
+	pSkew := securityReviewer()
+	pSkew.Metadata.Name = "skewed-brain"
+	pSkew.Spec.Policy = ""
+	pSkew.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "local-policies", Path: "policies/x.md"}
+	pSkew.Spec.Brain.Image = "ghcr.io/b0bby31/tars/agy-brain:sha-old"
+
+	pMatch := securityReviewer()
+	pMatch.Metadata.Name = "matched-brain"
+	pMatch.Spec.Policy = ""
+	pMatch.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "local-policies", Path: "policies/x.md"}
+
+	src := &StaticProfileSource{
+		Profiles: map[string]*v1alpha1.AgentProfile{
+			"ignored-policy-from": pIgnored,
+			"skewed-brain":        pSkew,
+			"matched-brain":       pMatch,
+		},
+		SkillPacks: map[string]*v1alpha1.SkillPack{
+			"local-policies": {
+				Metadata: v1alpha1.ObjectMeta{Name: "local-policies", Namespace: "agent-orchestrator"},
+				Spec: v1alpha1.SkillPackSpec{
+					Source: v1alpha1.SkillPackSource{ConfigMapRef: &v1alpha1.ConfigMapRef{Name: "tars-local-skills"}},
+				},
+			},
+		},
+	}
+
+	e, _ := newProfileEngine(t, src, fake.NewSimpleClientset(), &mockHandsProvider{})
+	pMatch.Spec.Brain.Image = e.cfg.BrainImage
+
+	byName := map[string]ProfileInfo{}
+	for _, info := range e.ListProfiles() {
+		byName[info.Name] = info
+	}
+
+	ignoredWarnings := strings.Join(byName["ignored-policy-from"].Warnings, "; ")
+	if !strings.Contains(ignoredWarnings, "policyFrom is ignored") || strings.Contains(ignoredWarnings, "not found") {
+		t.Fatalf("ignored-policy-from warnings = %v", byName["ignored-policy-from"].Warnings)
+	}
+
+	skewWarnings := strings.Join(byName["skewed-brain"].Warnings, "; ")
+	if !strings.Contains(skewWarnings, "Milestone 3+") {
+		t.Fatalf("skewed-brain expected Milestone 3+ image skew warning, got %v", byName["skewed-brain"].Warnings)
+	}
+
+	if len(byName["matched-brain"].Warnings) != 0 {
+		t.Fatalf("matched-brain unexpected warnings = %v", byName["matched-brain"].Warnings)
 	}
 }

@@ -191,33 +191,42 @@ func (e *Engine) resolveProfileForSubmit(name string) (string, json.RawMessage, 
 	return name, snapshot, packsSnapshot, nil
 }
 
-// taskSkillPacks returns the SkillPack mounts resolved for a task: its
-// submit-time snapshot, or live lookup for tasks created before SkillPack
-// snapshots existed.
-func (e *Engine) taskSkillPacks(task *store.Task, spec *v1alpha1.AgentProfileSpec) ([]SkillPackMount, error) {
+// taskSkillPacksAndManifest returns the SkillPack mounts and skills.json
+// manifest resolved for a task.
+//
+// Tasks queued under Milestone 2 carry a ProfileSpec snapshot (potentially
+// listing brain.skills that Milestone 2 ignored) without a SkillPacks
+// snapshot; preserve Milestone 2 behaviour by returning nil/nil for those
+// instead of failing live SkillPack lookups. Legacy Milestone 1 tasks with
+// neither snapshot fall back to live lookup.
+func (e *Engine) taskSkillPacksAndManifest(task *store.Task, spec *v1alpha1.AgentProfileSpec) ([]SkillPackMount, *contract.SkillsManifest, error) {
 	if len(task.SkillPacks) > 0 {
 		var mounts []SkillPackMount
 		if err := json.Unmarshal(task.SkillPacks, &mounts); err != nil {
-			return nil, fmt.Errorf("decode skill_packs snapshot: %w", err)
+			return nil, nil, fmt.Errorf("decode skill_packs snapshot: %w", err)
 		}
-		return mounts, nil
+		return mounts, skillsManifestFor(spec), nil
 	}
+	if len(task.ProfileSpec) > 0 {
+		return nil, nil, nil
+	}
+	manifest := skillsManifestFor(spec)
 	refs := referencedSkillPacks(spec)
 	if len(refs) == 0 {
-		return nil, nil
+		return nil, manifest, nil
 	}
 	if e.profiles == nil {
-		return nil, fmt.Errorf("resolve skill packs %v: no ProfileSource configured", refs)
+		return nil, nil, fmt.Errorf("resolve skill packs %v: no ProfileSource configured", refs)
 	}
 	mounts := make([]SkillPackMount, 0, len(refs))
 	for _, ref := range refs {
 		sp, ok := e.profiles.GetSkillPack(ref)
 		if !ok {
-			return nil, fmt.Errorf("SkillPack %q not found", ref)
+			return nil, nil, fmt.Errorf("SkillPack %q not found", ref)
 		}
 		mounts = append(mounts, SkillPackMount{Name: sp.Metadata.Name, Source: sp.Spec.Source})
 	}
-	return mounts, nil
+	return mounts, manifest, nil
 }
 
 // taskProfile returns the profile a task runs with: its submit-time snapshot,
@@ -342,12 +351,16 @@ func SkillPackProblems(sp *v1alpha1.SkillPack) []string {
 // profileWarnings lists non-fatal issues worth surfacing in GET /v1/profiles.
 func (e *Engine) profileWarnings(p *v1alpha1.AgentProfile) []string {
 	var warnings []string
-	if p.Spec.PolicyFrom != nil && strings.TrimSpace(p.Spec.Policy) != "" {
+	hasPolicyFrom := p.Spec.PolicyFrom != nil
+	hasInlinePolicy := strings.TrimSpace(p.Spec.Policy) != ""
+	if hasPolicyFrom && hasInlinePolicy {
 		warnings = append(warnings, "both policy and policyFrom are set; policyFrom is ignored")
-		if ref := p.Spec.PolicyFrom.SkillPackRef; ref != "" && e.profiles != nil {
-			if _, ok := e.profiles.GetSkillPack(ref); !ok {
-				warnings = append(warnings, fmt.Sprintf("SkillPack %q not found", ref))
-			}
+	}
+	if hasPolicyFrom && !hasInlinePolicy {
+		profileImage := strings.TrimSpace(p.Spec.Brain.Image)
+		defaultImage := strings.TrimSpace(e.cfg.BrainImage)
+		if profileImage != "" && defaultImage != "" && profileImage != defaultImage {
+			warnings = append(warnings, "policyFrom requires a Milestone 3+ agy-brain image; profile brain.image differs from orchestrator BRAIN_IMAGE")
 		}
 	}
 	if p.Spec.Hands.ReadOnly && slices.ContainsFunc(p.Spec.Hands.AllowedTools, allowsSandboxWrites) {

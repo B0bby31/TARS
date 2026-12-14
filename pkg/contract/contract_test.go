@@ -70,9 +70,28 @@ func TestContractJSONRoundTrip(t *testing.T) {
 			},
 			{
 				SkillPack:  "core-workflows",
+				SourcePath: "skills/foo/SKILL.md",
+			},
+			{
+				SkillPack:  "core-workflows",
+				SourcePath: "skills/bar/SKILL.md",
+			},
+			{
+				SkillPack:  "core-workflows",
+				SourcePath: "SKILL.md",
+				Name:       "custom",
+			},
+			{
+				SkillPack:  "core-workflows",
 				SourcePath: "rules/go-style.md",
 			},
 		},
+	}
+	if got := (MountedSkill{SkillPack: "core-workflows", SourcePath: "skills/foo/SKILL.md"}).TargetName(); got != "foo" {
+		t.Fatalf("TargetName(skills/foo/SKILL.md) = %q, want foo", got)
+	}
+	if got := (MountedSkill{SkillPack: "core-workflows", SourcePath: "skills/bar/SKILL.md"}).TargetName(); got != "bar" {
+		t.Fatalf("TargetName(skills/bar/SKILL.md) = %q, want bar", got)
 	}
 	if err := skills.Validate(); err != nil {
 		t.Fatalf("SkillsManifest.Validate failed: %v", err)
@@ -128,6 +147,32 @@ func TestContractValidationErrors(t *testing.T) {
 			Skills: []MountedSkill{
 				{SkillPack: "pack-a", SourcePath: "skills/review"},
 				{SkillPack: "pack-b", SourcePath: "other/review"},
+			},
+		},
+		"duplicate SKILL.md parent target": {
+			Skills: []MountedSkill{
+				{SkillPack: "pack-a", SourcePath: "skills/foo/SKILL.md"},
+				{SkillPack: "pack-b", SourcePath: "other/foo/SKILL.md"},
+			},
+		},
+		"bare SKILL.md without name": {
+			Skills: []MountedSkill{
+				{SkillPack: "pack-a", SourcePath: "SKILL.md"},
+			},
+		},
+		"non-SKILL markdown outside rules": {
+			Skills: []MountedSkill{
+				{SkillPack: "pack-a", SourcePath: "policies/security-reviewer.md"},
+			},
+		},
+		"nested rules markdown": {
+			Skills: []MountedSkill{
+				{SkillPack: "pack-a", SourcePath: "core/rules/x.md"},
+			},
+		},
+		"lowercase skill.md": {
+			Skills: []MountedSkill{
+				{SkillPack: "pack-a", SourcePath: "skills/foo/skill.md"},
 			},
 		},
 		"duplicate rule target": {

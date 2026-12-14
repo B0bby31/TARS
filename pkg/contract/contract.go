@@ -104,7 +104,11 @@ func (s MountedSkill) TargetName() string {
 	if s.Name != "" {
 		return s.Name
 	}
-	return path.Base(s.SourcePath)
+	base := path.Base(s.SourcePath)
+	if !s.IsRule() && base == "SKILL.md" {
+		return path.Base(path.Dir(s.SourcePath))
+	}
+	return base
 }
 
 // Validate checks that the manifest's policyFrom and all skills/rules use safe,
@@ -153,6 +157,12 @@ func (s MountedSkill) Validate() error {
 	}
 	if err := ValidateSourcePath(s.SourcePath); err != nil {
 		return err
+	}
+	if !s.IsRule() {
+		base := path.Base(s.SourcePath)
+		if strings.HasSuffix(strings.ToLower(base), ".md") && base != "SKILL.md" {
+			return fmt.Errorf("sourcePath %q: skill paths must reference a directory or SKILL.md (use rules/ prefix for rule files)", s.SourcePath)
+		}
 	}
 	if s.Name != "" {
 		if err := validateTargetName(s.Name); err != nil {

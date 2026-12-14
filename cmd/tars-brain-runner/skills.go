@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -129,7 +130,8 @@ func seedSingleSkill(skillPacksDir string, entry contract.MountedSkill, dstDir s
 			if err := os.MkdirAll(dstDir, 0o700); err != nil {
 				return err
 			}
-			if err := copySkillTree(resolvedPackRoot, resolved, dstDir, remaining); err != nil {
+			visited := map[string]bool{resolved: true}
+			if err := copySkillTree(resolvedPackRoot, resolved, resolved, dstDir, visited, remaining); err != nil {
 				return err
 			}
 			skillMD := filepath.Join(dstDir, "SKILL.md")
@@ -140,6 +142,9 @@ func seedSingleSkill(skillPacksDir string, entry contract.MountedSkill, dstDir s
 			return nil
 		}
 		if info.Mode().IsRegular() {
+			if path.Base(entry.SourcePath) != "SKILL.md" {
+				return fmt.Errorf("skill path %q is a regular file not named SKILL.md (use rules/ prefix for rule files)", entry.SourcePath)
+			}
 			return copySkillMarkdown(resolved, info, dstDir, remaining)
 		}
 		return fmt.Errorf("unsupported file type for %s", entry.SourcePath)
@@ -150,11 +155,14 @@ func seedSingleSkill(skillPacksDir string, entry contract.MountedSkill, dstDir s
 	// ConfigMap SkillPacks flatten directory paths using "--" because ConfigMap
 	// keys cannot contain "/".
 	flat := flattenKey(entry.SourcePath)
+	candidate := flat + "--SKILL.md"
+	if path.Base(entry.SourcePath) == "SKILL.md" {
+		candidate = flat
+	}
 	_, resolved, info, err := resolveSkillPackFile(
 		skillPacksDir,
 		entry.SkillPack,
-		flat+"--SKILL.md",
-		flat,
+		candidate,
 	)
 	if err != nil {
 		return err
@@ -173,7 +181,7 @@ func copySkillMarkdown(src string, info os.FileInfo, dstDir string, remaining *i
 	return copyFile(src, filepath.Join(dstDir, "SKILL.md"), 0o600)
 }
 
-func copySkillTree(resolvedPackRoot, srcDir, dstDir string, remaining *int64) error {
+func copySkillTree(resolvedPackRoot, skillRoot, srcDir, dstDir string, visited map[string]bool, remaining *int64) error {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return fmt.Errorf("read dir %s: %w", srcDir, err)
@@ -188,12 +196,26 @@ func copySkillTree(resolvedPackRoot, srcDir, dstDir string, remaining *int64) er
 		if err != nil {
 			return err
 		}
+		if !isWithinRoot(skillRoot, resolved) {
+			return fmt.Errorf("path %q resolves outside declared skill directory", candidate)
+		}
 		dstPath := filepath.Join(dstDir, name)
 		if info.IsDir() {
+			linfo, err := os.Lstat(candidate)
+			if err != nil {
+				return fmt.Errorf("lstat %s: %w", candidate, err)
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("directory symlink %q is not allowed in skill directory", candidate)
+			}
+			if visited[resolved] {
+				return fmt.Errorf("directory cycle detected at %q", candidate)
+			}
+			visited[resolved] = true
 			if err := os.MkdirAll(dstPath, 0o700); err != nil {
 				return fmt.Errorf("create dir %s: %w", dstPath, err)
 			}
-			if err := copySkillTree(resolvedPackRoot, resolved, dstPath, remaining); err != nil {
+			if err := copySkillTree(resolvedPackRoot, skillRoot, resolved, dstPath, visited, remaining); err != nil {
 				return err
 			}
 			continue

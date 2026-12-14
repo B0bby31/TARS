@@ -132,6 +132,8 @@ func BuildTaskConfigMapForTask(
 		contract.MCPConfigFile:    string(mcpJSON),
 		contract.CapabilitiesFile: string(capsJSON),
 	}
+	// Omitting POLICY.md/GEMINI.md when policyFrom is active relies on a
+	// Milestone 3+ tars-brain-runner image that resolves policyFrom via skills.json.
 	if hasInlinePolicy || !hasPolicyFrom {
 		data[contract.PolicyFile] = files.Policy
 		data["GEMINI.md"] = files.Policy // agy reads its policy from GEMINI.md

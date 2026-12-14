@@ -6,17 +6,25 @@ on:
       - main
     paths:
       - "skills/**"
+      - "pkg/contract/**"
       - "internal/skillpack/**"
       - "cmd/tars-skillpack/**"
       - "build/skillpack.Dockerfile"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/sync-skill-packs.yml"
   pull_request:
     branches:
       - main
     paths:
       - "skills/**"
+      - "pkg/contract/**"
       - "internal/skillpack/**"
       - "cmd/tars-skillpack/**"
       - "build/skillpack.Dockerfile"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/sync-skill-packs.yml"
   workflow_dispatch:
 
 env:

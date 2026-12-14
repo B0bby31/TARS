@@ -109,6 +109,40 @@ func TestSeedHomeConfigMapFlattenedSkill(t *testing.T) {
 	}
 }
 
+func TestSeedHomeSkillMDFilePaths(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	taskCfg := filepath.Join(root, "task-cfg")
+	packsDir := filepath.Join(root, "skill-packs")
+
+	writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
+	writeSkillFile(t, taskCfg, "POLICY.md", "# Inline Policy\n")
+	writeSkillFile(t, taskCfg, "skills.json", `{
+  "skills": [
+    {"skillPack": "oci-pack", "sourcePath": "skills/alpha/SKILL.md"},
+    {"skillPack": "cm-pack", "sourcePath": "skills/beta/SKILL.md"}
+  ]
+}`)
+	writeSkillFile(t, filepath.Join(packsDir, "oci-pack"), "skills/alpha/SKILL.md", "# Alpha\n")
+	writeSkillFile(t, filepath.Join(packsDir, "cm-pack"), "skills--beta--SKILL.md", "# Beta\n")
+
+	if err := seedHome(seedConfig{
+		HomeDir:       home,
+		TaskCfgDir:    taskCfg,
+		SkillPacksDir: packsDir,
+		SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
+	}); err != nil {
+		t.Fatalf("seedHome failed: %v", err)
+	}
+
+	if got, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "skills", "alpha", "SKILL.md")); err != nil || string(got) != "# Alpha\n" {
+		t.Fatalf("alpha SKILL.md = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "skills", "beta", "SKILL.md")); err != nil || string(got) != "# Beta\n" {
+		t.Fatalf("beta SKILL.md = %q, %v", got, err)
+	}
+}
+
 func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 	baseSetup := func(t *testing.T) (string, string, string, string) {
 		t.Helper()
@@ -136,6 +170,80 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "outside skill pack root") {
 			t.Fatalf("expected symlink escape error, got %v", err)
+		}
+	})
+
+	t.Run("directory symlink escaping declared skill within pack", func(t *testing.T) {
+		_, home, taskCfg, rest := baseSetup(t)
+		parts := strings.Split(rest, "|")
+		packsDir, base := parts[0], parts[1]
+		writeSkillFile(t, filepath.Join(packsDir, "core-workflows", "skills", "unrelated"), "SKILL.md", "# Secret\n")
+		skillDir := filepath.Join(packsDir, "core-workflows", "skills", "review")
+		writeSkillFile(t, skillDir, "SKILL.md", "# Review\n")
+		if err := os.Symlink(filepath.Join("..", ".."), filepath.Join(skillDir, "all")); err != nil {
+			t.Fatal(err)
+		}
+		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/review"}]}`)
+		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		if err == nil || !strings.Contains(err.Error(), "outside declared skill directory") {
+			t.Fatalf("expected declared skill escape error, got %v", err)
+		}
+	})
+
+	t.Run("file symlink to undeclared sibling skill within pack", func(t *testing.T) {
+		_, home, taskCfg, rest := baseSetup(t)
+		parts := strings.Split(rest, "|")
+		packsDir, base := parts[0], parts[1]
+		writeSkillFile(t, filepath.Join(packsDir, "core-workflows", "skills", "unrelated"), "SKILL.md", "# Secret\n")
+		skillDir := filepath.Join(packsDir, "core-workflows", "skills", "review")
+		writeSkillFile(t, skillDir, "SKILL.md", "# Review\n")
+		if err := os.Symlink(filepath.Join("..", "unrelated", "SKILL.md"), filepath.Join(skillDir, "leak.md")); err != nil {
+			t.Fatal(err)
+		}
+		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/review"}]}`)
+		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		if err == nil || !strings.Contains(err.Error(), "outside declared skill directory") {
+			t.Fatalf("expected declared skill file leak error, got %v", err)
+		}
+	})
+
+	t.Run("self-loop directory symlink inside declared skill", func(t *testing.T) {
+		_, home, taskCfg, rest := baseSetup(t)
+		parts := strings.Split(rest, "|")
+		packsDir, base := parts[0], parts[1]
+		skillDir := filepath.Join(packsDir, "core-workflows", "skills", "review")
+		writeSkillFile(t, skillDir, "SKILL.md", "# Review\n")
+		if err := os.Symlink(".", filepath.Join(skillDir, "loop")); err != nil {
+			t.Fatal(err)
+		}
+		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/review"}]}`)
+		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		if err == nil || !strings.Contains(err.Error(), "directory symlink") {
+			t.Fatalf("expected directory symlink error, got %v", err)
+		}
+	})
+
+	t.Run("non-SKILL.md regular file outside rules rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			fileRel    string
+			sourcePath string
+		}{
+			{"oci txt file", "notes.txt", "notes.txt"},
+			{"configmap flattened file", "policies--notes.txt", "policies/notes.txt"},
+			{"configmap security-reviewer.md", "policies--security-reviewer.md", "policies/security-reviewer.md"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, home, taskCfg, rest := baseSetup(t)
+				parts := strings.Split(rest, "|")
+				packsDir, base := parts[0], parts[1]
+				writeSkillFile(t, filepath.Join(packsDir, "core-workflows"), tc.fileRel, "# Not a skill\n")
+				writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"`+tc.sourcePath+`"}]}`)
+				err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+				if err == nil {
+					t.Fatalf("expected error for non-SKILL.md file %q", tc.sourcePath)
+				}
+			})
 		}
 	})
 
