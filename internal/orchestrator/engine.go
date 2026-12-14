@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 )
 
 const (
@@ -58,6 +59,14 @@ func WithTaskIDGenerator(fn func() (string, error)) EngineOption {
 		if fn != nil {
 			e.genTaskID = fn
 		}
+	}
+}
+
+// WithProfileSource serves AgentProfile/SkillPack CRs to the engine. Without
+// one, only the built-in "default" profile is available.
+func WithProfileSource(src ProfileSource) EngineOption {
+	return func(e *Engine) {
+		e.profiles = src
 	}
 }
 
@@ -105,6 +114,7 @@ type Engine struct {
 	handsProvider HandsProvider
 	metrics       *Metrics
 
+	profiles      ProfileSource
 	readPodLogs   PodLogReader
 	streamPodLogs PodLogStreamer
 	genTaskID     func() (string, error)
@@ -292,9 +302,9 @@ func (e *Engine) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.
 	if branchPrefix == "" {
 		branchPrefix = "feat"
 	}
-	profile := strings.TrimSpace(req.Profile)
-	if profile == "" {
-		profile = "default"
+	profile, profileSpec, err := e.resolveProfileForSubmit(strings.TrimSpace(req.Profile))
+	if err != nil {
+		return nil, err
 	}
 	timeoutSeconds := e.cfg.TaskTimeoutSeconds
 	if req.TimeoutSeconds != nil {
@@ -313,6 +323,7 @@ func (e *Engine) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.
 		BranchName:     branchPrefix + "/" + taskID,
 		TimeoutSeconds: timeoutSeconds,
 		CreatedAt:      e.now().UTC(),
+		ProfileSpec:    profileSpec,
 	}
 
 	if err := e.store.CreateTask(ctx, task); err != nil {
@@ -449,8 +460,14 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
+	spec, err := e.taskProfile(task)
+	if err != nil {
+		e.failBeforeRunning(task, fmt.Sprintf("resolve profile %q: %v", task.Profile, err))
+		return
+	}
+
 	claimName := "agy-hands-" + taskID
-	claimNamespace := e.cfg.SandboxNamespace
+	claimNamespace := orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace)
 	startedAt := e.now().UTC()
 
 	ok, err := e.store.MarkClaimingHands(parentCtx, taskID, claimName, claimNamespace, startedAt)
@@ -474,7 +491,7 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 
 	claimStart := e.now()
 	hands, err := e.handsProvider.Claim(taskCtx, ClaimRequest{
-		Warmpool:      e.cfg.SandboxWarmpool,
+		Warmpool:      orDefault(spec.Hands.Warmpool, e.cfg.SandboxWarmpool),
 		Namespace:     claimNamespace,
 		ClaimName:     claimName,
 		ReadyTimeout:  time.Duration(e.cfg.SandboxReadyTimeoutSeconds) * time.Second,
@@ -522,7 +539,19 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
-	brainName, err := e.createBrainResources(taskCtx, task, hands.SandboxID)
+	// Two-sided read-only enforcement: the Brain gets a read-only allowlist via
+	// capabilities.json, and Hands must itself refuse writes. Verify the claimed
+	// sandbox really runs with HANDS_READ_ONLY=true instead of trusting the
+	// profile's warmpool name; fail closed otherwise.
+	if spec.Hands.ReadOnly && !hands.ReadOnly {
+		e.terminateHandsBestEffort(task, hands)
+		e.failBeforeRunning(task, fmt.Sprintf(
+			"profile requires read-only Hands but sandbox %s (warmpool %q) does not set HANDS_READ_ONLY=true",
+			hands.SandboxID, orDefault(spec.Hands.Warmpool, e.cfg.SandboxWarmpool)))
+		return
+	}
+
+	brainName, err := e.createBrainResources(taskCtx, task, spec, hands.SandboxID)
 	if err != nil {
 		if parentCtx.Err() != nil {
 			return
@@ -618,18 +647,24 @@ func (e *Engine) terminateHandsBestEffort(task *store.Task, hands *ClaimedHands)
 func (e *Engine) createBrainResources(
 	ctx context.Context,
 	task *store.Task,
+	spec *v1alpha1.AgentProfileSpec,
 	handsSandboxID string,
 ) (string, error) {
 	brainName := "agy-brain-" + task.TaskID
 	cmName := "task-cfg-" + task.TaskID
 
-	policyBytes, err := os.ReadFile(e.cfg.PolicyFile)
-	if err != nil {
-		return "", fmt.Errorf("read policy file %s: %w", e.cfg.PolicyFile, err)
+	policy := spec.Policy
+	if strings.TrimSpace(policy) == "" {
+		policyBytes, err := os.ReadFile(e.cfg.PolicyFile)
+		if err != nil {
+			return "", fmt.Errorf("read policy file %s: %w", e.cfg.PolicyFile, err)
+		}
+		policy = string(policyBytes)
 	}
 
-	instruction := BuildTaskInstruction(task.Prompt, task.BranchPrefix, task.TaskID, e.cfg.SandboxWorkspaceDir)
-	jobManifest := BuildBrainJob(e.cfg, task.TaskID, brainName, cmName, instruction, task.TimeoutSeconds)
+	workspaceDir := orDefault(spec.Hands.WorkspaceDir, e.cfg.SandboxWorkspaceDir)
+	instruction := renderPrompt(spec.PromptTemplate, task.Prompt, task.BranchPrefix, task.TaskID, workspaceDir)
+	jobManifest := BuildBrainJobWithSettings(e.cfg, e.brainSettings(spec), task.TaskID, brainName, cmName, instruction, task.TimeoutSeconds)
 
 	createdJob, err := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Create(
 		ctx,
@@ -640,19 +675,27 @@ func (e *Engine) createBrainResources(
 		return "", fmt.Errorf("create brain job %s: %w", brainName, err)
 	}
 
+	mcpPort := spec.Hands.MCPPort
+	if mcpPort == 0 {
+		mcpPort = e.cfg.SandboxMCPPort
+	}
 	mcpCfg := BuildMCPConfig(
 		e.cfg.SandboxRouterURL,
 		handsSandboxID,
-		e.cfg.SandboxNamespace,
-		e.cfg.SandboxMCPPort,
-		e.cfg.SandboxMCPPath,
+		orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace),
+		mcpPort,
+		orDefault(spec.Hands.MCPPath, e.cfg.SandboxMCPPath),
 	)
-	cmManifest, err := BuildTaskConfigMap(
+	cmManifest, err := BuildTaskConfigMapForTask(
 		cmName,
 		e.cfg.OrchestratorNamespace,
 		task.TaskID,
-		mcpCfg,
-		string(policyBytes),
+		TaskConfigFiles{
+			MCP:          mcpCfg,
+			Policy:       policy,
+			Capabilities: capabilitiesFor(spec),
+			OutputSchema: spec.OutputSchema,
+		},
 		createdJob,
 	)
 	if err != nil {
@@ -668,6 +711,29 @@ func (e *Engine) createBrainResources(
 	}
 
 	return brainName, nil
+}
+
+// brainSettings merges a profile's Brain settings over orchestrator defaults.
+func (e *Engine) brainSettings(spec *v1alpha1.AgentProfileSpec) BrainSettings {
+	settings := DefaultBrainSettings(e.cfg)
+	if spec.Brain.Image != "" {
+		settings.Image = spec.Brain.Image
+	}
+	if spec.Brain.Model != "" {
+		settings.Model = spec.Brain.Model
+	}
+	if spec.Brain.Effort != "" {
+		settings.Effort = spec.Brain.Effort
+	}
+	if auth := spec.Brain.Auth; auth != nil {
+		if auth.SecretMount != nil && auth.SecretMount.SecretName != "" {
+			settings.OAuthSecretName = auth.SecretMount.SecretName
+		}
+		if auth.SecretEnvRef != nil {
+			settings.EnvSecretName = auth.SecretEnvRef.SecretName
+		}
+	}
+	return settings
 }
 
 func (e *Engine) findBrainPod(ctx context.Context, taskID string) (*corev1.Pod, bool) {
@@ -802,17 +868,29 @@ func (e *Engine) observeTerminalMetrics(task *store.Task, status store.TaskStatu
 
 func extractResultJSON(logs string) json.RawMessage {
 	trimmed := strings.TrimSpace(logs)
-	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+	if obj := parseJSONObject(trimmed); obj != nil {
+		return obj
+	}
+	// Harnesses may log progress before printing the structured result; accept a
+	// JSON object on the final line.
+	if i := strings.LastIndexByte(trimmed, '\n'); i >= 0 {
+		return parseJSONObject(strings.TrimSpace(trimmed[i+1:]))
+	}
+	return nil
+}
+
+func parseJSONObject(s string) json.RawMessage {
+	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
 		return nil
 	}
-	if hasPostgresUnsafeJSONEscape(trimmed) {
+	if hasPostgresUnsafeJSONEscape(s) {
 		return nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+	if err := json.Unmarshal([]byte(s), &obj); err != nil {
 		return nil
 	}
-	return json.RawMessage(trimmed)
+	return json.RawMessage(s)
 }
 
 // hasPostgresUnsafeJSONEscape detects \u0000 and unpaired UTF-16 surrogates,

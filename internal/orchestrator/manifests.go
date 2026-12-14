@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -58,8 +59,28 @@ func BuildTaskInstruction(prompt, branchPrefix, taskID, workspaceDir string) str
 	)
 }
 
-// BuildTaskConfigMap builds the ephemeral ConfigMap carrying mcp_config.json and GEMINI.md,
-// optionally owned by the Brain batch/v1 Job for automatic garbage collection.
+// TaskConfigFiles is the per-task Brain Contract content mounted at /task-cfg.
+type TaskConfigFiles struct {
+	MCP          contract.MCPConfig
+	Policy       string
+	Capabilities contract.Capabilities
+	// OutputSchema is written as output_schema.json when non-empty.
+	OutputSchema json.RawMessage
+}
+
+// DefaultCapabilities is the lockdown used when no profile narrows it: local
+// and web tools disabled, all sandbox MCP tools allowed.
+func DefaultCapabilities() contract.Capabilities {
+	return contract.Capabilities{
+		DisableLocalTools:    true,
+		DisableWebTools:      true,
+		DisableSlashCommands: true,
+		AllowedTools:         []string{"mcp(sandbox/*)"},
+	}
+}
+
+// BuildTaskConfigMap builds the task ConfigMap with default capabilities and
+// no output schema. See BuildTaskConfigMapForTask.
 func BuildTaskConfigMap(
 	cmName string,
 	namespace string,
@@ -68,12 +89,50 @@ func BuildTaskConfigMap(
 	policyMarkdown string,
 	ownerJob *batchv1.Job,
 ) (*corev1.ConfigMap, error) {
-	if err := mcpCfg.Validate(); err != nil {
+	return BuildTaskConfigMapForTask(cmName, namespace, taskID, TaskConfigFiles{
+		MCP:          mcpCfg,
+		Policy:       policyMarkdown,
+		Capabilities: DefaultCapabilities(),
+	}, ownerJob)
+}
+
+// BuildTaskConfigMapForTask builds the ephemeral /task-cfg ConfigMap carrying
+// the Brain Contract (mcp_config.json, capabilities.json, POLICY.md, GEMINI.md
+// for agy, and optional output_schema.json), optionally owned by the Brain
+// batch/v1 Job for automatic garbage collection.
+func BuildTaskConfigMapForTask(
+	cmName string,
+	namespace string,
+	taskID string,
+	files TaskConfigFiles,
+	ownerJob *batchv1.Job,
+) (*corev1.ConfigMap, error) {
+	if err := files.MCP.Validate(); err != nil {
 		return nil, fmt.Errorf("validate mcp_config: %w", err)
 	}
-	mcpJSON, err := json.MarshalIndent(mcpCfg, "", "  ")
+	mcpJSON, err := json.MarshalIndent(files.MCP, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal mcp_config.json: %w", err)
+	}
+	if err := files.Capabilities.Validate(); err != nil {
+		return nil, fmt.Errorf("validate capabilities: %w", err)
+	}
+	capsJSON, err := json.MarshalIndent(files.Capabilities, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal capabilities.json: %w", err)
+	}
+	data := map[string]string{
+		contract.MCPConfigFile:    string(mcpJSON),
+		contract.CapabilitiesFile: string(capsJSON),
+		contract.PolicyFile:       files.Policy,
+		"GEMINI.md":               files.Policy, // agy reads its policy from GEMINI.md
+	}
+	if len(files.OutputSchema) > 0 {
+		var schema bytes.Buffer
+		if err := json.Indent(&schema, files.OutputSchema, "", "  "); err != nil {
+			return nil, fmt.Errorf("output schema is not valid JSON: %w", err)
+		}
+		data[contract.OutputSchemaFile] = schema.String()
 	}
 
 	cm := &corev1.ConfigMap{
@@ -85,10 +144,7 @@ func BuildTaskConfigMap(
 				"app.kubernetes.io/managed-by": ManagedByLabel,
 			},
 		},
-		Data: map[string]string{
-			contract.MCPConfigFile: string(mcpJSON),
-			"GEMINI.md":            policyMarkdown,
-		},
+		Data: data,
 	}
 
 	if ownerJob != nil {
@@ -107,9 +163,45 @@ func BuildTaskConfigMap(
 	return cm, nil
 }
 
-// BuildBrainJob builds a restricted PSA-compliant batch/v1 Job manifest for an ephemeral Brain pod.
+// BrainSettings are the per-profile Brain container settings.
+type BrainSettings struct {
+	Image  string
+	Model  string
+	Effort string
+	// OAuthSecretName is mounted at /oauth-seed for seed-home (brain.auth.secretMount).
+	OAuthSecretName string
+	// EnvSecretName, when set, is injected into the agy container with envFrom
+	// (brain.auth.secretEnvRef, e.g. API keys).
+	EnvSecretName string
+}
+
+// DefaultBrainSettings returns the Brain settings from orchestrator config.
+func DefaultBrainSettings(cfg Config) BrainSettings {
+	return BrainSettings{
+		Image:           cfg.BrainImage,
+		Model:           cfg.BrainModel,
+		Effort:          cfg.BrainEffort,
+		OAuthSecretName: cfg.OAuthSecretName,
+	}
+}
+
+// BuildBrainJob builds the Brain Job with DefaultBrainSettings.
 func BuildBrainJob(
 	cfg Config,
+	taskID string,
+	brainName string,
+	cmName string,
+	taskInstruction string,
+	timeoutSeconds int,
+) *batchv1.Job {
+	return BuildBrainJobWithSettings(cfg, DefaultBrainSettings(cfg), taskID, brainName, cmName, taskInstruction, timeoutSeconds)
+}
+
+// BuildBrainJobWithSettings builds a restricted PSA-compliant batch/v1 Job
+// manifest for an ephemeral Brain pod.
+func BuildBrainJobWithSettings(
+	cfg Config,
+	brain BrainSettings,
 	taskID string,
 	brainName string,
 	cmName string,
@@ -140,11 +232,17 @@ func BuildBrainJob(
 		{Name: "TASK_PROMPT", Value: taskInstruction},
 		{Name: "AGY_PRINT_TIMEOUT", Value: fmt.Sprintf("%ds", timeoutSeconds)},
 	}
-	if cfg.BrainModel != "" {
-		agyEnv = append(agyEnv, corev1.EnvVar{Name: "AGY_MODEL", Value: cfg.BrainModel})
+	if brain.Model != "" {
+		agyEnv = append(agyEnv, corev1.EnvVar{Name: "AGY_MODEL", Value: brain.Model})
 	}
-	if cfg.BrainEffort != "" {
-		agyEnv = append(agyEnv, corev1.EnvVar{Name: "AGY_EFFORT", Value: cfg.BrainEffort})
+	if brain.Effort != "" {
+		agyEnv = append(agyEnv, corev1.EnvVar{Name: "AGY_EFFORT", Value: brain.Effort})
+	}
+	var agyEnvFrom []corev1.EnvFromSource
+	if brain.EnvSecretName != "" {
+		agyEnvFrom = append(agyEnvFrom, corev1.EnvFromSource{
+			SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: brain.EnvSecretName}},
+		})
 	}
 	if cfg.BrainOutputFormat != "" {
 		agyEnv = append(agyEnv, corev1.EnvVar{Name: "AGY_OUTPUT_FORMAT", Value: cfg.BrainOutputFormat})
@@ -183,7 +281,7 @@ func BuildBrainJob(
 					InitContainers: []corev1.Container{
 						{
 							Name:            "seed-home",
-							Image:           cfg.BrainImage,
+							Image:           brain.Image,
 							Command:         []string{BrainRunnerBin, "seed-home"},
 							Env:             []corev1.EnvVar{{Name: "HOME", Value: "/home/agy"}},
 							SecurityContext: containerSecurity.DeepCopy(),
@@ -198,13 +296,16 @@ func BuildBrainJob(
 					Containers: []corev1.Container{
 						{
 							Name:            "agy",
-							Image:           cfg.BrainImage,
+							Image:           brain.Image,
 							Command:         []string{BrainRunnerBin, "run"},
 							Env:             agyEnv,
+							EnvFrom:         agyEnvFrom,
 							SecurityContext: containerSecurity.DeepCopy(),
 							VolumeMounts: []corev1.VolumeMount{
 								{Name: "agy-home", MountPath: "/home/agy"},
 								{Name: "tmp", MountPath: "/tmp"},
+								// Read-only Brain Contract (output_schema.json for --json-schema).
+								{Name: "task-cfg", MountPath: "/task-cfg", ReadOnly: true},
 							},
 						},
 					},
@@ -221,7 +322,7 @@ func BuildBrainJob(
 							Name: "oauth-seed",
 							VolumeSource: corev1.VolumeSource{
 								Secret: &corev1.SecretVolumeSource{
-									SecretName: cfg.OAuthSecretName,
+									SecretName: brain.OAuthSecretName,
 								},
 							},
 						},

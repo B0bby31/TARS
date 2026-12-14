@@ -75,12 +75,12 @@ func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
 }
 
-// metricProfileLabel bounds the Prometheus profile label cardinality.
+// metricProfileLabel returns the profile label for task metrics. Tasks can
+// only be submitted for existing AgentProfiles, so cardinality is bounded by
+// the number of profile CRs.
 func metricProfileLabel(profile string) string {
-	switch profile {
-	case "", "default":
-		return "default"
-	default:
-		return "other"
+	if profile == "" {
+		return DefaultProfileName
 	}
+	return profile
 }

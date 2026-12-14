@@ -1,3 +1,9 @@
+# Starter AgentProfiles and SkillPacks (tars.io/v1alpha1).
+#
+# Runnable as of Milestone 2: k8s-gitops, security-reviewer, tdd-implementer.
+# brain.skills are listed for Milestone 3 (SkillPack mounts) and ignored until
+# then; `orchestrator` needs Milestone 4 (/mcp) and shows as not runnable in
+# GET /v1/profiles.
 apiVersion: tars.io/v1alpha1
 kind: SkillPack
 metadata:
@@ -60,9 +66,15 @@ spec:
     skills:
       - skillPackRef: core-workflows
         path: skills/security-review
-  policyFrom:
-    skillPackRef: local-policies
-    path: policies/security-reviewer.md
+  # Inline until Milestone 3 mounts SkillPacks (then: policyFrom local-policies/policies/security-reviewer.md).
+  policy: |
+    # Security Reviewer Policy
+    - You are reviewing, not changing: never attempt to modify files, run commands,
+      commit, push, or open pull requests. The sandbox is read-only and will refuse.
+    - Inspect the repository only through the `sandbox` MCP tools read_file,
+      list_files and search_files.
+    - Report concrete findings with the file path and a one-line summary.
+    - Reply with a single JSON object matching the required output schema and nothing else.
   hands:
     provider: agent-sandbox
     warmpool: agy-cluster-dev-pool-ro
@@ -114,9 +126,13 @@ spec:
         path: skills/tdd-workflow
       - skillPackRef: core-workflows
         path: skills/verification-loop
-  policyFrom:
-    skillPackRef: local-policies
-    path: policies/tdd-implementer.md
+  # Inline until Milestone 3 mounts SkillPacks (then: policyFrom local-policies/policies/tdd-implementer.md).
+  policy: |
+    # TDD Implementer Policy
+    - Perform all repository inspection, edits, test runs, git operations and PR
+      creation exclusively through the connected `sandbox` MCP tools.
+    - Write or update a failing test first, make it pass, then refactor.
+    - Run the relevant test suite before committing; never commit failing tests.
   hands:
     provider: agent-sandbox
     warmpool: agy-cluster-dev-pool

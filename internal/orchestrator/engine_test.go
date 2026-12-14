@@ -29,6 +29,7 @@ type mockHandsProvider struct {
 	claimErr      error
 	deleteErr     error
 	sandboxID     string
+	readOnly      bool
 	termCalls     int
 	deletedClaims []string
 }
@@ -38,12 +39,14 @@ func (m *mockHandsProvider) Claim(_ context.Context, req ClaimRequest) (*Claimed
 	m.claimReq = req
 	err := m.claimErr
 	sandboxID := m.sandboxID
+	readOnly := m.readOnly
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	return &ClaimedHands{
 		SandboxID: sandboxID,
+		ReadOnly:  readOnly,
 		Terminate: func(context.Context) error {
 			m.mu.Lock()
 			m.termCalls++
