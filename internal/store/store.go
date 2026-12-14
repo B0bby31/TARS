@@ -56,6 +56,9 @@ type Task struct {
 	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
 	ResultJSON     json.RawMessage `json:"result_json,omitempty"`
 	LogsText       *string         `json:"-"`
+	// ProfileSpec is the AgentProfile spec resolved at submit time. It is nil for
+	// tasks created before profiles were snapshotted.
+	ProfileSpec json.RawMessage `json:"-"`
 }
 
 // TaskStore defines durable persistence operations for TARS tasks.

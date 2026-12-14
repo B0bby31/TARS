@@ -8,8 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/b0bby31/tars/pkg/contract"
 )
 
 const (
@@ -60,7 +63,10 @@ func runSeedHome() error {
 	})
 }
 
-func buildAgyArgs(agyBin, settingsFile string, getenv func(string) string) ([]string, error) {
+// buildAgyArgs builds the agy argv. When outputSchemaPath is set (the task's
+// profile declares an outputSchema), agy is asked for schema-conforming JSON
+// output and AGY_OUTPUT_FORMAT is ignored.
+func buildAgyArgs(agyBin, settingsFile, outputSchemaPath string, getenv func(string) string) ([]string, error) {
 	prompt := getenv("TASK_PROMPT")
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("TASK_PROMPT must be set and non-empty")
@@ -85,9 +91,15 @@ func buildAgyArgs(agyBin, settingsFile string, getenv func(string) string) ([]st
 	}
 
 	for _, opt := range optionalFlags {
+		if outputSchemaPath != "" && opt.flag == "--output-format" {
+			continue
+		}
 		if val := strings.TrimSpace(getenv(opt.envKey)); val != "" {
 			args = append(args, opt.flag, val)
 		}
+	}
+	if outputSchemaPath != "" {
+		args = append(args, "--output-format", "json", "--json-schema", outputSchemaPath)
 	}
 
 	return args, nil
@@ -95,9 +107,29 @@ func buildAgyArgs(agyBin, settingsFile string, getenv func(string) string) ([]st
 
 func runAgyHeadless() error {
 	agyBin := envOrDefault("BRAIN_AGY_BIN", defaultAgyBin)
-	settingsFile := envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile)
+	homeDir := envOrDefault("HOME", defaultHomeDir)
+	taskCfgDir := envOrDefault("TASK_CFG_DIR", defaultTaskCfgDir)
 
-	argv, err := buildAgyArgs(agyBin, settingsFile, os.Getenv)
+	// Prefer the settings seed-home rendered from capabilities.json; fall back to
+	// the image's base settings when seed-home did not run.
+	settingsFile := seededSettingsPath(homeDir)
+	if _, err := os.Stat(settingsFile); errors.Is(err, os.ErrNotExist) {
+		settingsFile = envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile)
+	} else if err != nil {
+		// Fail closed: never fall back to the looser base settings because the
+		// task's rendered settings could not be read.
+		return fmt.Errorf("stat %s: %w", settingsFile, err)
+	}
+
+	outputSchemaPath := filepath.Join(taskCfgDir, contract.OutputSchemaFile)
+	if _, err := os.Stat(outputSchemaPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat %s: %w", outputSchemaPath, err)
+		}
+		outputSchemaPath = ""
+	}
+
+	argv, err := buildAgyArgs(agyBin, settingsFile, outputSchemaPath, os.Getenv)
 	if err != nil {
 		return err
 	}

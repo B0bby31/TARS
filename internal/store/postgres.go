@@ -82,13 +82,13 @@ const taskSelectColumns = `
 	task_id, parent_task_id, depth, profile, status, prompt, branch_prefix,
 	repo_url, branch_name, timeout_seconds, hands_claim_name, hands_namespace,
 	hands_sandbox_id, brain_job_name, error_message, created_at, started_at,
-	running_at, finished_at, result_json, logs_text
+	running_at, finished_at, result_json, logs_text, profile_spec
 `
 
 func scanTask(row pgx.Row) (*Task, error) {
 	var t Task
 	var status string
-	var resultBytes []byte
+	var resultBytes, profileSpecBytes []byte
 
 	err := row.Scan(
 		&t.TaskID,
@@ -112,6 +112,7 @@ func scanTask(row pgx.Row) (*Task, error) {
 		&t.FinishedAt,
 		&resultBytes,
 		&t.LogsText,
+		&profileSpecBytes,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -124,14 +125,20 @@ func scanTask(row pgx.Row) (*Task, error) {
 	if len(resultBytes) > 0 {
 		t.ResultJSON = json.RawMessage(resultBytes)
 	}
+	if len(profileSpecBytes) > 0 {
+		t.ProfileSpec = json.RawMessage(profileSpecBytes)
+	}
 	return &t, nil
 }
 
 // CreateTask inserts a new task record.
 func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
-	var resultArg any
+	var resultArg, profileSpecArg any
 	if len(task.ResultJSON) > 0 {
 		resultArg = []byte(task.ResultJSON)
+	}
+	if len(task.ProfileSpec) > 0 {
+		profileSpecArg = []byte(task.ProfileSpec)
 	}
 	createdAt := task.CreatedAt
 	if createdAt.IsZero() {
@@ -143,12 +150,12 @@ func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
 			task_id, parent_task_id, depth, profile, status, prompt, branch_prefix,
 			repo_url, branch_name, timeout_seconds, hands_claim_name, hands_namespace,
 			hands_sandbox_id, brain_job_name, error_message, created_at, started_at,
-			running_at, finished_at, result_json, logs_text
+			running_at, finished_at, result_json, logs_text, profile_spec
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11, $12,
 			$13, $14, $15, $16, $17,
-			$18, $19, $20, $21
+			$18, $19, $20, $21, $22
 		)
 	`,
 		task.TaskID,
@@ -172,6 +179,7 @@ func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
 		task.FinishedAt,
 		resultArg,
 		task.LogsText,
+		profileSpecArg,
 	)
 	return err
 }

@@ -5,6 +5,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS runner-builder
 WORKDIR /src
 COPY go.mod go.su[m] ./
 COPY cmd/tars-brain-runner/ ./cmd/tars-brain-runner/
+# The runner implements the Brain Contract types (stdlib-only package).
+COPY pkg/contract/ ./pkg/contract/
 
 ARG TARGETARCH
 

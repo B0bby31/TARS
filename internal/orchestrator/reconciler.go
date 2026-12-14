@@ -394,6 +394,9 @@ func (e *Engine) finishRunningTask(
 			resultJSON = extractResultJSON(sanitized)
 		}
 	}
+	if status == store.StatusSucceeded {
+		status, errMsg, resultJSON = e.enforceOutputSchema(task, status, errMsg, resultJSON)
+	}
 	cleanErrMsg := sanitizeForPostgres(errMsg)
 
 	finishedAt := e.now().UTC()
@@ -446,4 +449,33 @@ func jobHasDeadlineExceeded(job *batchv1.Job) bool {
 		}
 	}
 	return false
+}
+
+// enforceOutputSchema validates a successful task's result against its
+// profile's outputSchema. Profiles with a schema promise validated
+// result_json, so a missing or non-conforming result fails the task; the
+// Brain's output stays available in the archived logs.
+func (e *Engine) enforceOutputSchema(
+	task *store.Task,
+	status store.TaskStatus,
+	errMsg string,
+	resultJSON []byte,
+) (store.TaskStatus, string, []byte) {
+	spec, err := e.taskProfile(task)
+	if err != nil {
+		// Fail closed: without the profile we cannot tell whether a schema applies,
+		// and a corrupted snapshot must not turn into an unvalidated success.
+		slog.Warn("cannot load task profile for output validation", "task_id", task.TaskID, "error", err)
+		return store.StatusFailed, "cannot validate result: " + err.Error(), nil
+	}
+	if len(spec.OutputSchema) == 0 {
+		return status, errMsg, resultJSON
+	}
+	if len(resultJSON) == 0 {
+		return store.StatusFailed, "brain output contains no JSON object, but the profile requires output matching its outputSchema", nil
+	}
+	if err := validateResult(spec.OutputSchema, resultJSON); err != nil {
+		return store.StatusFailed, "result_json does not match the profile's outputSchema: " + err.Error(), nil
+	}
+	return status, errMsg, resultJSON
 }

@@ -49,28 +49,38 @@ docker build -f build/agy-brain.Dockerfile -t ghcr.io/b0bby31/tars/agy-brain:lat
 docker build -f build/tars-hands.Dockerfile -t ghcr.io/b0bby31/tars/tars-hands:latest .
 ```
 
-## HTTP API (Milestone 1)
+## HTTP API
 
 Unauthenticated health & observability routes (restrict via `CiliumNetworkPolicy` to probes / Prometheus):
 
 - `GET /healthz` — Liveness probe (`200 {"status":"ok"}`).
-- `GET /readyz` — Readiness probe (`200 {"status":"ready"}` when policy file exists and PostgreSQL is reachable; `503` otherwise).
+- `GET /readyz` — Readiness probe (`200 {"status":"ready"}` when the policy file exists, PostgreSQL is reachable and the `AgentProfile` cache has synced; `503` otherwise).
 - `GET /metrics` — Prometheus metrics (`tars_tasks_total`, `tars_task_duration_seconds`, `tars_active_brain_jobs`, `tars_active_hands_claims`, `tars_hands_claim_duration_seconds`, `tars_reconciler_errors_total`).
 
 Bearer-authenticated task routes (`Authorization: Bearer <TARS_API_TOKEN>`):
 
-- `POST /v1/tasks` — Enqueue an async task and return `202 Accepted` with `task_id` and `Queued` status.
+- `POST /v1/tasks` — Enqueue an async task for an `AgentProfile` (`"profile"`, default `default`) and return `202 Accepted` with `task_id` and `Queued` status. Unknown or not-yet-runnable profiles return `422`.
+- `GET /v1/profiles` — List the loaded `AgentProfile`s with their Hands settings, `output_schema`, and whether they are runnable (with `problems` / `warnings`).
 - `GET /v1/tasks/{task_id}` — Fetch current task status, metadata, and `result_json`.
 - `GET /v1/tasks/{task_id}/logs` — Snapshot logs (`?tail=N`) or live SSE stream (`?follow=true`).
 - `POST /v1/tasks/{task_id}/cancel` — Cancel a task (and any children) and tear down Brain + Hands resources.
+
+## Agent Profiles
+
+Tasks run with an `AgentProfile` (`tars.io/v1alpha1`) from the orchestrator namespace. Profiles are watched live, so `kubectl apply` makes a new or edited profile runnable without restarting `tars-orchestrator`; each task keeps a snapshot of the profile it was submitted with. Without a CR named `default`, the `default` profile is built from the orchestrator's environment configuration. See `deploy/profiles/default-profiles.yaml` for starter profiles.
+
+Read-only profiles (`hands.readOnly: true`) are enforced on both sides: the Brain gets a read-only tool allowlist via `capabilities.json`, the Hands template must set `HANDS_READ_ONLY=true` (which removes `write_file`, `edit_file` and `run_command`), and the orchestrator refuses to start the Brain if the claimed sandbox is not read-only. Profiles with an `outputSchema` only succeed when the Brain's JSON result validates against it.
+
+`tars-hands` also honors `PROTECTED_PATHS` (comma-separated globs, e.g. `.github/workflows/**`): `write_file` and `edit_file` refuse matching paths, and `.git` directories are always protected at any depth (including submodules). A pattern without a `/` (such as `*.pem`) matches at any depth; `.`/`..` segments are rejected. `run_command` is not restricted by it, so keep branch protection as the real boundary on writable templates.
 
 ## Roadmap Status
 
 - **Repo Restructure (Complete):** Single Go module (`github.com/b0bby31/tars`), `tars-brain-runner` migrated, v2 scaffolds, CRDs, starter manifests, and CI workflows in place.
 - **Milestone 0 (Complete):** Pure-Go `tars-orchestrator` (`agent-sandbox` Go SDK + `client-go`, `batch/v1` Brain `Job`s with `ownerReferences` on `task-cfg-<id>`) and `tars-hands` (`go-sdk/mcp` stateless Streamable HTTP); `legacy/` Python services retired.
 - **Milestone 1 (Complete):** PostgreSQL (`pgx/v5` + embedded `goose` migrations) async `202 Accepted` task engine, reconciler loop & Job informer, Bearer auth, SSE `/logs`, `/cancel`, and Prometheus `/metrics`.
-- **Milestone 2 (Next):** Dynamic CRD informer (`AgentProfile` / `SkillPack`), Brain Contract enforcement (`capabilities.json`, `output_schema.json`), and `HANDS_READ_ONLY` / `PROTECTED_PATHS` in `tars-hands`.
-- **Milestones 3–5:** OCI `SkillPack` integration, `/mcp` Meta-Orchestrator, and multi-repo warm/cold pools.
+- **Milestone 2 (Complete):** Dynamic CRD informer (`AgentProfile` / `SkillPack`) with `GET /v1/profiles`, per-task profile snapshots, Brain Contract (`capabilities.json` → agy settings, `output_schema.json` → `--json-schema` with validated `result_json`), and `HANDS_READ_ONLY` / `PROTECTED_PATHS` guardrails in `tars-hands`, with read-only Hands verified by the orchestrator before the Brain starts.
+- **Milestone 3 (Next):** SkillPack mounts (`policyFrom`, `brain.skills`) and starter persona packs.
+- **Milestones 4–5:** `/mcp` Meta-Orchestrator, then multi-repo warm/cold pools and extra harnesses.
 
 ## License
 

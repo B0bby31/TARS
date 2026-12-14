@@ -224,6 +224,9 @@ func cloneTask(src *Task) *Task {
 	if len(src.ResultJSON) > 0 {
 		cp.ResultJSON = append(json.RawMessage(nil), src.ResultJSON...)
 	}
+	if len(src.ProfileSpec) > 0 {
+		cp.ProfileSpec = append(json.RawMessage(nil), src.ProfileSpec...)
+	}
 	if src.LogsText != nil {
 		v := *src.LogsText
 		cp.LogsText = &v

@@ -504,3 +504,29 @@ func TestMainRejectsIncompleteSeededHome(t *testing.T) {
 		})
 	}
 }
+
+func TestMainJSONSchemaFlag(t *testing.T) {
+	env := newHandsEnv(t)
+	schemaPath := filepath.Join(filepath.Dir(env.settings), "output_schema.json")
+	writeFile(t, schemaPath, `{"type":"object","properties":{"ok":{"type":"boolean"}}}`)
+
+	validArgv := append(env.argv(Script{Result: json.RawMessage(`{"ok":true}`)}), "--json-schema", schemaPath)
+	code, stdout, stderr := env.runArgv(context.Background(), validArgv)
+	if code != 0 || strings.TrimSpace(stdout) != `{"ok":true}` {
+		t.Fatalf("valid schema: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+
+	if _, err := ParseArgs(append(env.argv(Script{}), "--json-schema", "  ")); err == nil {
+		t.Fatal("accepted whitespace --json-schema")
+	}
+
+	missingArgv := append(env.argv(Script{}), "--json-schema", schemaPath+".missing")
+	if code, _, stderr := env.runArgv(context.Background(), missingArgv); code != ExitStepFailed || !strings.Contains(stderr, "json-schema:") {
+		t.Fatalf("missing schema: exit %d, stderr %q", code, stderr)
+	}
+
+	writeFile(t, schemaPath, `{not json`)
+	if code, _, stderr := env.runArgv(context.Background(), validArgv); code != ExitStepFailed || !strings.Contains(stderr, "json-schema:") {
+		t.Fatalf("invalid schema JSON: exit %d, stderr %q", code, stderr)
+	}
+}

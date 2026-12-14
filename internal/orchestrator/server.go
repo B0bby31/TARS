@@ -15,7 +15,30 @@ import (
 	"github.com/b0bby31/tars/internal/store"
 )
 
-var branchPrefixRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]*$`)
+var (
+	branchPrefixRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]*$`)
+	// profileNameRE matches Kubernetes object names (DNS-1123 subdomain).
+	profileNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
+)
+
+// ProfileLister exposes the AgentProfiles known to the orchestrator.
+type ProfileLister interface {
+	ListProfiles() []ProfileInfo
+	ProfilesSynced() bool
+}
+
+// ServerOption configures NewServer.
+type ServerOption func(*serverOptions)
+
+type serverOptions struct {
+	profiles ProfileLister
+}
+
+// WithProfileLister enables GET /v1/profiles and gates /readyz on the profile
+// cache having synced.
+func WithProfileLister(l ProfileLister) ServerOption {
+	return func(o *serverOptions) { o.profiles = l }
+}
 
 // TaskService defines the orchestrator operations required by the HTTP server.
 type TaskService interface {
@@ -62,9 +85,10 @@ func validateTaskRequest(req *TaskRequest) (string, error) {
 		}
 	}
 
-	profile := strings.TrimSpace(req.Profile)
-	if profile != "" && profile != "default" {
-		return "", fmt.Errorf("unknown profile %q (only \"default\" is supported until Milestone 2 CRDs)", profile)
+	if profile := strings.TrimSpace(req.Profile); profile != "" {
+		if len(profile) > 253 || !profileNameRE.MatchString(profile) {
+			return "", errors.New("profile must be a valid Kubernetes object name")
+		}
 	}
 	if strings.TrimSpace(req.RepoURL) != "" {
 		return "", errors.New("repo_url override is not supported until Milestone 5")
@@ -74,9 +98,13 @@ func validateTaskRequest(req *TaskRequest) (string, error) {
 }
 
 // NewServer constructs the HTTP router for tars-orchestrator.
-func NewServer(cfg Config, svc TaskService, dbPinger DBPinger, metrics *Metrics) http.Handler {
+func NewServer(cfg Config, svc TaskService, dbPinger DBPinger, metrics *Metrics, opts ...ServerOption) http.Handler {
 	if metrics == nil {
 		metrics = NewMetrics()
+	}
+	var o serverOptions
+	for _, opt := range opts {
+		opt(&o)
 	}
 
 	rootMux := http.NewServeMux()
@@ -98,6 +126,12 @@ func NewServer(cfg Config, svc TaskService, dbPinger DBPinger, metrics *Metrics)
 		if err := dbPinger.Ping(r.Context()); err != nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"detail": fmt.Sprintf("Database unreachable: %v", err),
+			})
+			return
+		}
+		if o.profiles != nil && !o.profiles.ProfilesSynced() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"detail": "AgentProfile cache not synced",
 			})
 			return
 		}
@@ -132,7 +166,14 @@ func NewServer(cfg Config, svc TaskService, dbPinger DBPinger, metrics *Metrics)
 			RepoURL:        req.RepoURL,
 		})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, ErrProfileNotFound), errors.Is(err, ErrProfileNotRunnable):
+				status = http.StatusUnprocessableEntity
+			case errors.Is(err, ErrProfilesNotSynced):
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]string{
 				"detail": err.Error(),
 			})
 			return
@@ -225,6 +266,16 @@ func NewServer(cfg Config, svc TaskService, dbPinger DBPinger, metrics *Metrics)
 		}
 		writeJSON(w, http.StatusOK, task)
 	})
+
+	if o.profiles != nil {
+		apiMux.HandleFunc("GET /v1/profiles", func(w http.ResponseWriter, _ *http.Request) {
+			if !o.profiles.ProfilesSynced() {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": ErrProfilesNotSynced.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"profiles": o.profiles.ListProfiles()})
+		})
+	}
 
 	rootMux.Handle("/v1/", BearerAuthMiddleware(cfg.APIToken, apiMux))
 	return rootMux

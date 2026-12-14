@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -70,7 +71,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	engine := orchestrator.NewEngine(cfg, pgStore, kubeClient, handsProvider)
+	dynamicClient, err := dynamic.NewForConfig(restConfig)
+	if err != nil {
+		logger.Error("create dynamic kubernetes client failed", "error", err)
+		os.Exit(1)
+	}
+	// AgentProfile/SkillPack CRs are watched live: applying or editing a profile
+	// takes effect without restarting the orchestrator.
+	profiles := orchestrator.NewInformerProfileSource(dynamicClient, cfg.OrchestratorNamespace, 10*time.Minute)
+	profiles.Start(ctx)
+
+	engine := orchestrator.NewEngine(cfg, pgStore, kubeClient, handsProvider, orchestrator.WithProfileSource(profiles))
 	engineDone := make(chan struct{})
 	go func() {
 		defer close(engineDone)
@@ -79,7 +90,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           orchestrator.NewServer(cfg, engine, pgStore, engine.Metrics()),
+		Handler:           orchestrator.NewServer(cfg, engine, pgStore, engine.Metrics(), orchestrator.WithProfileLister(engine)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	srv.RegisterOnShutdown(engine.ShutdownStreams)

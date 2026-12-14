@@ -33,6 +33,7 @@ type Flags struct {
 	Model                string
 	Effort               string
 	OutputFormat         string
+	JSONSchema           string
 	PrintTimeout         time.Duration
 	LogFile              string
 }
@@ -54,6 +55,7 @@ func ParseArgs(args []string) (Flags, error) {
 	fs.StringVar(&f.Model, "model", "", "model")
 	fs.StringVar(&f.Effort, "effort", "", "effort")
 	fs.StringVar(&f.OutputFormat, "output-format", "", "output format")
+	fs.StringVar(&f.JSONSchema, "json-schema", "", "json schema file")
 	fs.DurationVar(&f.PrintTimeout, "print-timeout", 0, "print timeout")
 	fs.StringVar(&f.LogFile, "log-file", "", "log file")
 
@@ -79,6 +81,9 @@ func ParseArgs(args []string) (Flags, error) {
 	if !f.DisableSlashCommands {
 		return Flags{}, errors.New("--disable-slash-commands must be true")
 	}
+	if set["json-schema"] && strings.TrimSpace(f.JSONSchema) == "" {
+		return Flags{}, errors.New("--json-schema must be non-empty when set")
+	}
 	if f.PrintTimeout < 0 {
 		return Flags{}, fmt.Errorf("--print-timeout %s must not be negative", f.PrintTimeout)
 	}
@@ -100,6 +105,11 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 
 	if err := checkJSONFile(flags.Settings); err != nil {
 		return fail(ExitStepFailed, "settings: %v", err)
+	}
+	if flags.JSONSchema != "" {
+		if err := checkJSONFile(flags.JSONSchema); err != nil {
+			return fail(ExitStepFailed, "json-schema: %v", err)
+		}
 	}
 
 	home := getenv("HOME")
