@@ -110,10 +110,8 @@ func (e *Engine) recoverOnStartup(ctx context.Context) {
 	for _, task := range active {
 		switch task.Status {
 		case store.StatusQueued:
-			select {
-			case e.queueCh <- task.TaskID:
-			default:
-				slog.Warn("startup recovery queue full; skipping task", "task_id", task.TaskID)
+			if !e.enqueueTask(task.TaskID) {
+				slog.Warn("startup recovery queue full; will re-enqueue during reconcile", "task_id", task.TaskID)
 			}
 
 		case store.StatusClaimingHands:
@@ -162,24 +160,28 @@ func (e *Engine) recoverClaimingHandsTask(ctx context.Context, task *store.Task)
 		return
 	}
 
-	// Either Job or ConfigMap is missing (crashed mid-provisioning or orphaned worker):
-	// clean up any partial resources and fail the task.
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	e.cleanupTaskResources(cleanupCtx, latest)
+	if !e.cleanupTaskResources(cleanupCtx, latest) {
+		e.addPendingCleanup(latest)
+	}
 	e.failBeforeRunning(latest, "orchestrator recovered incomplete hands claim")
 }
 
 // ReconcileOnce reconciles active tasks in TaskStore against live Kubernetes Jobs,
-// Pods, and Hands claims.
+// Pods, and Hands claims, and sweeps failed/orphaned terminal cleanups.
 func (e *Engine) ReconcileOnce(ctx context.Context) error {
+	e.retryPendingCleanups(ctx)
+
 	active, err := e.store.ListActiveTasks(ctx)
 	if err != nil {
 		return fmt.Errorf("list active tasks: %w", err)
 	}
 
+	activeIDs := make(map[string]bool, len(active))
 	var activeJobs, activeClaims int
 	for _, task := range active {
+		activeIDs[task.TaskID] = true
 		switch task.Status {
 		case store.StatusClaimingHands:
 			activeClaims++
@@ -196,6 +198,10 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 			return ctx.Err()
 		}
 		switch task.Status {
+		case store.StatusQueued:
+			if !e.hasActiveWorker(task.TaskID) && !e.isQueued(task.TaskID) {
+				_ = e.enqueueTask(task.TaskID)
+			}
 		case store.StatusClaimingHands:
 			if !e.hasActiveWorker(task.TaskID) {
 				e.recoverClaimingHandsTask(ctx, task)
@@ -207,7 +213,50 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 			}
 		}
 	}
+
+	e.sweepTerminalJobs(ctx, activeIDs)
 	return nil
+}
+
+func (e *Engine) retryPendingCleanups(ctx context.Context) {
+	for _, task := range e.listPendingCleanup() {
+		if ctx.Err() != nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		ok := e.cleanupTaskResources(cleanupCtx, task)
+		cancel()
+		if ok {
+			e.clearPendingCleanup(task.TaskID)
+		}
+	}
+}
+
+func (e *Engine) sweepTerminalJobs(ctx context.Context, activeIDs map[string]bool) {
+	jobs, err := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/managed-by=" + ManagedByLabel,
+	})
+	if err != nil {
+		return
+	}
+	for _, job := range jobs.Items {
+		if ctx.Err() != nil {
+			return
+		}
+		taskID := job.Labels["task-id"]
+		if taskID == "" || activeIDs[taskID] {
+			continue
+		}
+		task, err := e.store.GetTask(ctx, taskID)
+		if err != nil || !task.Status.IsTerminal() {
+			continue
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		if !e.cleanupTaskResources(cleanupCtx, task) {
+			e.addPendingCleanup(task)
+		}
+		cancel()
+	}
 }
 
 func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) error {
@@ -331,15 +380,15 @@ func (e *Engine) finishRunningTask(
 
 	finishedAt := e.now().UTC()
 	ok, err := e.store.MarkTerminal(ctx, task.TaskID, status, finishedAt, cleanErrMsg, resultJSON, cleanLogs)
-	if err != nil && cleanLogs != nil {
+	if err != nil && (cleanLogs != nil || len(resultJSON) > 0) {
 		e.metrics.ReconcilerErrorsTotal.Inc()
-		slog.Warn("failed persisting terminal task with logs; retrying without logs",
+		slog.Warn("failed persisting terminal task with logs/json; retrying without logs and result_json",
 			"task_id", task.TaskID,
 			"status", status,
 			"error", err,
 		)
 		note := sanitizeForPostgres(strings.TrimSpace(cleanErrMsg + " (log archiving failed: " + err.Error() + ")"))
-		ok, err = e.store.MarkTerminal(ctx, task.TaskID, status, finishedAt, note, resultJSON, nil)
+		ok, err = e.store.MarkTerminal(ctx, task.TaskID, status, finishedAt, note, nil, nil)
 	}
 	if err != nil {
 		e.metrics.ReconcilerErrorsTotal.Inc()
@@ -352,7 +401,9 @@ func (e *Engine) finishRunningTask(
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	e.cleanupTaskResources(cleanupCtx, task)
+	if !e.cleanupTaskResources(cleanupCtx, task) {
+		e.addPendingCleanup(task)
+	}
 }
 
 func jobHasCondition(job *batchv1.Job, condType batchv1.JobConditionType) bool {

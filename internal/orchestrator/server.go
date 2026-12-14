@@ -66,6 +66,9 @@ func validateTaskRequest(req *TaskRequest) (string, error) {
 	if profile != "" && profile != "default" {
 		return "", fmt.Errorf("unknown profile %q (only \"default\" is supported until Milestone 2 CRDs)", profile)
 	}
+	if strings.TrimSpace(req.RepoURL) != "" {
+		return "", errors.New("repo_url override is not supported until Milestone 5")
+	}
 
 	return branchPrefix, nil
 }

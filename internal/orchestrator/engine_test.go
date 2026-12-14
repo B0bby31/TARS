@@ -27,6 +27,7 @@ type mockHandsProvider struct {
 	mu            sync.Mutex
 	claimReq      ClaimRequest
 	claimErr      error
+	deleteErr     error
 	sandboxID     string
 	termCalls     int
 	deletedClaims []string
@@ -54,9 +55,18 @@ func (m *mockHandsProvider) Claim(_ context.Context, req ClaimRequest) (*Claimed
 
 func (m *mockHandsProvider) DeleteClaim(_ context.Context, claimName, namespace string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
 	m.deletedClaims = append(m.deletedClaims, namespace+"/"+claimName)
-	m.mu.Unlock()
 	return nil
+}
+
+func (m *mockHandsProvider) setDeleteErr(err error) {
+	m.mu.Lock()
+	m.deleteErr = err
+	m.mu.Unlock()
 }
 
 func (m *mockHandsProvider) hasDeletedClaim(ns, name string) bool {
@@ -589,6 +599,244 @@ func TestEngineCancelTaskSameLockStripeNoDeadlock(t *testing.T) {
 	child, err := memStore.GetTask(context.Background(), childID)
 	if err != nil || child.Status != store.StatusCancelled {
 		t.Fatalf("expected child Cancelled, got %+v err=%v", child, err)
+	}
+}
+
+type failingFirstJSONBStore struct {
+	*store.MemoryStore
+	calls int
+}
+
+func (f *failingFirstJSONBStore) MarkTerminal(
+	ctx context.Context,
+	taskID string,
+	status store.TaskStatus,
+	finishedAt time.Time,
+	errMsg string,
+	resultJSON json.RawMessage,
+	logsText *string,
+) (bool, error) {
+	f.calls++
+	if f.calls == 1 && (len(resultJSON) > 0 || logsText != nil) {
+		return false, errors.New("ERROR: unsupported Unicode escape sequence (SQLSTATE 22P05)")
+	}
+	return f.MemoryStore.MarkTerminal(ctx, taskID, status, finishedAt, errMsg, resultJSON, logsText)
+}
+
+func TestEngineReconcileReenqueuesOrphanedQueuedTask(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "queued01",
+		Profile:        "default",
+		Status:         store.StatusQueued,
+		Prompt:         "Orphaned queued task",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		CreatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Second pass must not duplicate entry while already queued.
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(engine.queueCh) != 1 {
+		t.Fatalf("expected 1 enqueued task in queueCh, got %d", len(engine.queueCh))
+	}
+	gotID := <-engine.queueCh
+	if gotID != "queued01" {
+		t.Fatalf("got queued ID %q, want queued01", gotID)
+	}
+}
+
+func TestExtractResultJSONAndFallbackClearsJSONB(t *testing.T) {
+	if got := extractResultJSON(`{"a":"\u0000"}`); got != nil {
+		t.Fatalf("expected nil for \\u0000 JSON, got %s", got)
+	}
+	if got := extractResultJSON(`{"a":"\ud800"}`); got != nil {
+		t.Fatalf("expected nil for unpaired surrogate JSON, got %s", got)
+	}
+	if got := extractResultJSON(`{"a":"\\u0000","emoji":"\ud83d\ude00"}`); got == nil {
+		t.Fatal("expected valid escaped JSON and surrogate pair to be accepted")
+	}
+
+	cfg := makeEngineTestConfig(t)
+	taskID := "jsonbfail"
+	backing := store.NewMemoryStore()
+	wrapped := &failingFirstJSONBStore{MemoryStore: backing}
+	now := time.Now().UTC()
+
+	if err := wrapped.CreateTask(context.Background(), &store.Task{
+		TaskID:         taskID,
+		Profile:        "default",
+		Status:         store.StatusRunning,
+		Prompt:         "Bad JSONB",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-" + taskID,
+		HandsNamespace: cfg.SandboxNamespace,
+		BrainJobName:   "agy-brain-" + taskID,
+		CreatedAt:      now,
+		StartedAt:      &now,
+		RunningAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	job := BuildBrainJob(cfg, taskID, "agy-brain-"+taskID, "task-cfg-"+taskID, "p", 300)
+	pod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+taskID+"-pod", taskID, corev1.PodSucceeded)
+	kube := fake.NewSimpleClientset(job, pod)
+	hands := &mockHandsProvider{}
+	engine := NewEngine(
+		cfg,
+		wrapped,
+		kube,
+		hands,
+		WithPodLogReader(func(context.Context, string, string, string) (string, error) {
+			return `{"ok":true}`, nil
+		}),
+	)
+
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := backing.GetTask(context.Background(), taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusSucceeded || got.ResultJSON != nil || got.LogsText != nil {
+		t.Fatalf("expected Succeeded with nil ResultJSON and nil LogsText on fallback, got %+v", got)
+	}
+	if !hands.hasDeletedClaim(cfg.SandboxNamespace, "agy-hands-"+taskID) {
+		t.Fatal("expected cleanup to run after fallback persistence")
+	}
+}
+
+func TestEngineRetriesFailedCleanupAndSweepsTerminalJobs(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	now := time.Now().UTC()
+
+	// Task 1: finishes Running while DeleteClaim transiently fails -> retried on next ReconcileOnce.
+	taskID := "retryclean1"
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         taskID,
+		Profile:        "default",
+		Status:         store.StatusRunning,
+		Prompt:         "Retry cleanup",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-" + taskID,
+		HandsNamespace: cfg.SandboxNamespace,
+		BrainJobName:   "agy-brain-" + taskID,
+		CreatedAt:      now,
+		StartedAt:      &now,
+		RunningAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 2: already terminal in store, but its managed Job still lingers in K8s.
+	sweptID := "swept01"
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         sweptID,
+		Profile:        "default",
+		Status:         store.StatusCancelled,
+		Prompt:         "Leftover job",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-" + sweptID,
+		HandsNamespace: cfg.SandboxNamespace,
+		BrainJobName:   "agy-brain-" + sweptID,
+		CreatedAt:      now,
+		FinishedAt:     &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	job1 := BuildBrainJob(cfg, taskID, "agy-brain-"+taskID, "task-cfg-"+taskID, "p", 300)
+	pod1 := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+taskID+"-pod", taskID, corev1.PodSucceeded)
+	job2 := BuildBrainJob(cfg, sweptID, "agy-brain-"+sweptID, "task-cfg-"+sweptID, "p", 300)
+	kube := fake.NewSimpleClientset(job1, pod1, job2)
+
+	hands := &mockHandsProvider{}
+	hands.setDeleteErr(errors.New("temporary apiserver error"))
+	engine := NewEngine(cfg, memStore, kube, hands, WithPodLogReader(func(context.Context, string, string, string) (string, error) {
+		return "done", nil
+	}))
+
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(engine.listPendingCleanup()) != 2 {
+		t.Fatalf("expected 2 pending cleanup tasks, got %d", len(engine.listPendingCleanup()))
+	}
+
+	// Clear error and run next reconcile pass -> both should clean up and clear.
+	hands.setDeleteErr(nil)
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(engine.listPendingCleanup()) != 0 {
+		t.Fatalf("expected 0 pending cleanup tasks after retry, got %d", len(engine.listPendingCleanup()))
+	}
+	if !hands.hasDeletedClaim(cfg.SandboxNamespace, "agy-hands-"+taskID) ||
+		!hands.hasDeletedClaim(cfg.SandboxNamespace, "agy-hands-"+sweptID) {
+		t.Fatalf("expected both claims deleted, got %v", hands.deletedClaims)
+	}
+	assertDeletedResource(t, kube.Actions(), "jobs", "agy-brain-"+sweptID)
+}
+
+func TestEngineQueueFullRecordsFailedMetricAnd64BitID(t *testing.T) {
+	id, err := randomTaskID()
+	if err != nil || len(id) != 16 {
+		t.Fatalf("expected 16-hex-char (64-bit) task ID, got %q (err=%v)", id, err)
+	}
+
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+
+	// Fill queueCh completely.
+	for i := 0; i < cap(engine.queueCh); i++ {
+		engine.queueCh <- fmt.Sprintf("fill-%d", i)
+	}
+
+	_, submitErr := engine.SubmitTask(context.Background(), SubmitTaskRequest{
+		Prompt:       "Overflow task",
+		BranchPrefix: "feat",
+	})
+	if submitErr == nil || !strings.Contains(submitErr.Error(), "full") {
+		t.Fatalf("expected queue full error, got %v", submitErr)
+	}
+
+	// Drain metrics scrape to confirm Failed counter was incremented.
+	mfs, err := engine.Metrics().registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundFailed bool
+	for _, mf := range mfs {
+		if mf.GetName() != "tars_tasks_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "status" && lp.GetValue() == string(store.StatusFailed) && m.GetCounter().GetValue() == 1 {
+					foundFailed = true
+				}
+			}
+		}
+	}
+	if !foundFailed {
+		t.Fatal("expected tars_tasks_total{status=Failed} == 1 when queue is full")
 	}
 }
 

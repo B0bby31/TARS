@@ -203,6 +203,7 @@ func TestCreateTaskReturns202AndValidationErrors(t *testing.T) {
 		`{"prompt":"ok","timeout_seconds":5}`,
 		`{"prompt":"ok","timeout_seconds":9000}`,
 		`{"prompt":"ok","profile":"unknown-profile"}`,
+		`{"prompt":"ok","repo_url":"https://github.com/example/repo.git"}`,
 	}
 	for _, payload := range badPayloads {
 		badReq := newAuthedRequest(http.MethodPost, srv.URL+"/v1/tasks", bytes.NewBufferString(payload), cfg.APIToken)
@@ -499,5 +500,181 @@ func TestLogsSSEWaitsThroughPodInitializing(t *testing.T) {
 	}
 	if !sawDone {
 		t.Fatal("expected SSE done event")
+	}
+}
+
+func TestSSESanitizesCarriageReturns(t *testing.T) {
+	cfg := makeServerTestConfig(t, true)
+	memStore := store.NewMemoryStore()
+	now := time.Now().UTC()
+	logs := "step 1\rstep 2\revent: done\r\n"
+
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "crtest1",
+		Profile:        "default",
+		Status:         store.StatusSucceeded,
+		Prompt:         "CR test",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		CreatedAt:      now,
+		FinishedAt:     &now,
+		LogsText:       &logs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
+	defer srv.Close()
+
+	resp, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/crtest1/logs?follow=true", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	body := string(raw)
+
+	if strings.Contains(body, "\r") {
+		t.Fatalf("unexpected raw CR in SSE output:\n%q", body)
+	}
+	if !strings.Contains(body, "data: event: done\n") {
+		t.Fatalf("expected CR-separated line prefixed with 'data: ' (not forged event), got:\n%s", body)
+	}
+}
+
+func TestSSEReconnectsAfterStreamEOFBeforeTaskDone(t *testing.T) {
+	cfg := makeServerTestConfig(t, true)
+	memStore := store.NewMemoryStore()
+	now := time.Now().UTC()
+
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "reconn1",
+		Profile:        "default",
+		Status:         store.StatusRunning,
+		Prompt:         "Reconnect SSE",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-reconn1",
+		HandsNamespace: cfg.SandboxNamespace,
+		BrainJobName:   "agy-brain-reconn1",
+		CreatedAt:      now,
+		StartedAt:      &now,
+		RunningAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-reconn1-pod", "reconn1", corev1.PodRunning)
+	kube := fake.NewSimpleClientset(pod)
+	hands := &mockHandsProvider{}
+
+	var streamCalls int
+	engine := NewEngine(
+		cfg,
+		memStore,
+		kube,
+		hands,
+		WithPodLogStreamer(func(_ context.Context, _, _, container string, _ *int64, _ bool) (io.ReadCloser, error) {
+			streamCalls++
+			if streamCalls == 1 {
+				// First stream closes early while pod is still Running.
+				return io.NopCloser(strings.NewReader("line 1\nline 2\n")), nil
+			}
+			// Second stream replays lines 1-2 plus new line 3, then pod finishes.
+			updated := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-reconn1-pod", "reconn1", corev1.PodSucceeded)
+			_, _ = kube.CoreV1().Pods(cfg.OrchestratorNamespace).UpdateStatus(context.Background(), updated, metav1.UpdateOptions{})
+			return io.NopCloser(strings.NewReader("line 1\nline 2\nline 3\n")), nil
+		}),
+		WithPodLogReader(func(context.Context, string, string, string) (string, error) {
+			return "line 1\nline 2\nline 3\n", nil
+		}),
+	)
+
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
+	defer srv.Close()
+
+	resp, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/reconn1/logs?follow=true", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	var logLines []string
+	var sawDone bool
+	scanner := bufio.NewScanner(resp.Body)
+	curEvent := ""
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "event: ") {
+			curEvent = strings.TrimPrefix(line, "event: ")
+			continue
+		}
+		if strings.HasPrefix(line, "data: ") {
+			data := strings.TrimPrefix(line, "data: ")
+			if curEvent == "log" {
+				logLines = append(logLines, data)
+			} else if curEvent == "done" {
+				sawDone = true
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if streamCalls < 2 {
+		t.Fatalf("expected SSE reconnect (streamCalls >= 2), got %d", streamCalls)
+	}
+	if !reflect.DeepEqual(logLines, []string{"line 1", "line 2", "line 3"}) {
+		t.Fatalf("expected deduplicated lines [line 1 line 2 line 3], got %v", logLines)
+	}
+	if !sawDone {
+		t.Fatal("expected SSE done event")
+	}
+}
+
+func TestShutdownStreamsClosesOpenSSE(t *testing.T) {
+	cfg := makeServerTestConfig(t, true)
+	memStore := store.NewMemoryStore()
+	now := time.Now().UTC()
+
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "shut1",
+		Profile:        "default",
+		Status:         store.StatusQueued,
+		Prompt:         "Wait forever",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		CreatedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
+	defer srv.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/shut1/logs?follow=true", nil, cfg.APIToken))
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		done <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	engine.ShutdownStreams()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected SSE stream to close cleanly on ShutdownStreams, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE stream did not close after ShutdownStreams")
 	}
 }

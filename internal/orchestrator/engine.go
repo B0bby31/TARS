@@ -25,6 +25,7 @@ import (
 
 const (
 	cleanupTimeout  = 30 * time.Second
+	logReadTimeout  = 5 * time.Second
 	taskLockStripes = 256
 )
 
@@ -112,11 +113,16 @@ type Engine struct {
 	queueCh     chan string
 	reconcileCh chan struct{}
 
+	streamStopCh   chan struct{}
+	streamStopOnce sync.Once
+
 	taskLocks [taskLockStripes]sync.Mutex
 
-	mu            sync.Mutex
-	activeWorkers map[string]struct{}
-	cancelFuncs   map[string]context.CancelFunc
+	mu             sync.Mutex
+	queuedTasks    map[string]struct{}
+	activeWorkers  map[string]struct{}
+	cancelFuncs    map[string]context.CancelFunc
+	pendingCleanup map[string]*store.Task
 }
 
 // NewEngine constructs an Engine.
@@ -129,17 +135,20 @@ func NewEngine(
 ) *Engine {
 	queueSize := max(1024, cfg.MaxConcurrentTasks*16)
 	e := &Engine{
-		cfg:           cfg,
-		store:         taskStore,
-		kubeClient:    kubeClient,
-		handsProvider: handsProvider,
-		metrics:       NewMetrics(),
-		genTaskID:     randomTaskID,
-		now:           time.Now,
-		queueCh:       make(chan string, queueSize),
-		reconcileCh:   make(chan struct{}, 1),
-		activeWorkers: make(map[string]struct{}),
-		cancelFuncs:   make(map[string]context.CancelFunc),
+		cfg:            cfg,
+		store:          taskStore,
+		kubeClient:     kubeClient,
+		handsProvider:  handsProvider,
+		metrics:        NewMetrics(),
+		genTaskID:      randomTaskID,
+		now:            time.Now,
+		queueCh:        make(chan string, queueSize),
+		reconcileCh:    make(chan struct{}, 1),
+		streamStopCh:   make(chan struct{}),
+		queuedTasks:    make(map[string]struct{}),
+		activeWorkers:  make(map[string]struct{}),
+		cancelFuncs:    make(map[string]context.CancelFunc),
+		pendingCleanup: make(map[string]*store.Task),
 	}
 	e.readPodLogs = e.defaultReadPodLogs
 	e.streamPodLogs = e.defaultStreamPodLogs
@@ -154,8 +163,16 @@ func (e *Engine) Metrics() *Metrics {
 	return e.metrics
 }
 
+// ShutdownStreams closes all open SSE log-follow streams during graceful server shutdown
+// without cancelling non-streaming HTTP requests.
+func (e *Engine) ShutdownStreams() {
+	e.streamStopOnce.Do(func() {
+		close(e.streamStopCh)
+	})
+}
+
 func randomTaskID() (string, error) {
-	var buf [4]byte
+	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
 	}
@@ -168,8 +185,31 @@ func (e *Engine) taskLock(taskID string) *sync.Mutex {
 	return &e.taskLocks[h.Sum32()%taskLockStripes]
 }
 
-func (e *Engine) registerWorker(taskID string) {
+func (e *Engine) enqueueTask(taskID string) bool {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, alreadyQueued := e.queuedTasks[taskID]; alreadyQueued {
+		return true
+	}
+	select {
+	case e.queueCh <- taskID:
+		e.queuedTasks[taskID] = struct{}{}
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) isQueued(taskID string) bool {
+	e.mu.Lock()
+	_, ok := e.queuedTasks[taskID]
+	e.mu.Unlock()
+	return ok
+}
+
+func (e *Engine) startWorker(taskID string) {
+	e.mu.Lock()
+	delete(e.queuedTasks, taskID)
 	e.activeWorkers[taskID] = struct{}{}
 	e.mu.Unlock()
 }
@@ -206,6 +246,32 @@ func (e *Engine) cancelTaskContext(taskID string) {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (e *Engine) addPendingCleanup(task *store.Task) {
+	if task == nil {
+		return
+	}
+	cp := *task
+	e.mu.Lock()
+	e.pendingCleanup[task.TaskID] = &cp
+	e.mu.Unlock()
+}
+
+func (e *Engine) listPendingCleanup() []*store.Task {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]*store.Task, 0, len(e.pendingCleanup))
+	for _, t := range e.pendingCleanup {
+		out = append(out, t)
+	}
+	return out
+}
+
+func (e *Engine) clearPendingCleanup(taskID string) {
+	e.mu.Lock()
+	delete(e.pendingCleanup, taskID)
+	e.mu.Unlock()
 }
 
 func (e *Engine) triggerReconcile() {
@@ -255,15 +321,16 @@ func (e *Engine) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.
 
 	e.metrics.TasksTotal.WithLabelValues(metricProfileLabel(task.Profile), string(store.StatusQueued)).Inc()
 
-	select {
-	case e.queueCh <- taskID:
-	default:
+	if !e.enqueueTask(taskID) {
 		errMsg := "task dispatch queue is full"
-		_, _ = e.store.MarkTerminal(ctx, taskID, store.StatusFailed, e.now().UTC(), errMsg, nil, nil)
+		finishedAt := e.now().UTC()
+		if ok, mErr := e.store.MarkTerminal(ctx, taskID, store.StatusFailed, finishedAt, errMsg, nil, nil); mErr == nil && ok {
+			e.observeTerminalMetrics(task, store.StatusFailed, finishedAt)
+		}
 		return nil, errors.New(errMsg)
 	}
 
-	return e.store.GetTask(ctx, taskID)
+	return task, nil
 }
 
 // GetTask fetches a task by ID.
@@ -278,15 +345,13 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 		return nil, err
 	}
 
-	// Use a detached bounded context for state mutation and cleanup so a client
-	// disconnecting mid-cancel cannot leave the task stuck in ClaimingHands.
-	opCtx, cancelOp := context.WithTimeout(context.Background(), cleanupTimeout)
-	defer cancelOp()
-
 	lock := e.taskLock(taskID)
 	lock.Lock()
 
-	task, err := e.store.GetTask(opCtx, taskID)
+	dbCtx, cancelDB := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancelDB()
+
+	task, err := e.store.GetTask(dbCtx, taskID)
 	if err != nil {
 		lock.Unlock()
 		return nil, err
@@ -298,17 +363,21 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 
 	e.cancelTaskContext(taskID)
 
+	// Give log collection its own short timeout so a slow pod log read cannot
+	// exhaust the cleanup budget.
 	var logsPtr *string
 	if task.BrainJobName != "" {
-		if pod, ok := e.findBrainPod(opCtx, taskID); ok {
-			logs := sanitizeForPostgres(e.readPodLogsWithFallback(opCtx, pod))
+		logCtx, cancelLogs := context.WithTimeout(context.Background(), logReadTimeout)
+		if pod, ok := e.findBrainPod(logCtx, taskID); ok {
+			logs := sanitizeForPostgres(e.readPodLogsWithFallback(logCtx, pod))
 			logsPtr = &logs
 		}
+		cancelLogs()
 	}
 
 	finishedAt := e.now().UTC()
 	transitioned, err := e.store.MarkTerminal(
-		opCtx,
+		dbCtx,
 		taskID,
 		store.StatusCancelled,
 		finishedAt,
@@ -319,7 +388,7 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 	if err != nil && logsPtr != nil {
 		slog.Warn("failed archiving logs during cancel; retrying without logs", "task_id", taskID, "error", err)
 		transitioned, err = e.store.MarkTerminal(
-			opCtx,
+			dbCtx,
 			taskID,
 			store.StatusCancelled,
 			finishedAt,
@@ -340,13 +409,17 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 	// so parent and child tasks hashing to the same stripe cannot deadlock.
 	lock.Unlock()
 
-	e.cleanupTaskResources(opCtx, task)
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
+	if !e.cleanupTaskResources(cleanupCtx, task) {
+		e.addPendingCleanup(task)
+	}
+	cancelCleanup()
 
-	children, err := e.store.ListChildTasks(opCtx, taskID)
+	children, err := e.store.ListChildTasks(dbCtx, taskID)
 	if err == nil {
 		for _, child := range children {
 			if !child.Status.IsTerminal() {
-				if _, cErr := e.CancelTask(opCtx, child.TaskID); cErr != nil {
+				if _, cErr := e.CancelTask(dbCtx, child.TaskID); cErr != nil {
 					slog.Warn("failed cascade-cancelling child task",
 						"parent_task_id", taskID,
 						"child_task_id", child.TaskID,
@@ -358,11 +431,11 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 	}
 
 	e.triggerReconcile()
-	return e.store.GetTask(opCtx, taskID)
+	return e.store.GetTask(dbCtx, taskID)
 }
 
 func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
-	e.registerWorker(taskID)
+	e.startWorker(taskID)
 	defer e.unregisterWorker(taskID)
 
 	task, err := e.store.GetTask(parentCtx, taskID)
@@ -415,7 +488,9 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 			return
 		}
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
-		_ = e.handsProvider.DeleteClaim(cleanupCtx, claimName, claimNamespace)
+		if delErr := e.handsProvider.DeleteClaim(cleanupCtx, claimName, claimNamespace); delErr != nil {
+			e.addPendingCleanup(task)
+		}
 		cancelCleanup()
 
 		if taskCtx.Err() != nil {
@@ -443,7 +518,7 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 	// Re-check store state in case CancelTask arrived right as Claim finished.
 	latest, getErr := e.store.GetTask(parentCtx, taskID)
 	if getErr != nil || latest.Status.IsTerminal() {
-		e.terminateHandsBestEffort(taskID, claimName, hands)
+		e.terminateHandsBestEffort(task, hands)
 		return
 	}
 
@@ -453,9 +528,11 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 			return
 		}
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
-		e.cleanupBrainResources(cleanupCtx, taskID)
+		if !e.cleanupBrainResources(cleanupCtx, taskID) {
+			e.addPendingCleanup(task)
+		}
 		cancelCleanup()
-		e.terminateHandsBestEffort(taskID, claimName, hands)
+		e.terminateHandsBestEffort(task, hands)
 
 		if taskCtx.Err() != nil {
 			return
@@ -470,17 +547,21 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 			return
 		}
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
-		e.cleanupBrainResources(cleanupCtx, taskID)
+		if !e.cleanupBrainResources(cleanupCtx, taskID) {
+			e.addPendingCleanup(task)
+		}
 		cancelCleanup()
-		e.terminateHandsBestEffort(taskID, claimName, hands)
+		e.terminateHandsBestEffort(task, hands)
 		e.failBeforeRunning(task, fmt.Sprintf("mark task running failed: %v", err))
 		return
 	}
 	if !marked {
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
-		e.cleanupBrainResources(cleanupCtx, taskID)
+		if !e.cleanupBrainResources(cleanupCtx, taskID) {
+			e.addPendingCleanup(task)
+		}
 		cancelCleanup()
-		e.terminateHandsBestEffort(taskID, claimName, hands)
+		e.terminateHandsBestEffort(task, hands)
 		return
 	}
 
@@ -510,17 +591,27 @@ func (e *Engine) failBeforeRunning(task *store.Task, errMsg string) {
 	}
 }
 
-func (e *Engine) terminateHandsBestEffort(taskID, claimName string, hands *ClaimedHands) {
+func (e *Engine) terminateHandsBestEffort(task *store.Task, hands *ClaimedHands) {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
+	claimName := task.HandsClaimName
+	if claimName == "" {
+		claimName = "agy-hands-" + task.TaskID
+	}
+	claimNS := task.HandsNamespace
+	if claimNS == "" {
+		claimNS = e.cfg.SandboxNamespace
+	}
 	if hands != nil && hands.Terminate != nil {
 		if err := hands.Terminate(cleanupCtx); err != nil {
-			slog.Warn("failed terminating Hands sandbox", "task_id", taskID, "claim", claimName, "error", err)
+			slog.Warn("failed terminating Hands sandbox", "task_id", task.TaskID, "claim", claimName, "error", err)
+			e.addPendingCleanup(task)
 		}
 		return
 	}
-	if err := e.handsProvider.DeleteClaim(cleanupCtx, claimName, e.cfg.SandboxNamespace); err != nil {
-		slog.Warn("failed deleting Hands claim", "task_id", taskID, "claim", claimName, "error", err)
+	if err := e.handsProvider.DeleteClaim(cleanupCtx, claimName, claimNS); err != nil {
+		slog.Warn("failed deleting Hands claim", "task_id", task.TaskID, "claim", claimName, "error", err)
+		e.addPendingCleanup(task)
 	}
 }
 
@@ -646,10 +737,11 @@ func formatPodStatus(pod *corev1.Pod) string {
 	return strings.Join(parts, " | ")
 }
 
-func (e *Engine) cleanupBrainResources(ctx context.Context, taskID string) {
+func (e *Engine) cleanupBrainResources(ctx context.Context, taskID string) bool {
 	brainName := "agy-brain-" + taskID
 	cmName := "task-cfg-" + taskID
 	propagation := metav1.DeletePropagationBackground
+	allClean := true
 
 	if err := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Delete(
 		ctx,
@@ -657,6 +749,7 @@ func (e *Engine) cleanupBrainResources(ctx context.Context, taskID string) {
 		metav1.DeleteOptions{PropagationPolicy: &propagation},
 	); err != nil && !apierrors.IsNotFound(err) {
 		slog.Warn("failed deleting Brain Job", "task_id", taskID, "job", brainName, "error", err)
+		allClean = false
 	}
 
 	if err := e.kubeClient.CoreV1().ConfigMaps(e.cfg.OrchestratorNamespace).Delete(
@@ -665,11 +758,14 @@ func (e *Engine) cleanupBrainResources(ctx context.Context, taskID string) {
 		metav1.DeleteOptions{},
 	); err != nil && !apierrors.IsNotFound(err) {
 		slog.Warn("failed deleting ConfigMap", "task_id", taskID, "configmap", cmName, "error", err)
+		allClean = false
 	}
+
+	return allClean
 }
 
-func (e *Engine) cleanupTaskResources(ctx context.Context, task *store.Task) {
-	e.cleanupBrainResources(ctx, task.TaskID)
+func (e *Engine) cleanupTaskResources(ctx context.Context, task *store.Task) bool {
+	allClean := e.cleanupBrainResources(ctx, task.TaskID)
 
 	claimName := task.HandsClaimName
 	if claimName == "" {
@@ -686,7 +782,10 @@ func (e *Engine) cleanupTaskResources(ctx context.Context, task *store.Task) {
 			"namespace", claimNS,
 			"error", err,
 		)
+		allClean = false
 	}
+
+	return allClean
 }
 
 func (e *Engine) observeTerminalMetrics(task *store.Task, status store.TaskStatus, finishedAt time.Time) {
@@ -706,11 +805,73 @@ func extractResultJSON(logs string) json.RawMessage {
 	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
 		return nil
 	}
+	if hasPostgresUnsafeJSONEscape(trimmed) {
+		return nil
+	}
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
 		return nil
 	}
 	return json.RawMessage(trimmed)
+}
+
+// hasPostgresUnsafeJSONEscape detects \u0000 and unpaired UTF-16 surrogates,
+// which Go's json.Unmarshal accepts but PostgreSQL JSONB rejects.
+func hasPostgresUnsafeJSONEscape(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			continue
+		}
+		next := raw[i+1]
+		if next == '\\' {
+			i++
+			continue
+		}
+		if (next == 'u' || next == 'U') && i+6 <= len(raw) {
+			u, ok := parseHex4(raw[i+2 : i+6])
+			if !ok {
+				continue
+			}
+			if u == 0 || (u >= 0xDC00 && u <= 0xDFFF) {
+				return true
+			}
+			if u >= 0xD800 && u <= 0xDBFF {
+				if i+12 <= len(raw) && raw[i+6] == '\\' && (raw[i+7] == 'u' || raw[i+7] == 'U') {
+					low, ok2 := parseHex4(raw[i+8 : i+12])
+					if ok2 && low >= 0xDC00 && low <= 0xDFFF {
+						i += 11
+						continue
+					}
+				}
+				return true
+			}
+			i += 5
+		}
+	}
+	return false
+}
+
+func parseHex4(s string) (uint16, bool) {
+	if len(s) != 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		var nib uint16
+		switch {
+		case c >= '0' && c <= '9':
+			nib = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			nib = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			nib = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | nib
+	}
+	return v, true
 }
 
 func sanitizeForPostgres(s string) string {
