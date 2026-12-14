@@ -94,9 +94,11 @@ spec:
             - apiGroups: [""]
               resources: ["configmaps"]
               verbs: ["create", "get", "delete"]
+            # get/list/watch are intentionally omitted so tars-orchestrator can
+            # never read agy-oauth-bundle or tars-orchestrator-secrets.
             - apiGroups: [""]
               resources: ["secrets"]
-              verbs: ["create", "get", "delete"]
+              verbs: ["create", "delete"]
             - apiGroups: [""]
               resources: ["pods", "pods/log"]
               verbs: ["get", "list", "watch"]

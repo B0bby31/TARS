@@ -70,7 +70,7 @@ Stateless Streamable HTTP MCP route (`POST/GET/DELETE /mcp`):
 
 - Accepts either `TARS_API_TOKEN` (admin) or an active per-parent scoped HMAC Bearer token minted automatically for `orchestrator` (`depth=0`) tasks.
 - Scoped parent tokens are delivered in an ephemeral Job-owned Kubernetes `Secret` (`task-mcp-token-<task_id>`, mounted read-only on `seed-home` only—never stored in `task-cfg` ConfigMaps), and rotating `TARS_API_TOKEN` invalidates all currently active parent tokens.
-- Tools: `list_profiles`, `spawn_task`, `get_task`, `wait_for_tasks`, `get_task_logs`, `cancel_task` — enforcing `depth <= 1`, `allowedChildProfiles`, `maxChildren`, and cross-parent isolation in code.
+- Tools: `list_profiles`, `spawn_task`, `get_task`, `wait_for_tasks`, `get_task_logs`, `cancel_task` — enforcing `depth <= 1`, `allowedChildProfiles`, `maxChildren` (a per-parent lifetime budget excluding children that failed before running), and cross-parent isolation in code.
 - Concurrency limits are partitioned between worker/child tasks (`MAX_CONCURRENT_TASKS`, default `4`, covering both Hands-backed and Hands-free worker/child tasks) and `depth=0` Meta-Orchestrator parents (`MAX_CONCURRENT_ORCHESTRATORS`, default `2`) so queued/running parents never starve child tasks.
 
 ## Agent Profiles

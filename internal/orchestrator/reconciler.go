@@ -69,6 +69,7 @@ func (e *Engine) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			wg.Wait()
+			e.waitForCascades()
 			return
 		case <-e.reconcileCh:
 			if err := e.ReconcileOnce(ctx); err != nil {
@@ -146,19 +147,11 @@ func (e *Engine) recoverClaimingHandsTask(ctx context.Context, task *store.Task)
 		return
 	}
 
-	var secretErr error
-	if e.isMetaOrchestratorTask(latest) {
-		secretName := taskMCPTokenSecretName(latest.TaskID)
-		if _, sErr := e.kubeClient.CoreV1().Secrets(e.cfg.OrchestratorNamespace).Get(ctx, secretName, metav1.GetOptions{}); sErr != nil {
-			if !apierrors.IsNotFound(sErr) {
-				slog.Warn("recover ClaimingHands failed querying Secret", "task_id", latest.TaskID, "error", sErr)
-				return
-			}
-			secretErr = sErr
-		}
-	}
-
-	if jobErr == nil && cmErr == nil && secretErr == nil {
+	// createBrainResources creates Job -> Secret (for meta-orchestrators) -> ConfigMap
+	// in strict order, so seeing both Job and ConfigMap proves the Secret already exists
+	// without requiring secrets:get RBAC. If the ConfigMap is missing, cleanup deletes Job,
+	// Secret, and ConfigMap best-effort and marks the task Failed.
+	if jobErr == nil && cmErr == nil {
 		runningAt := job.CreationTimestamp.Time.UTC()
 		if runningAt.IsZero() {
 			runningAt = e.now().UTC()
@@ -223,15 +216,8 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if task.ParentTaskID != nil {
-			if parent, pErr := e.store.GetTask(ctx, *task.ParentTaskID); pErr == nil &&
-				(parent.Status == store.StatusCancelled || parent.Status == store.StatusTimedOut || parent.Status == store.StatusFailed) {
-				if _, cErr := e.cancelTaskWithReason(ctx, task.TaskID, "parent task "+string(parent.Status)); cErr != nil {
-					slog.Warn("failed cascade-cancelling orphaned child task",
-						"parent_task_id", parent.TaskID,
-						"child_task_id", task.TaskID,
-						"error", cErr,
-					)
-				}
+			if parent, pErr := e.store.GetTask(ctx, *task.ParentTaskID); pErr == nil && parent.Status.IsTerminal() {
+				e.dispatchChildCancel(task.TaskID, "parent task "+string(parent.Status))
 				continue
 			}
 		}
@@ -309,11 +295,8 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 	if err != nil {
 		return err
 	}
-	if termStatus == store.StatusTimedOut || termStatus == store.StatusFailed || termStatus == store.StatusCancelled {
-		spawnLock := e.parentSpawnLock(task.TaskID)
-		spawnLock.Lock()
-		spawnLock.Unlock()
-		e.cascadeCancelChildren(ctx, task.TaskID, "parent task "+string(termStatus))
+	if termStatus.IsTerminal() {
+		e.dispatchCascadeCancel(task.TaskID, "parent task "+string(termStatus))
 	}
 	return nil
 }

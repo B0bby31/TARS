@@ -258,6 +258,8 @@ type BrainSettings struct {
 	// MCPTokenSecretName holds the task-scoped Bearer token mounted read-only at
 	// /task-secret on seed-home only so seed-home injects it into ~/.gemini/config/mcp_config.json.
 	MCPTokenSecretName string
+	// Depth is the task tree depth (0 for top-level tasks, 1 for spawned children).
+	Depth int
 	// IsMetaOrchestrator selects orchestrator network/pod labels (role=orchestrator, depth=0).
 	IsMetaOrchestrator bool
 }
@@ -300,11 +302,14 @@ func BuildBrainJobWithSettings(
 	backoffLimit := int32(0)
 
 	roleLabel := "brain"
-	depthLabel := "1"
 	if brain.IsMetaOrchestrator {
 		roleLabel = "orchestrator"
-		depthLabel = "0"
 	}
+	depth := brain.Depth
+	if depth < 0 {
+		depth = 0
+	}
+	depthLabel := strconv.Itoa(depth)
 	labels := map[string]string{
 		"task-id":                      taskID,
 		"role":                         roleLabel,

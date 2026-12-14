@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -21,6 +23,25 @@ import (
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 	"github.com/b0bby31/tars/pkg/contract"
 )
+
+type blockingDeleteHandsProvider struct {
+	*mockHandsProvider
+	targetClaim string
+	started     chan struct{}
+	release     chan struct{}
+}
+
+func (b *blockingDeleteHandsProvider) DeleteClaim(ctx context.Context, claimName, namespace string) error {
+	if claimName == b.targetClaim {
+		close(b.started)
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return b.mockHandsProvider.DeleteClaim(ctx, claimName, namespace)
+}
 
 func pureReasoningWorkerProfile(name string) *v1alpha1.AgentProfile {
 	p := securityReviewer()
@@ -217,6 +238,26 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 	if !hands.hasDeletedClaim(cfg.SandboxNamespace, gotChild.HandsClaimName) {
 		t.Fatal("child cleanup did not delete Hands claim")
 	}
+
+	// Mark child terminal so MaxConcurrentTasks=1 frees up, then verify a top-level
+	// hands-free non-meta task (Depth=0) receives role="brain", depth="0".
+	_, _ = memStore.MarkTerminal(ctx, gotChild.TaskID, store.StatusSucceeded, time.Now().UTC(), "", nil, nil)
+	topAnalyst, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "Standalone analysis", Profile: "pure-analyst"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.processQueuedTask(ctx, topAnalyst.TaskID)
+	gotTop, err := memStore.GetTask(ctx, topAnalyst.TaskID)
+	if err != nil || gotTop.Status != store.StatusRunning {
+		t.Fatalf("topAnalyst failed to run: status=%s err=%q", gotTop.Status, gotTop.ErrorMessage)
+	}
+	topAnalystJob := jobsByID[topAnalyst.TaskID]
+	if topAnalystJob == nil {
+		t.Fatal("missing topAnalyst Job")
+	}
+	if topAnalystJob.Spec.Template.Labels["role"] != "brain" || topAnalystJob.Spec.Template.Labels["depth"] != "0" {
+		t.Fatalf("top-level non-meta pod labels = %v, want role=brain depth=0", topAnalystJob.Spec.Template.Labels)
+	}
 }
 
 func TestQueuedParentsDoNotStarveWorkerChildren(t *testing.T) {
@@ -346,6 +387,7 @@ func TestCascadeCancellationAndReconcileTermination(t *testing.T) {
 		if err := engine.ReconcileOnce(ctx); err != nil {
 			t.Fatal(err)
 		}
+		engine.waitForCascades()
 
 		gotParent, _ := memStore.GetTask(ctx, parent.TaskID)
 		gotChild, _ := memStore.GetTask(ctx, child.TaskID)
@@ -357,6 +399,57 @@ func TestCascadeCancellationAndReconcileTermination(t *testing.T) {
 		}
 		if !hands.hasDeletedClaim(cfg.SandboxNamespace, gotChild.HandsClaimName) {
 			t.Fatal("child Hands claim was not deleted on parent timeout cascade")
+		}
+	})
+
+	t.Run("parent Succeeded in reconciler cascade-cancels active child", func(t *testing.T) {
+		cfg := makeEngineTestConfig(t)
+		memStore := store.NewMemoryStore()
+		kube := fake.NewSimpleClientset()
+		hands := &mockHandsProvider{sandboxID: "sb-succ"}
+		var seq atomic.Int64
+		engine := NewEngine(cfg, memStore, kube, hands,
+			WithProfileSource(src),
+			WithTaskIDGenerator(func() (string, error) {
+				return "su00000" + string(rune('0'+seq.Add(1))), nil
+			}),
+		)
+
+		ctx := context.Background()
+		parent, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "parent", Profile: "orchestrator"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.processQueuedTask(ctx, parent.TaskID)
+
+		child, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "child"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.processQueuedTask(ctx, child.TaskID)
+
+		parentPod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+parent.TaskID+"-pod", parent.TaskID, corev1.PodSucceeded)
+		parentPod.Labels["role"] = "orchestrator"
+		parentPod.Labels["depth"] = "0"
+		if _, err := kube.CoreV1().Pods(cfg.OrchestratorNamespace).Create(ctx, parentPod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := engine.ReconcileOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		engine.waitForCascades()
+
+		gotParent, _ := memStore.GetTask(ctx, parent.TaskID)
+		gotChild, _ := memStore.GetTask(ctx, child.TaskID)
+		if gotParent.Status != store.StatusSucceeded {
+			t.Fatalf("parent status = %s, want Succeeded", gotParent.Status)
+		}
+		if gotChild.Status != store.StatusCancelled {
+			t.Fatalf("child status = %s, want Cancelled when parent Succeeded", gotChild.Status)
+		}
+		if !hands.hasDeletedClaim(cfg.SandboxNamespace, gotChild.HandsClaimName) {
+			t.Fatal("child Hands claim was not deleted on parent Succeeded cascade")
 		}
 	})
 
@@ -386,10 +479,216 @@ func TestCascadeCancellationAndReconcileTermination(t *testing.T) {
 		if err := engine.ReconcileOnce(ctx); err != nil {
 			t.Fatal(err)
 		}
+		engine.waitForCascades()
 		orphan, _ := memStore.GetTask(ctx, "orphan01")
 		if orphan.Status != store.StatusCancelled {
 			t.Fatalf("orphan status = %s, want Cancelled", orphan.Status)
 		}
+	})
+
+	t.Run("orphan child whose parent Succeeded before restart is cancelled on ReconcileOnce", func(t *testing.T) {
+		cfg := makeEngineTestConfig(t)
+		memStore := store.NewMemoryStore()
+		hands := &mockHandsProvider{sandboxID: "sb-orphan-succ"}
+		engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), hands, WithProfileSource(src))
+
+		ctx := context.Background()
+		now := time.Now().UTC()
+		parentID := "succparent"
+		if err := memStore.CreateTask(ctx, &store.Task{
+			TaskID: parentID, Profile: "orchestrator", Status: store.StatusSucceeded,
+			Prompt: "p", BranchPrefix: "feat", TimeoutSeconds: 60, CreatedAt: now, FinishedAt: &now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := memStore.CreateTask(ctx, &store.Task{
+			TaskID: "orphan02", ParentTaskID: &parentID, Depth: 1, Profile: "k8s-gitops",
+			Status: store.StatusRunning, Prompt: "c", BranchPrefix: "feat", TimeoutSeconds: 60,
+			HandsClaimName: "agy-hands-orphan02", HandsNamespace: cfg.SandboxNamespace, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := engine.ReconcileOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		engine.waitForCascades()
+		orphan, _ := memStore.GetTask(ctx, "orphan02")
+		if orphan.Status != store.StatusCancelled {
+			t.Fatalf("orphan status = %s, want Cancelled", orphan.Status)
+		}
+	})
+
+	t.Run("slow child cleanup during cascade does not block ReconcileOnce", func(t *testing.T) {
+		cfg := makeEngineTestConfig(t)
+		memStore := store.NewMemoryStore()
+		kube := fake.NewSimpleClientset()
+		baseHands := &mockHandsProvider{sandboxID: "sb-slow"}
+		blockingHands := &blockingDeleteHandsProvider{
+			mockHandsProvider: baseHands,
+			targetClaim:       "agy-hands-sl000002",
+			started:           make(chan struct{}),
+			release:           make(chan struct{}),
+		}
+		var seq atomic.Int64
+		engine := NewEngine(cfg, memStore, kube, blockingHands,
+			WithProfileSource(src),
+			WithTaskIDGenerator(func() (string, error) {
+				return "sl00000" + string(rune('0'+seq.Add(1))), nil
+			}),
+		)
+
+		ctx := context.Background()
+		parent, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "parent", Profile: "orchestrator"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.processQueuedTask(ctx, parent.TaskID)
+
+		child, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "child"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.processQueuedTask(ctx, child.TaskID)
+
+		parentPod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+parent.TaskID+"-pod", parent.TaskID, corev1.PodSucceeded)
+		parentPod.Labels["role"] = "orchestrator"
+		parentPod.Labels["depth"] = "0"
+		if _, err := kube.CoreV1().Pods(cfg.OrchestratorNamespace).Create(ctx, parentPod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		// ReconcileOnce must return promptly while child DeleteClaim is still blocked.
+		reconcileDone := make(chan error, 1)
+		go func() {
+			reconcileDone <- engine.ReconcileOnce(ctx)
+		}()
+		select {
+		case err := <-reconcileDone:
+			if err != nil {
+				t.Fatalf("ReconcileOnce returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			close(blockingHands.release)
+			t.Fatal("ReconcileOnce blocked waiting for slow cascade cleanup")
+		}
+
+		// Wait until DeleteClaim is actually executing inside the async cascade goroutine, then unblock it.
+		select {
+		case <-blockingHands.started:
+		case <-time.After(2 * time.Second):
+			close(blockingHands.release)
+			t.Fatal("async cascade did not start DeleteClaim")
+		}
+		close(blockingHands.release)
+		engine.waitForCascades()
+
+		gotChild, _ := memStore.GetTask(ctx, child.TaskID)
+		if gotChild.Status != store.StatusCancelled {
+			t.Fatalf("child status = %s, want Cancelled", gotChild.Status)
+		}
+	})
+}
+
+func TestRecoverClaimingHandsNeverReadsSecrets(t *testing.T) {
+	src := &StaticProfileSource{
+		Profiles: map[string]*v1alpha1.AgentProfile{
+			"orchestrator": metaOrchestratorProfile("orchestrator", 2, "k8s-gitops"),
+		},
+	}
+
+	forbidSecretGets := func(kube *fake.Clientset) {
+		kube.PrependReactor("get", "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			ga := a.(k8stesting.GetAction)
+			return true, nil, apierrors.NewForbidden(corev1.Resource("secrets"), ga.GetName(), errors.New("secrets get forbidden by RBAC"))
+		})
+	}
+
+	t.Run("recovers meta task when Job and ConfigMap exist without secrets get", func(t *testing.T) {
+		cfg := makeEngineTestConfig(t)
+		memStore := store.NewMemoryStore()
+		kube := fake.NewSimpleClientset()
+		forbidSecretGets(kube)
+
+		engine := NewEngine(cfg, memStore, kube, &mockHandsProvider{}, WithProfileSource(src))
+		ctx := context.Background()
+		task, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "meta", Profile: "orchestrator"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		_, _ = memStore.MarkClaimingHands(ctx, task.TaskID, "", "", now)
+
+		// Pre-create Job and ConfigMap (Secret also exists, but recovery must not Get it).
+		if _, err := kube.BatchV1().Jobs(cfg.OrchestratorNamespace).Create(ctx, &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "agy-brain-" + task.TaskID,
+				Namespace:         cfg.OrchestratorNamespace,
+				CreationTimestamp: metav1.NewTime(now),
+			},
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := kube.CoreV1().ConfigMaps(cfg.OrchestratorNamespace).Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "task-cfg-" + task.TaskID,
+				Namespace: cfg.OrchestratorNamespace,
+			},
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		latest, _ := memStore.GetTask(ctx, task.TaskID)
+		engine.recoverClaimingHandsTask(ctx, latest)
+
+		recovered, _ := memStore.GetTask(ctx, task.TaskID)
+		if recovered.Status != store.StatusRunning {
+			t.Fatalf("status = %s, want Running", recovered.Status)
+		}
+	})
+
+	t.Run("fails and cleans up Job and Secret when ConfigMap is missing without secrets get", func(t *testing.T) {
+		cfg := makeEngineTestConfig(t)
+		memStore := store.NewMemoryStore()
+		kube := fake.NewSimpleClientset()
+		forbidSecretGets(kube)
+
+		engine := NewEngine(cfg, memStore, kube, &mockHandsProvider{}, WithProfileSource(src))
+		ctx := context.Background()
+		task, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "meta", Profile: "orchestrator"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		_, _ = memStore.MarkClaimingHands(ctx, task.TaskID, "", "", now)
+
+		// Only Job and Secret exist (ConfigMap was not created yet before crash).
+		if _, err := kube.BatchV1().Jobs(cfg.OrchestratorNamespace).Create(ctx, &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "agy-brain-" + task.TaskID,
+				Namespace: cfg.OrchestratorNamespace,
+			},
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := kube.CoreV1().Secrets(cfg.OrchestratorNamespace).Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      taskMCPTokenSecretName(task.TaskID),
+				Namespace: cfg.OrchestratorNamespace,
+			},
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		latest, _ := memStore.GetTask(ctx, task.TaskID)
+		engine.recoverClaimingHandsTask(ctx, latest)
+
+		failed, _ := memStore.GetTask(ctx, task.TaskID)
+		if failed.Status != store.StatusFailed {
+			t.Fatalf("status = %s, want Failed", failed.Status)
+		}
+		assertDeletedResource(t, kube.Actions(), "jobs", "agy-brain-"+task.TaskID)
+		assertDeletedResource(t, kube.Actions(), "secrets", taskMCPTokenSecretName(task.TaskID))
 	})
 }
 

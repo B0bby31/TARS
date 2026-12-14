@@ -145,6 +145,7 @@ type Engine struct {
 
 	streamStopCh   chan struct{}
 	streamStopOnce sync.Once
+	cascadeWG      sync.WaitGroup
 
 	taskLocks  [taskLockStripes]sync.Mutex
 	spawnLocks [taskLockStripes]sync.Mutex
@@ -158,6 +159,7 @@ type Engine struct {
 	activeWorkers  map[string]struct{}
 	cancelFuncs    map[string]context.CancelFunc
 	pendingCleanup map[string]*store.Task
+	cascading      map[string]struct{}
 }
 
 // NewEngine constructs an Engine.
@@ -184,6 +186,7 @@ func NewEngine(
 		activeWorkers:  make(map[string]struct{}),
 		cancelFuncs:    make(map[string]context.CancelFunc),
 		pendingCleanup: make(map[string]*store.Task),
+		cascading:      make(map[string]struct{}),
 	}
 	e.readPodLogs = e.defaultReadPodLogs
 	e.streamPodLogs = e.defaultStreamPodLogs
@@ -480,7 +483,18 @@ func (e *Engine) SpawnChildTask(ctx context.Context, parentTaskID string, req Su
 	if err != nil {
 		return nil, fmt.Errorf("list child tasks for %s: %w", parentTaskID, err)
 	}
-	if len(existing) >= maxChildren {
+	// Children that failed before ever starting a Brain (e.g. dispatch queue
+	// full or Hands claim failure) do not consume the parent's lifetime
+	// maxChildren budget; queued/running/succeeded/timed-out/cancelled and
+	// post-start failed children still count.
+	countedChildren := 0
+	for _, child := range existing {
+		if child.Status == store.StatusFailed && child.RunningAt == nil {
+			continue
+		}
+		countedChildren++
+	}
+	if countedChildren >= maxChildren {
 		return nil, fmt.Errorf("%w (%d)", ErrMaxChildrenExceeded, maxChildren)
 	}
 
@@ -655,9 +669,10 @@ func (e *Engine) cancelTaskWithReason(ctx context.Context, taskID, reason string
 	}
 	if task.Status.IsTerminal() {
 		lock.Unlock()
-		if task.Status == store.StatusCancelled || task.Status == store.StatusTimedOut || task.Status == store.StatusFailed {
-			e.cascadeCancelChildren(dbCtx, taskID, "parent task "+string(task.Status))
-		}
+		spawnLock := e.parentSpawnLock(taskID)
+		spawnLock.Lock()
+		spawnLock.Unlock()
+		e.cascadeCancelChildren(taskID, "parent task "+string(task.Status))
 		return task, nil
 	}
 
@@ -722,21 +737,87 @@ func (e *Engine) cancelTaskWithReason(ctx context.Context, taskID, reason string
 	spawnLock.Lock()
 	spawnLock.Unlock()
 
-	e.cascadeCancelChildren(dbCtx, taskID, "parent task cancelled")
+	e.cascadeCancelChildren(taskID, "parent task cancelled")
 
 	e.triggerReconcile()
-	return e.store.GetTask(dbCtx, taskID)
+	readCtx, cancelRead := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancelRead()
+	return e.store.GetTask(readCtx, taskID)
 }
 
-func (e *Engine) cascadeCancelChildren(ctx context.Context, parentTaskID, reason string) {
-	children, err := e.store.ListChildTasks(ctx, parentTaskID)
+func (e *Engine) waitForCascades() {
+	e.cascadeWG.Wait()
+}
+
+func (e *Engine) dispatchCascadeCancel(parentTaskID, reason string) {
+	key := "parent:" + parentTaskID
+	e.mu.Lock()
+	if _, exists := e.cascading[key]; exists {
+		e.mu.Unlock()
+		return
+	}
+	e.cascading[key] = struct{}{}
+	e.cascadeWG.Add(1)
+	e.mu.Unlock()
+
+	go func() {
+		defer e.cascadeWG.Done()
+		defer func() {
+			e.mu.Lock()
+			delete(e.cascading, key)
+			e.mu.Unlock()
+		}()
+		spawnLock := e.parentSpawnLock(parentTaskID)
+		spawnLock.Lock()
+		spawnLock.Unlock()
+		e.cascadeCancelChildren(parentTaskID, reason)
+	}()
+}
+
+func (e *Engine) dispatchChildCancel(childTaskID, reason string) {
+	key := "child:" + childTaskID
+	e.mu.Lock()
+	if _, exists := e.cascading[key]; exists {
+		e.mu.Unlock()
+		return
+	}
+	e.cascading[key] = struct{}{}
+	e.cascadeWG.Add(1)
+	e.mu.Unlock()
+
+	go func() {
+		defer e.cascadeWG.Done()
+		defer func() {
+			e.mu.Lock()
+			delete(e.cascading, key)
+			e.mu.Unlock()
+		}()
+		cancelCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		if _, err := e.cancelTaskWithReason(cancelCtx, childTaskID, reason); err != nil {
+			slog.Warn("failed cascade-cancelling orphaned child task",
+				"child_task_id", childTaskID,
+				"reason", reason,
+				"error", err,
+			)
+		}
+	}()
+}
+
+func (e *Engine) cascadeCancelChildren(parentTaskID, reason string) {
+	listCtx, cancelList := context.WithTimeout(context.Background(), cleanupTimeout)
+	children, err := e.store.ListChildTasks(listCtx, parentTaskID)
+	cancelList()
 	if err != nil {
 		slog.Warn("failed listing child tasks for cascade cancel", "parent_task_id", parentTaskID, "error", err)
 		return
 	}
 	for _, child := range children {
 		if !child.Status.IsTerminal() {
-			if _, cErr := e.cancelTaskWithReason(ctx, child.TaskID, reason); cErr != nil {
+			childCtx, cancelChild := context.WithTimeout(context.Background(), cleanupTimeout)
+			_, cErr := e.cancelTaskWithReason(childCtx, child.TaskID, reason)
+			cancelChild()
+			if cErr != nil {
 				slog.Warn("failed cascade-cancelling child task",
 					"parent_task_id", parentTaskID,
 					"child_task_id", child.TaskID,
@@ -1089,6 +1170,7 @@ func (e *Engine) createBrainResources(
 	}
 	brain := e.brainSettings(spec)
 	brain.SkillPacks = packs
+	brain.Depth = task.Depth
 	brain.IsMetaOrchestrator = isMeta
 	if isMeta {
 		brain.MCPTokenSecretName = taskMCPTokenSecretName(task.TaskID)
@@ -1131,6 +1213,8 @@ func (e *Engine) createBrainResources(
 	}
 
 	if isMeta {
+		// Create the Secret strictly before the ConfigMap so ClaimingHands recovery
+		// can rely on Job + ConfigMap existence without requiring secrets:get RBAC.
 		secretManifest := BuildTaskMCPTokenSecret(
 			brain.MCPTokenSecretName,
 			e.cfg.OrchestratorNamespace,

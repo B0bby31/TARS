@@ -414,3 +414,53 @@ func TestMCPToolsGuardrailsAndIsolation(t *testing.T) {
 	// Ensure unused pod/meta helpers compile cleanly.
 	_ = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "unused"}}
 }
+
+func TestSpawnChildPreRunFailuresExcludedFromMaxChildren(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	src := &StaticProfileSource{
+		Profiles: map[string]*v1alpha1.AgentProfile{
+			"orchestrator": metaOrchestratorProfile("orchestrator", 1, "k8s-gitops"),
+			"k8s-gitops":   workerProfile("k8s-gitops"),
+		},
+	}
+
+	var idSeq atomic.Int64
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{},
+		WithProfileSource(src),
+		WithTaskIDGenerator(func() (string, error) {
+			return "mc00000" + string(rune('0'+idSeq.Add(1))), nil
+		}),
+	)
+
+	ctx := context.Background()
+	parent, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "root", Profile: "orchestrator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	_, _ = memStore.MarkClaimingHands(ctx, parent.TaskID, "", "", now)
+	_, _ = memStore.MarkRunning(ctx, parent.TaskID, "", "agy-brain-"+parent.TaskID, now)
+
+	// Child that failed before RunningAt was set must NOT count against maxChildren=1.
+	preRunFail, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "retryable failure"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = memStore.MarkClaimingHands(ctx, preRunFail.TaskID, "agy-hands-"+preRunFail.TaskID, cfg.SandboxNamespace, now)
+	_, _ = memStore.MarkTerminal(ctx, preRunFail.TaskID, store.StatusFailed, now, "hands claim failed", nil, nil)
+
+	// Spawning a replacement child succeeds because preRunFail had RunningAt == nil.
+	ranChild, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "ran then failed"})
+	if err != nil {
+		t.Fatalf("expected replacement spawn to succeed when prior child failed before running, got: %v", err)
+	}
+	_, _ = memStore.MarkClaimingHands(ctx, ranChild.TaskID, "agy-hands-"+ranChild.TaskID, cfg.SandboxNamespace, now)
+	_, _ = memStore.MarkRunning(ctx, ranChild.TaskID, "sb-1", "agy-brain-"+ranChild.TaskID, now)
+	_, _ = memStore.MarkTerminal(ctx, ranChild.TaskID, store.StatusFailed, now, "brain pod failed", nil, nil)
+
+	// A child that reached Running and then Failed STILL consumes maxChildren=1.
+	if _, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "exceeds"}); !errors.Is(err, ErrMaxChildrenExceeded) {
+		t.Fatalf("expected ErrMaxChildrenExceeded after post-start failure, got %v", err)
+	}
+}

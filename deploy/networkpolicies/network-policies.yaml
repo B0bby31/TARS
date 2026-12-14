@@ -55,7 +55,6 @@ spec:
   endpointSelector:
     matchLabels:
       role: brain
-      depth: "1"
   ingress: []
   egress:
     - toEndpoints:
