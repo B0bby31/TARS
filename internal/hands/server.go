@@ -44,7 +44,9 @@ type searchFilesArgs struct {
 	Path    string `json:"path,omitempty" jsonschema:"Optional path inside the sandbox workspace"`
 }
 
-// NewMCPServer registers the six workspace-confined execution tools on an MCP server.
+// NewMCPServer registers the workspace-confined execution tools on an MCP server:
+// all six on writable Hands, only read_file, list_files and search_files when
+// cfg.ReadOnly is set.
 func NewMCPServer(cfg Config, tools *Tools) *mcp.Server {
 	server := mcp.NewServer(
 		&mcp.Implementation{
@@ -52,23 +54,9 @@ func NewMCPServer(cfg Config, tools *Tools) *mcp.Server {
 			Version: "v2.0.0",
 		},
 		&mcp.ServerOptions{
-			Instructions: fmt.Sprintf(
-				"Execution sandbox exposing workspace-confined shell, file, and search tools. Primary repository path: %s.",
-				cfg.RepoDir,
-			),
+			Instructions: serverInstructions(cfg),
 		},
 	)
-
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "run_command",
-		Description: "Execute a bash command inside the sandbox workspace.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args runCommandArgs) (*mcp.CallToolResult, any, error) {
-		res, err := tools.RunCommand(ctx, args.Command, args.Cwd, args.TimeoutSeconds)
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonTextResult(res)
-	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "read_file",
@@ -81,27 +69,42 @@ func NewMCPServer(cfg Config, tools *Tools) *mcp.Server {
 		return textResult(out), nil, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "write_file",
-		Description: "Write or overwrite a file inside the sandbox workspace.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args writeFileArgs) (*mcp.CallToolResult, any, error) {
-		out, err := tools.WriteFile(args.Path, args.Content)
-		if err != nil {
-			return nil, nil, err
-		}
-		return textResult(out), nil, nil
-	})
+	// Mutating tools exist only on writable Hands. On read-only templates they
+	// are not even advertised, and Tools rejects them as a second line of defense.
+	if !cfg.ReadOnly {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "run_command",
+			Description: "Execute a bash command inside the sandbox workspace.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, args runCommandArgs) (*mcp.CallToolResult, any, error) {
+			res, err := tools.RunCommand(ctx, args.Command, args.Cwd, args.TimeoutSeconds)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonTextResult(res)
+		})
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "edit_file",
-		Description: "Replace exact text occurrences in a file inside the sandbox workspace.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args editFileArgs) (*mcp.CallToolResult, any, error) {
-		out, err := tools.EditFile(args.Path, args.Target, args.Replacement)
-		if err != nil {
-			return nil, nil, err
-		}
-		return textResult(out), nil, nil
-	})
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "write_file",
+			Description: "Write or overwrite a file inside the sandbox workspace.",
+		}, func(_ context.Context, _ *mcp.CallToolRequest, args writeFileArgs) (*mcp.CallToolResult, any, error) {
+			out, err := tools.WriteFile(args.Path, args.Content)
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(out), nil, nil
+		})
+
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "edit_file",
+			Description: "Replace exact text occurrences in a file inside the sandbox workspace.",
+		}, func(_ context.Context, _ *mcp.CallToolRequest, args editFileArgs) (*mcp.CallToolResult, any, error) {
+			out, err := tools.EditFile(args.Path, args.Target, args.Replacement)
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(out), nil, nil
+		})
+	}
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_files",
@@ -153,4 +156,18 @@ func jsonTextResult(v any) (*mcp.CallToolResult, any, error) {
 		return nil, nil, fmt.Errorf("marshal tool result: %w", err)
 	}
 	return textResult(string(raw)), nil, nil
+}
+
+func serverInstructions(cfg Config) string {
+	if cfg.ReadOnly {
+		return fmt.Sprintf(
+			"Read-only execution sandbox exposing workspace-confined file read and search tools. "+
+				"Writes and shell commands are disabled. Primary repository path: %s.",
+			cfg.RepoDir,
+		)
+	}
+	return fmt.Sprintf(
+		"Execution sandbox exposing workspace-confined shell, file, and search tools. Primary repository path: %s.",
+		cfg.RepoDir,
+	)
 }

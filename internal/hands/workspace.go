@@ -167,6 +167,9 @@ func (t *Tools) defaultCwd() (string, error) {
 
 // RunCommand executes a bash command inside the workspace and returns captured output.
 func (t *Tools) RunCommand(ctx context.Context, command, cwd string, timeoutSeconds *int) (CommandResult, error) {
+	if t.cfg.ReadOnly {
+		return CommandResult{}, errReadOnly("run_command")
+	}
 	if strings.TrimSpace(command) == "" {
 		return CommandResult{}, workspaceErr("command must not be empty")
 	}
@@ -311,8 +314,14 @@ func (t *Tools) ReadFile(path string, startLine, endLine *int) (string, error) {
 
 // WriteFile creates or overwrites a file inside the workspace.
 func (t *Tools) WriteFile(path, content string) (string, error) {
+	if t.cfg.ReadOnly {
+		return "", errReadOnly("write_file")
+	}
 	target, err := ResolveWorkspacePath(t.cfg.WorkspaceRoot, path)
 	if err != nil {
+		return "", err
+	}
+	if err := t.checkWritable("write_file", path, target); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -335,12 +344,18 @@ func (t *Tools) WriteFile(path, content string) (string, error) {
 
 // EditFile replaces all exact occurrences of target in a workspace file.
 func (t *Tools) EditFile(path, targetText, replacement string) (string, error) {
+	if t.cfg.ReadOnly {
+		return "", errReadOnly("edit_file")
+	}
 	if targetText == "" {
 		return "", workspaceErr("target must not be empty")
 	}
 
 	filePath, err := ResolveWorkspacePath(t.cfg.WorkspaceRoot, path)
 	if err != nil {
+		return "", err
+	}
+	if err := t.checkWritable("edit_file", path, filePath); err != nil {
 		return "", err
 	}
 	info, err := os.Stat(filePath)

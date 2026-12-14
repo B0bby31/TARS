@@ -51,7 +51,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("tars-hands starting", "addr", addr, "mcp_path", cfg.MCPPath)
+		logger.Info("tars-hands starting", "addr", addr, "mcp_path", cfg.MCPPath,
+			"read_only", cfg.ReadOnly, "protected_paths", cfg.ProtectedPaths)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
