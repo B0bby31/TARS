@@ -47,6 +47,9 @@ spec:
             - sh
             - -ec
             - |
+              # The repos emptyDir survives container restarts; start clean so the
+              # seed push is never rejected as non-fast-forward.
+              rm -rf /srv/git/fixture.git /tmp/seed
               git init --quiet --bare --initial-branch=main /srv/git/fixture.git
               mkdir -p /tmp/seed
               cp -L /fixture/* /tmp/seed/
@@ -90,10 +93,13 @@ spec:
           ports:
             - name: git
               containerPort: 9418
+          # A real protocol round trip: proves the repo is served, and unlike a bare
+          # TCP probe it does not log "remote end hung up" every period.
           readinessProbe:
-            tcpSocket:
-              port: git
-            periodSeconds: 2
+            exec:
+              command: ["git", "ls-remote", "--exit-code", "git://127.0.0.1:9418/fixture.git", "HEAD"]
+            periodSeconds: 5
+            timeoutSeconds: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

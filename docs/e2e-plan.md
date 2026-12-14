@@ -77,10 +77,13 @@ upstream images and charts.
 - [x] `test/e2e/kind.yaml`: a single-node cluster with `OwnerReferencesPermissionEnforcement` enabled through `kubeadmConfigPatches`, so e2e catches RBAC gaps that stricter clusters would (kind leaves it off by default)
 - [x] `hack/e2e/up.sh` (idempotent; reuses an existing cluster):
   - builds `ghcr.io/b0bby31/tars/{tars-orchestrator,tars-hands,agy-brain}:e2e` (`agy-brain` with `--target e2e`) and loads them into kind. `E2E_SKIP_BUILD=1` skips this.
+  - after a rebuild, **recycles every pod running those images**: the orchestrator and the git server are restarted, and the warm-pool `Sandbox` objects are deleted so the pool recreates them, because they keep their pod spec otherwise. The orchestrator is also restarted if the API token changed.
+  - readiness gates: the HelmRelease's `observedGeneration` matches its `generation` with `Ready=True` (so a stale Ready from a previous spec doesn't count), and the warm pool reports `readyReplicas >= 1`.
+  - the kind node image is pinned (`kindest/node:v1.37.0`, the kind `v0.33.0` default), and the API token is written without a trailing newline and with mode `0600`.
   - installs Flux, agent-sandbox (controller and extensions) and CloudNativePG from **pinned release manifests** with `kubectl`, so no particular `flux` CLI version is needed
   - installs the **Go sandbox-router** from `deploy/e2e/platform/sandbox-router`. The agent-sandbox release manifests don't include the router, so it comes from the same tag's `sandbox-router/deploy` with the `sandbox-router-go:v1.0.14` image and one replica.
 - [x] `make e2e-up`, `e2e-smoke`, `e2e-diagnostics` and `e2e-down`. Everything uses a dedicated kubeconfig in `.e2e/`, never `~/.kube/config`.
-- [x] `hack/e2e/smoke.sh`: one fake-agy task through the whole stack. It reads the fixture README (proving the clone), does a write/read round trip and checks `result_json`.
+- [x] `hack/e2e/smoke.sh`: one fake-agy task through the whole stack. It reads the fixture README (proving the clone), does a write/read round trip and checks `result_json`. The port-forward uses a free local port that kubectl picks, so a busy port can't route the test to another service, and a failed port-forward is reported with its log.
 
 Pinned versions (in `hack/e2e/common.sh` and the overlay): Flux `v2.10.2`, agent-sandbox `v1.0.14` (matches `go.mod`; `up.sh` checks the router pin), CloudNativePG `1.31.0`, bjw-s `app-template` `5.4.0`, kind `v0.33.0`.
 

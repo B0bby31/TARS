@@ -1109,3 +1109,44 @@ func TestEngineAdmissionReleasesWorkerWhenCancelledWhileWaiting(t *testing.T) {
 	}
 	waitForStatus(t, memStore, "queued02", store.StatusCancelled)
 }
+
+func TestEngineRunningAtPrecedesBrainJobCreation(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	kube := fake.NewSimpleClientset()
+
+	// Every clock read advances one second, so any read after Jobs.Create is
+	// strictly later than the time observed at creation.
+	var mu sync.Mutex
+	clock := time.Unix(10_000, 0).UTC()
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		clock = clock.Add(time.Second)
+		return clock
+	}
+	var jobCreatedAt time.Time
+	kube.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		jobCreatedAt = now()
+		return false, nil, nil
+	})
+
+	engine := NewEngine(cfg, memStore, kube, &mockHandsProvider{sandboxID: "sb"},
+		WithNow(now), WithTaskIDGenerator(func() (string, error) { return "runat001", nil }))
+	ctx := context.Background()
+	if _, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "p", BranchPrefix: "feat"}); err != nil {
+		t.Fatal(err)
+	}
+	engine.processQueuedTask(ctx, "runat001")
+
+	task, err := memStore.GetTask(ctx, "runat001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != store.StatusRunning || task.RunningAt == nil || jobCreatedAt.IsZero() {
+		t.Fatalf("task %s running_at=%v job created at %v", task.Status, task.RunningAt, jobCreatedAt)
+	}
+	if !task.RunningAt.Before(jobCreatedAt) {
+		t.Fatalf("running_at %v is not before Brain Job creation %v", task.RunningAt, jobCreatedAt)
+	}
+}

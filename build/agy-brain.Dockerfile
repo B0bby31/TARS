@@ -70,18 +70,17 @@ RUN set -eu; \
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS fake-agy-builder
 
-ARG TARGETARCH
-
 WORKDIR /src
 COPY go.mod go.su[m] ./
+RUN go mod download
+
 COPY cmd/fake-agy/ ./cmd/fake-agy/
 COPY internal/fakeagy/ ./internal/fakeagy/
 COPY pkg/ ./pkg/
 
-# Cache mounts keep downloaded modules and build output across builds, so
-# editing internal/fakeagy does not re-download the MCP SDK.
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
+ARG TARGETARCH
+
+RUN --mount=type=cache,id=go-build-fake-agy-${TARGETARCH},target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/agy ./cmd/fake-agy
 

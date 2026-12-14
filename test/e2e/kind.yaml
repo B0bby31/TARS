@@ -3,6 +3,9 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
+    # Default node image of kind v0.33.0 (KIND_TESTED_VERSION in hack/e2e/common.sh),
+    # pinned so the Kubernetes version does not change with the local kind binary.
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
     kubeadmConfigPatches:
       # task-cfg ConfigMaps set blockOwnerDeletion on their Job. Enforcing owner
       # reference permissions (off by default in kind, on in some distributions)

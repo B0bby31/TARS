@@ -12,6 +12,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 FLUX_VERSION="${FLUX_VERSION:-v2.10.2}"
 AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}" # keep in sync with sigs.k8s.io/agent-sandbox in go.mod
 CNPG_VERSION="${CNPG_VERSION:-1.31.0}"
+KIND_TESTED_VERSION="v0.33.0" # node image pinned in test/e2e/kind.yaml
 
 # --- Environment --------------------------------------------------------------
 E2E_CLUSTER="${E2E_CLUSTER:-tars-e2e}"
@@ -21,9 +22,12 @@ E2E_KUBECONFIG="${E2E_KUBECONFIG:-${E2E_DIR}/kubeconfig}"
 KIND="${KIND:-kind}"
 KUBECTL="${KUBECTL:-kubectl}"
 DOCKER="${DOCKER:-docker}"
+# The Dockerfiles use RUN --mount and need BuildKit even on older Docker setups.
+export DOCKER_BUILDKIT=1
 
-IMAGE_REGISTRY="${IMAGE_REGISTRY:-ghcr.io/b0bby31/tars}"
-IMAGE_TAG="${IMAGE_TAG:-e2e}"
+# Not overridable: deploy/e2e references these exact image names (up.sh checks).
+IMAGE_REGISTRY="ghcr.io/b0bby31/tars"
+IMAGE_TAG="e2e"
 ORCHESTRATOR_IMAGE="${IMAGE_REGISTRY}/tars-orchestrator:${IMAGE_TAG}"
 HANDS_IMAGE="${IMAGE_REGISTRY}/tars-hands:${IMAGE_TAG}"
 BRAIN_IMAGE="${IMAGE_REGISTRY}/agy-brain:${IMAGE_TAG}"
@@ -32,6 +36,7 @@ ORCH_NS="agent-orchestrator"
 SANDBOX_NS="agent-sandboxes"
 SANDBOX_SYSTEM_NS="agent-sandbox-system"
 E2E_NS="tars-e2e"
+WARMPOOL="agy-cluster-dev-pool"
 
 mkdir -p "${E2E_DIR}"
 
@@ -51,7 +56,7 @@ require() {
 	done
 }
 
-cluster_exists() { grep -qx "${E2E_CLUSTER}" < <("${KIND}" get clusters 2>/dev/null); }
+cluster_exists() { grep -qFx -- "${E2E_CLUSTER}" < <("${KIND}" get clusters 2>/dev/null); }
 
 # wait_for <description> <timeout-seconds> <command...>
 # Retries the command every 3s until it succeeds or the timeout elapses.

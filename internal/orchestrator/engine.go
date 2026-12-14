@@ -528,6 +528,10 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
+	// Stamp running_at before the Job exists: the harness starts its own
+	// AGY_PRINT_TIMEOUT clock only after the pod starts, so the timeout deadline
+	// (running_at + timeout_seconds) can never fall after the harness gives up.
+	runningAt := e.now().UTC()
 	brainName, err := e.createBrainResources(taskCtx, task, hands.SandboxID)
 	if err != nil {
 		if parentCtx.Err() != nil {
@@ -547,7 +551,7 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
-	marked, err := e.store.MarkRunning(parentCtx, taskID, hands.SandboxID, brainName, e.now().UTC())
+	marked, err := e.store.MarkRunning(parentCtx, taskID, hands.SandboxID, brainName, runningAt)
 	if err != nil {
 		if parentCtx.Err() != nil {
 			return
