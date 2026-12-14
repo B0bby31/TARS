@@ -121,8 +121,19 @@ func (m *MemoryStore) MarkClaimingHands(_ context.Context, taskID, claimName, cl
 	return true, nil
 }
 
+// SetHandsSandboxID persists the claimed Hands sandbox ID.
+func (m *MemoryStore) SetHandsSandboxID(_ context.Context, taskID, handsSandboxID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if t, ok := m.tasks[taskID]; ok {
+		t.HandsSandboxID = handsSandboxID
+	}
+	return nil
+}
+
 // MarkRunning transitions a ClaimingHands task to Running.
-func (m *MemoryStore) MarkRunning(_ context.Context, taskID, handsSandboxID, brainJobName string) (bool, error) {
+func (m *MemoryStore) MarkRunning(_ context.Context, taskID, handsSandboxID, brainJobName string, runningAt time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -133,6 +144,10 @@ func (m *MemoryStore) MarkRunning(_ context.Context, taskID, handsSandboxID, bra
 	t.Status = StatusRunning
 	t.HandsSandboxID = handsSandboxID
 	t.BrainJobName = brainJobName
+	if t.RunningAt == nil {
+		ts := runningAt
+		t.RunningAt = &ts
+	}
 	return true, nil
 }
 
@@ -197,6 +212,10 @@ func cloneTask(src *Task) *Task {
 	if src.StartedAt != nil {
 		v := *src.StartedAt
 		cp.StartedAt = &v
+	}
+	if src.RunningAt != nil {
+		v := *src.RunningAt
+		cp.RunningAt = &v
 	}
 	if src.FinishedAt != nil {
 		v := *src.FinishedAt

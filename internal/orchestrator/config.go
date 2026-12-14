@@ -26,6 +26,7 @@ type Config struct {
 	SandboxReadyTimeoutSeconds int
 	PollIntervalSeconds        float64
 	SafetyTTLBufferSeconds     int
+	BrainJobTTLSeconds         int
 	BrainRunAsUser             int64
 	BrainRunAsGroup            int64
 	LogLevel                   string
@@ -60,6 +61,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SandboxReadyTimeoutSeconds: 180,
 		PollIntervalSeconds:        3.0,
 		SafetyTTLBufferSeconds:     300,
+		BrainJobTTLSeconds:         3600,
 		BrainRunAsUser:             65532,
 		BrainRunAsGroup:            65532,
 		LogLevel:                   strings.ToUpper(envOrDefault(getenv, "LOG_LEVEL", "INFO")),
@@ -80,6 +82,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.SafetyTTLBufferSeconds, err = parseIntMin(getenv, "SAFETY_TTL_BUFFER_SECONDS", cfg.SafetyTTLBufferSeconds, 0); err != nil {
+		return Config{}, err
+	}
+	if cfg.BrainJobTTLSeconds, err = parseIntMin(getenv, "BRAIN_JOB_TTL_SECONDS", cfg.BrainJobTTLSeconds, 60); err != nil {
 		return Config{}, err
 	}
 	if cfg.BrainRunAsUser, err = parseInt64Min(getenv, "BRAIN_RUN_AS_USER", cfg.BrainRunAsUser, 1); err != nil {

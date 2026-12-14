@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -226,6 +227,7 @@ func TestEngineRestartReattachesInFlightTask(t *testing.T) {
 		BrainJobName:   "agy-brain-" + taskID,
 		CreatedAt:      started.Add(-2 * time.Second),
 		StartedAt:      &started,
+		RunningAt:      &started,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -306,12 +308,15 @@ func TestEngineStartupRecoveryCleansUpClaimingHands(t *testing.T) {
 	}
 }
 
-func TestEngineReconcileTimeoutArchivesLogsAndCleansUp(t *testing.T) {
+func TestEngineReconcileTimeoutUsesRunningAtAndArchivesLogs(t *testing.T) {
 	cfg := makeEngineTestConfig(t)
 	taskID := "timed01"
 	memStore := store.NewMemoryStore()
 	now := time.Unix(2000, 0).UTC()
+	// StartedAt (claim start) was 120s ago (> 60s timeout), while RunningAt (Brain start)
+	// was only 10s ago — must NOT time out prematurely.
 	started := now.Add(-120 * time.Second)
+	runningAt := now.Add(-10 * time.Second)
 
 	if err := memStore.CreateTask(context.Background(), &store.Task{
 		TaskID:         taskID,
@@ -325,6 +330,7 @@ func TestEngineReconcileTimeoutArchivesLogsAndCleansUp(t *testing.T) {
 		BrainJobName:   "agy-brain-" + taskID,
 		CreatedAt:      started,
 		StartedAt:      &started,
+		RunningAt:      &runningAt,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -334,12 +340,13 @@ func TestEngineReconcileTimeoutArchivesLogsAndCleansUp(t *testing.T) {
 	kube := fake.NewSimpleClientset(job, pod)
 	hands := &mockHandsProvider{}
 
+	curNow := now
 	engine := NewEngine(
 		cfg,
 		memStore,
 		kube,
 		hands,
-		WithNow(func() time.Time { return now }),
+		WithNow(func() time.Time { return curNow }),
 		WithPodLogReader(func(_ context.Context, _, _, container string) (string, error) {
 			if container == "agy" {
 				return "partial output before timeout", nil
@@ -348,6 +355,20 @@ func TestEngineReconcileTimeoutArchivesLogsAndCleansUp(t *testing.T) {
 		}),
 	)
 
+	// First pass at runningAt+10s: must still be Running.
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stillRunning, err := memStore.GetTask(context.Background(), taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillRunning.Status != store.StatusRunning {
+		t.Fatalf("expected task to remain Running before RunningAt+timeout, got %s", stillRunning.Status)
+	}
+
+	// Advance clock past RunningAt + 60s: now it must time out.
+	curNow = runningAt.Add(61 * time.Second)
 	if err := engine.ReconcileOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -366,6 +387,208 @@ func TestEngineReconcileTimeoutArchivesLogsAndCleansUp(t *testing.T) {
 	assertDeletedResource(t, kube.Actions(), "configmaps", "task-cfg-"+taskID)
 	if !hands.hasDeletedClaim(cfg.SandboxNamespace, "agy-hands-"+taskID) {
 		t.Fatalf("expected SandboxClaim cleanup on timeout")
+	}
+}
+
+func TestEngineReconcileRecoversOrphanedClaimingHandsAndChecksConfigMap(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	now := time.Now().UTC()
+
+	// Case A: Job + ConfigMap both exist -> promote to Running preserving HandsSandboxID.
+	idOK := "recovok1"
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         idOK,
+		Profile:        "default",
+		Status:         store.StatusClaimingHands,
+		Prompt:         "Complete provisioning",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-" + idOK,
+		HandsNamespace: cfg.SandboxNamespace,
+		HandsSandboxID: "warm-pod-77",
+		CreatedAt:      now,
+		StartedAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case B: Job exists WITHOUT ConfigMap -> clean up and fail.
+	idBad := "recovbad"
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         idBad,
+		Profile:        "default",
+		Status:         store.StatusClaimingHands,
+		Prompt:         "Missing configmap",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-" + idBad,
+		HandsNamespace: cfg.SandboxNamespace,
+		HandsSandboxID: "warm-pod-88",
+		CreatedAt:      now,
+		StartedAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	jobOK := BuildBrainJob(cfg, idOK, "agy-brain-"+idOK, "task-cfg-"+idOK, "ok", 300)
+	cmOK, err := BuildTaskConfigMap("task-cfg-"+idOK, cfg.OrchestratorNamespace, idOK, BuildMCPConfig(cfg.SandboxRouterURL, "warm-pod-77", cfg.SandboxNamespace, 8000, "/mcp"), "policy", jobOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobBad := BuildBrainJob(cfg, idBad, "agy-brain-"+idBad, "task-cfg-"+idBad, "bad", 300)
+
+	kube := fake.NewSimpleClientset(jobOK, cmOK, jobBad)
+	hands := &mockHandsProvider{}
+	engine := NewEngine(cfg, memStore, kube, hands)
+
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	gotOK, err := memStore.GetTask(context.Background(), idOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotOK.Status != store.StatusRunning || gotOK.HandsSandboxID != "warm-pod-77" || gotOK.RunningAt == nil {
+		t.Fatalf("expected promoted Running task with preserved sandbox ID, got %+v", gotOK)
+	}
+
+	gotBad, err := memStore.GetTask(context.Background(), idBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBad.Status != store.StatusFailed {
+		t.Fatalf("expected Failed when ConfigMap missing, got %+v", gotBad)
+	}
+	assertDeletedResource(t, kube.Actions(), "jobs", "agy-brain-"+idBad)
+	if !hands.hasDeletedClaim(cfg.SandboxNamespace, "agy-hands-"+idBad) {
+		t.Fatalf("expected Hands claim cleanup for incomplete ClaimingHands task")
+	}
+}
+
+func TestEngineSanitizesNulBytesAndInvalidUTF8Logs(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	taskID := "sanitize1"
+	memStore := store.NewMemoryStore()
+	now := time.Now().UTC()
+
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         taskID,
+		Profile:        "default",
+		Status:         store.StatusRunning,
+		Prompt:         "Emit weird bytes",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-" + taskID,
+		HandsNamespace: cfg.SandboxNamespace,
+		BrainJobName:   "agy-brain-" + taskID,
+		CreatedAt:      now,
+		StartedAt:      &now,
+		RunningAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	job := BuildBrainJob(cfg, taskID, "agy-brain-"+taskID, "task-cfg-"+taskID, "p", 300)
+	pod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+taskID+"-pod", taskID, corev1.PodSucceeded)
+	kube := fake.NewSimpleClientset(job, pod)
+	hands := &mockHandsProvider{}
+	engine := NewEngine(
+		cfg,
+		memStore,
+		kube,
+		hands,
+		WithPodLogReader(func(context.Context, string, string, string) (string, error) {
+			return "hello\x00world\xffend", nil
+		}),
+	)
+
+	if err := engine.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := memStore.GetTask(context.Background(), taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusSucceeded {
+		t.Fatalf("expected Succeeded, got %s", got.Status)
+	}
+	if got.LogsText == nil || *got.LogsText != "helloworld\uFFFDend" {
+		t.Fatalf("expected sanitized logs, got %v", got.LogsText)
+	}
+}
+
+func TestEngineCancelTaskSameLockStripeNoDeadlock(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	kube := fake.NewSimpleClientset()
+	hands := &mockHandsProvider{}
+	engine := NewEngine(cfg, memStore, kube, hands)
+
+	parentID := "parent-stripe"
+	parentLock := engine.taskLock(parentID)
+	var childID string
+	for i := 0; i < 10000; i++ {
+		cand := fmt.Sprintf("child-%d", i)
+		if engine.taskLock(cand) == parentLock {
+			childID = cand
+			break
+		}
+	}
+	if childID == "" {
+		t.Fatal("failed to find colliding stripe ID")
+	}
+
+	now := time.Now().UTC()
+	for _, task := range []*store.Task{
+		{
+			TaskID:         parentID,
+			Profile:        "default",
+			Status:         store.StatusRunning,
+			Prompt:         "Parent",
+			BranchPrefix:   "feat",
+			TimeoutSeconds: 300,
+			CreatedAt:      now,
+			StartedAt:      &now,
+		},
+		{
+			TaskID:         childID,
+			ParentTaskID:   &parentID,
+			Depth:          1,
+			Profile:        "default",
+			Status:         store.StatusRunning,
+			Prompt:         "Child",
+			BranchPrefix:   "feat",
+			TimeoutSeconds: 300,
+			CreatedAt:      now,
+			StartedAt:      &now,
+		},
+	} {
+		if err := memStore.CreateTask(context.Background(), task); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := engine.CancelTask(context.Background(), parentID)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CancelTask failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("CancelTask deadlocked across colliding lock stripes")
+	}
+
+	child, err := memStore.GetTask(context.Background(), childID)
+	if err != nil || child.Status != store.StatusCancelled {
+		t.Fatalf("expected child Cancelled, got %+v err=%v", child, err)
 	}
 }
 

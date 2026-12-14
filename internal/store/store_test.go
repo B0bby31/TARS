@@ -105,13 +105,25 @@ func runStoreContractTests(t *testing.T, s TaskStore) {
 	if err != nil || !ok {
 		t.Fatalf("MarkClaimingHands failed: ok=%v err=%v", ok, err)
 	}
+	if err := s.SetHandsSandboxID(ctx, "child001", "sandbox-xyz"); err != nil {
+		t.Fatalf("SetHandsSandboxID failed: %v", err)
+	}
+	gotClaiming, err := s.GetTask(ctx, "child001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotClaiming.HandsSandboxID != "sandbox-xyz" {
+		t.Fatalf("expected HandsSandboxID persisted during ClaimingHands, got %+v", gotClaiming)
+	}
+
 	// Repeat transition should return false.
 	ok2, err := s.MarkClaimingHands(ctx, "child001", "other", "agent-sandboxes", now)
 	if err != nil || ok2 {
 		t.Fatalf("expected repeat MarkClaimingHands false, got ok=%v err=%v", ok2, err)
 	}
 
-	ok, err = s.MarkRunning(ctx, "child001", "sandbox-xyz", "agy-brain-child001")
+	runningAt := now.Add(5 * time.Second)
+	ok, err = s.MarkRunning(ctx, "child001", "sandbox-xyz", "agy-brain-child001", runningAt)
 	if err != nil || !ok {
 		t.Fatalf("MarkRunning failed: ok=%v err=%v", ok, err)
 	}
@@ -122,6 +134,9 @@ func runStoreContractTests(t *testing.T, s TaskStore) {
 	}
 	if got.Status != StatusRunning || got.HandsSandboxID != "sandbox-xyz" || got.BrainJobName != "agy-brain-child001" {
 		t.Fatalf("unexpected running task: %+v", got)
+	}
+	if got.RunningAt == nil || !got.RunningAt.Equal(runningAt) {
+		t.Fatalf("expected RunningAt=%v, got %v", runningAt, got.RunningAt)
 	}
 
 	logs := "line 1\nline 2"

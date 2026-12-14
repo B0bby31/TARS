@@ -82,7 +82,7 @@ const taskSelectColumns = `
 	task_id, parent_task_id, depth, profile, status, prompt, branch_prefix,
 	repo_url, branch_name, timeout_seconds, hands_claim_name, hands_namespace,
 	hands_sandbox_id, brain_job_name, error_message, created_at, started_at,
-	finished_at, result_json, logs_text
+	running_at, finished_at, result_json, logs_text
 `
 
 func scanTask(row pgx.Row) (*Task, error) {
@@ -108,6 +108,7 @@ func scanTask(row pgx.Row) (*Task, error) {
 		&t.ErrorMessage,
 		&t.CreatedAt,
 		&t.StartedAt,
+		&t.RunningAt,
 		&t.FinishedAt,
 		&resultBytes,
 		&t.LogsText,
@@ -142,12 +143,12 @@ func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
 			task_id, parent_task_id, depth, profile, status, prompt, branch_prefix,
 			repo_url, branch_name, timeout_seconds, hands_claim_name, hands_namespace,
 			hands_sandbox_id, brain_job_name, error_message, created_at, started_at,
-			finished_at, result_json, logs_text
+			running_at, finished_at, result_json, logs_text
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11, $12,
 			$13, $14, $15, $16, $17,
-			$18, $19, $20
+			$18, $19, $20, $21
 		)
 	`,
 		task.TaskID,
@@ -167,6 +168,7 @@ func (s *PostgresStore) CreateTask(ctx context.Context, task *Task) error {
 		task.ErrorMessage,
 		createdAt,
 		task.StartedAt,
+		task.RunningAt,
 		task.FinishedAt,
 		resultArg,
 		task.LogsText,
@@ -244,15 +246,26 @@ func (s *PostgresStore) MarkClaimingHands(ctx context.Context, taskID, claimName
 	return tag.RowsAffected() == 1, nil
 }
 
+// SetHandsSandboxID persists the claimed Hands sandbox ID while ClaimingHands.
+func (s *PostgresStore) SetHandsSandboxID(ctx context.Context, taskID, handsSandboxID string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE tasks
+		SET hands_sandbox_id = $2
+		WHERE task_id = $1
+	`, taskID, handsSandboxID)
+	return err
+}
+
 // MarkRunning atomically transitions a ClaimingHands task to Running.
-func (s *PostgresStore) MarkRunning(ctx context.Context, taskID, handsSandboxID, brainJobName string) (bool, error) {
+func (s *PostgresStore) MarkRunning(ctx context.Context, taskID, handsSandboxID, brainJobName string, runningAt time.Time) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE tasks
 		SET status = $2,
 		    hands_sandbox_id = $3,
-		    brain_job_name = $4
-		WHERE task_id = $1 AND status = $5
-	`, taskID, string(StatusRunning), handsSandboxID, brainJobName, string(StatusClaimingHands))
+		    brain_job_name = $4,
+		    running_at = COALESCE(running_at, $5)
+		WHERE task_id = $1 AND status = $6
+	`, taskID, string(StatusRunning), handsSandboxID, brainJobName, runningAt, string(StatusClaimingHands))
 	if err != nil {
 		return false, err
 	}

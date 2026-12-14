@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     error_message    TEXT NOT NULL DEFAULT '',
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     started_at       TIMESTAMPTZ,
+    running_at       TIMESTAMPTZ,
     finished_at      TIMESTAMPTZ,
     result_json      JSONB,
     logs_text        TEXT

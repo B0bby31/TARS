@@ -74,3 +74,13 @@ func NewMetrics() *Metrics {
 func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
 }
+
+// metricProfileLabel bounds the Prometheus profile label cardinality.
+func metricProfileLabel(profile string) string {
+	switch profile {
+	case "", "default":
+		return "default"
+	default:
+		return "other"
+	}
+}

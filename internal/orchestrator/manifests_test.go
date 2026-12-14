@@ -155,8 +155,8 @@ func TestBuildBrainJobBatchV1AndRestrictedPSS(t *testing.T) {
 	if *job.Spec.ActiveDeadlineSeconds != 1200 {
 		t.Fatalf("ActiveDeadlineSeconds = %d, want 1200", *job.Spec.ActiveDeadlineSeconds)
 	}
-	if *job.Spec.TTLSecondsAfterFinished != 300 {
-		t.Fatalf("TTLSecondsAfterFinished = %d, want 300", *job.Spec.TTLSecondsAfterFinished)
+	if *job.Spec.TTLSecondsAfterFinished != 3600 {
+		t.Fatalf("TTLSecondsAfterFinished = %d, want 3600", *job.Spec.TTLSecondsAfterFinished)
 	}
 
 	podTmpl := job.Spec.Template
@@ -269,6 +269,7 @@ func TestBuildBrainJobIncludesOptionalAgyEnv(t *testing.T) {
 func TestBuildBrainJobEnforcesMinTTLAfterFinished(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.SafetyTTLBufferSeconds = 0
+	cfg.BrainJobTTLSeconds = 0
 
 	job := BuildBrainJob(cfg, "abcd1234", "agy-brain-abcd1234", "task-cfg-abcd1234", "Do work", 60)
 	if *job.Spec.ActiveDeadlineSeconds != 60 {

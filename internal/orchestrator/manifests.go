@@ -117,7 +117,7 @@ func BuildBrainJob(
 	timeoutSeconds int,
 ) *batchv1.Job {
 	activeDeadlineSeconds := int64(timeoutSeconds + cfg.SafetyTTLBufferSeconds)
-	ttlSecondsAfterFinished := int32(max(cfg.SafetyTTLBufferSeconds, 60))
+	ttlSecondsAfterFinished := int32(max(cfg.BrainJobTTLSeconds, cfg.SafetyTTLBufferSeconds, 60))
 	backoffLimit := int32(0)
 
 	labels := map[string]string{

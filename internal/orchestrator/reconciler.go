@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -116,25 +117,7 @@ func (e *Engine) recoverOnStartup(ctx context.Context) {
 			}
 
 		case store.StatusClaimingHands:
-			brainName := "agy-brain-" + task.TaskID
-			_, jobErr := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Get(ctx, brainName, metav1.GetOptions{})
-			if jobErr == nil {
-				if _, err := e.store.MarkRunning(ctx, task.TaskID, task.HandsSandboxID, brainName); err != nil {
-					slog.Warn("startup recovery failed transitioning ClaimingHands to Running", "task_id", task.TaskID, "error", err)
-				}
-				continue
-			}
-
-			claimName := task.HandsClaimName
-			if claimName == "" {
-				claimName = "agy-hands-" + task.TaskID
-			}
-			claimNS := task.HandsNamespace
-			if claimNS == "" {
-				claimNS = e.cfg.SandboxNamespace
-			}
-			_ = e.handsProvider.DeleteClaim(ctx, claimName, claimNS)
-			e.failBeforeRunning(task, "orchestrator restarted during hands claim")
+			e.recoverClaimingHandsTask(ctx, task)
 		}
 	}
 
@@ -142,6 +125,49 @@ func (e *Engine) recoverOnStartup(ctx context.Context) {
 		e.metrics.ReconcilerErrorsTotal.Inc()
 		slog.Warn("startup reconcile failed", "error", err)
 	}
+}
+
+func (e *Engine) recoverClaimingHandsTask(ctx context.Context, task *store.Task) {
+	lock := e.taskLock(task.TaskID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	latest, err := e.store.GetTask(ctx, task.TaskID)
+	if err != nil || latest.Status != store.StatusClaimingHands {
+		return
+	}
+
+	brainName := "agy-brain-" + latest.TaskID
+	cmName := "task-cfg-" + latest.TaskID
+
+	job, jobErr := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Get(ctx, brainName, metav1.GetOptions{})
+	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
+		slog.Warn("recover ClaimingHands failed querying Job", "task_id", latest.TaskID, "error", jobErr)
+		return
+	}
+	_, cmErr := e.kubeClient.CoreV1().ConfigMaps(e.cfg.OrchestratorNamespace).Get(ctx, cmName, metav1.GetOptions{})
+	if cmErr != nil && !apierrors.IsNotFound(cmErr) {
+		slog.Warn("recover ClaimingHands failed querying ConfigMap", "task_id", latest.TaskID, "error", cmErr)
+		return
+	}
+
+	if jobErr == nil && cmErr == nil {
+		runningAt := job.CreationTimestamp.Time.UTC()
+		if runningAt.IsZero() {
+			runningAt = e.now().UTC()
+		}
+		if _, err := e.store.MarkRunning(ctx, latest.TaskID, latest.HandsSandboxID, brainName, runningAt); err != nil {
+			slog.Warn("recovery failed transitioning ClaimingHands to Running", "task_id", latest.TaskID, "error", err)
+		}
+		return
+	}
+
+	// Either Job or ConfigMap is missing (crashed mid-provisioning or orphaned worker):
+	// clean up any partial resources and fail the task.
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	e.cleanupTaskResources(cleanupCtx, latest)
+	e.failBeforeRunning(latest, "orchestrator recovered incomplete hands claim")
 }
 
 // ReconcileOnce reconciles active tasks in TaskStore against live Kubernetes Jobs,
@@ -169,12 +195,16 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if task.Status != store.StatusRunning {
-			continue
-		}
-		if err := e.reconcileRunningTask(ctx, task); err != nil {
-			e.metrics.ReconcilerErrorsTotal.Inc()
-			slog.Warn("reconcile task failed", "task_id", task.TaskID, "error", err)
+		switch task.Status {
+		case store.StatusClaimingHands:
+			if !e.hasActiveWorker(task.TaskID) {
+				e.recoverClaimingHandsTask(ctx, task)
+			}
+		case store.StatusRunning:
+			if err := e.reconcileRunningTask(ctx, task); err != nil {
+				e.metrics.ReconcilerErrorsTotal.Inc()
+				slog.Warn("reconcile task failed", "task_id", task.TaskID, "error", err)
+			}
 		}
 	}
 	return nil
@@ -247,12 +277,22 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 	}
 
 	if jobMissing && len(pods.Items) == 0 {
-		e.finishRunningTask(ctx, latest, store.StatusFailed, "brain job missing", nil)
+		e.finishRunningTask(
+			ctx,
+			latest,
+			store.StatusFailed,
+			"brain job missing before logs could be archived (deleted externally or expired by TTL)",
+			nil,
+		)
 		return nil
 	}
 
-	if latest.StartedAt != nil {
-		deadline := latest.StartedAt.Add(time.Duration(latest.TimeoutSeconds) * time.Second)
+	deadlineStart := latest.StartedAt
+	if latest.RunningAt != nil {
+		deadlineStart = latest.RunningAt
+	}
+	if deadlineStart != nil {
+		deadline := deadlineStart.Add(time.Duration(latest.TimeoutSeconds) * time.Second)
 		if e.now().UTC().After(deadline) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
 			e.finishRunningTask(ctx, latest, store.StatusTimedOut, fmt.Sprintf("%s after %ds", ErrTaskTimeout.Error(), latest.TimeoutSeconds), logs)
@@ -278,13 +318,29 @@ func (e *Engine) finishRunningTask(
 	errMsg string,
 	logs *string,
 ) {
+	var cleanLogs *string
 	var resultJSON []byte
-	if status == store.StatusSucceeded && logs != nil {
-		resultJSON = extractResultJSON(*logs)
+	if logs != nil {
+		sanitized := sanitizeForPostgres(*logs)
+		cleanLogs = &sanitized
+		if status == store.StatusSucceeded {
+			resultJSON = extractResultJSON(sanitized)
+		}
 	}
+	cleanErrMsg := sanitizeForPostgres(errMsg)
 
 	finishedAt := e.now().UTC()
-	ok, err := e.store.MarkTerminal(ctx, task.TaskID, status, finishedAt, errMsg, resultJSON, logs)
+	ok, err := e.store.MarkTerminal(ctx, task.TaskID, status, finishedAt, cleanErrMsg, resultJSON, cleanLogs)
+	if err != nil && cleanLogs != nil {
+		e.metrics.ReconcilerErrorsTotal.Inc()
+		slog.Warn("failed persisting terminal task with logs; retrying without logs",
+			"task_id", task.TaskID,
+			"status", status,
+			"error", err,
+		)
+		note := sanitizeForPostgres(strings.TrimSpace(cleanErrMsg + " (log archiving failed: " + err.Error() + ")"))
+		ok, err = e.store.MarkTerminal(ctx, task.TaskID, status, finishedAt, note, resultJSON, nil)
+	}
 	if err != nil {
 		e.metrics.ReconcilerErrorsTotal.Inc()
 		slog.Warn("failed persisting terminal task status", "task_id", task.TaskID, "status", status, "error", err)
@@ -297,7 +353,6 @@ func (e *Engine) finishRunningTask(
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	e.cleanupTaskResources(cleanupCtx, task)
-	e.cleanupTaskLock(task.TaskID)
 }
 
 func jobHasCondition(job *batchv1.Job, condType batchv1.JobConditionType) bool {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"os"
@@ -22,7 +23,10 @@ import (
 	"github.com/b0bby31/tars/internal/store"
 )
 
-const cleanupTimeout = 30 * time.Second
+const (
+	cleanupTimeout  = 30 * time.Second
+	taskLockStripes = 256
+)
 
 // ErrTaskTimeout indicates a Brain job exceeded its execution timeout.
 var ErrTaskTimeout = errors.New("brain job timed out")
@@ -108,9 +112,11 @@ type Engine struct {
 	queueCh     chan string
 	reconcileCh chan struct{}
 
-	mu          sync.Mutex
-	taskLocks   map[string]*sync.Mutex
-	cancelFuncs map[string]context.CancelFunc
+	taskLocks [taskLockStripes]sync.Mutex
+
+	mu            sync.Mutex
+	activeWorkers map[string]struct{}
+	cancelFuncs   map[string]context.CancelFunc
 }
 
 // NewEngine constructs an Engine.
@@ -132,7 +138,7 @@ func NewEngine(
 		now:           time.Now,
 		queueCh:       make(chan string, queueSize),
 		reconcileCh:   make(chan struct{}, 1),
-		taskLocks:     make(map[string]*sync.Mutex),
+		activeWorkers: make(map[string]struct{}),
 		cancelFuncs:   make(map[string]context.CancelFunc),
 	}
 	e.readPodLogs = e.defaultReadPodLogs
@@ -157,20 +163,28 @@ func randomTaskID() (string, error) {
 }
 
 func (e *Engine) taskLock(taskID string) *sync.Mutex {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	mu, ok := e.taskLocks[taskID]
-	if !ok {
-		mu = &sync.Mutex{}
-		e.taskLocks[taskID] = mu
-	}
-	return mu
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(taskID))
+	return &e.taskLocks[h.Sum32()%taskLockStripes]
 }
 
-func (e *Engine) cleanupTaskLock(taskID string) {
+func (e *Engine) registerWorker(taskID string) {
 	e.mu.Lock()
-	delete(e.taskLocks, taskID)
+	e.activeWorkers[taskID] = struct{}{}
 	e.mu.Unlock()
+}
+
+func (e *Engine) unregisterWorker(taskID string) {
+	e.mu.Lock()
+	delete(e.activeWorkers, taskID)
+	e.mu.Unlock()
+}
+
+func (e *Engine) hasActiveWorker(taskID string) bool {
+	e.mu.Lock()
+	_, ok := e.activeWorkers[taskID]
+	e.mu.Unlock()
+	return ok
 }
 
 func (e *Engine) registerCancel(taskID string, cancel context.CancelFunc) {
@@ -239,13 +253,11 @@ func (e *Engine) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.
 		return nil, fmt.Errorf("create task in store: %w", err)
 	}
 
-	e.metrics.TasksTotal.WithLabelValues(task.Profile, string(store.StatusQueued)).Inc()
+	e.metrics.TasksTotal.WithLabelValues(metricProfileLabel(task.Profile), string(store.StatusQueued)).Inc()
 
 	select {
 	case e.queueCh <- taskID:
 	default:
-		// Best-effort fail the queued task if the in-memory channel is saturated;
-		// startup/reconciler does not re-queue automatically unless recovered.
 		errMsg := "task dispatch queue is full"
 		_, _ = e.store.MarkTerminal(ctx, taskID, store.StatusFailed, e.now().UTC(), errMsg, nil, nil)
 		return nil, errors.New(errMsg)
@@ -262,15 +274,25 @@ func (e *Engine) GetTask(ctx context.Context, taskID string) (*store.Task, error
 // CancelTask cancels a task (and any active children), archives best-effort logs,
 // and cleans up Brain and Hands resources.
 func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, error) {
+	if _, err := e.store.GetTask(ctx, taskID); err != nil {
+		return nil, err
+	}
+
+	// Use a detached bounded context for state mutation and cleanup so a client
+	// disconnecting mid-cancel cannot leave the task stuck in ClaimingHands.
+	opCtx, cancelOp := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancelOp()
+
 	lock := e.taskLock(taskID)
 	lock.Lock()
-	defer lock.Unlock()
 
-	task, err := e.store.GetTask(ctx, taskID)
+	task, err := e.store.GetTask(opCtx, taskID)
 	if err != nil {
+		lock.Unlock()
 		return nil, err
 	}
 	if task.Status.IsTerminal() {
+		lock.Unlock()
 		return task, nil
 	}
 
@@ -278,15 +300,15 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 
 	var logsPtr *string
 	if task.BrainJobName != "" {
-		if pod, ok := e.findBrainPod(ctx, taskID); ok {
-			logs := e.readPodLogsWithFallback(ctx, pod)
+		if pod, ok := e.findBrainPod(opCtx, taskID); ok {
+			logs := sanitizeForPostgres(e.readPodLogsWithFallback(opCtx, pod))
 			logsPtr = &logs
 		}
 	}
 
 	finishedAt := e.now().UTC()
 	transitioned, err := e.store.MarkTerminal(
-		ctx,
+		opCtx,
 		taskID,
 		store.StatusCancelled,
 		finishedAt,
@@ -294,22 +316,37 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 		nil,
 		logsPtr,
 	)
+	if err != nil && logsPtr != nil {
+		slog.Warn("failed archiving logs during cancel; retrying without logs", "task_id", taskID, "error", err)
+		transitioned, err = e.store.MarkTerminal(
+			opCtx,
+			taskID,
+			store.StatusCancelled,
+			finishedAt,
+			"cancelled by user",
+			nil,
+			nil,
+		)
+	}
 	if err != nil {
+		lock.Unlock()
 		return nil, fmt.Errorf("mark task cancelled: %w", err)
 	}
 	if transitioned {
 		e.observeTerminalMetrics(task, store.StatusCancelled, finishedAt)
 	}
 
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	defer cancel()
-	e.cleanupTaskResources(cleanupCtx, task)
+	// Release the stripe lock before resource cleanup and recursive child cancellation
+	// so parent and child tasks hashing to the same stripe cannot deadlock.
+	lock.Unlock()
 
-	children, err := e.store.ListChildTasks(ctx, taskID)
+	e.cleanupTaskResources(opCtx, task)
+
+	children, err := e.store.ListChildTasks(opCtx, taskID)
 	if err == nil {
 		for _, child := range children {
 			if !child.Status.IsTerminal() {
-				if _, cErr := e.CancelTask(ctx, child.TaskID); cErr != nil {
+				if _, cErr := e.CancelTask(opCtx, child.TaskID); cErr != nil {
 					slog.Warn("failed cascade-cancelling child task",
 						"parent_task_id", taskID,
 						"child_task_id", child.TaskID,
@@ -321,10 +358,13 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 	}
 
 	e.triggerReconcile()
-	return e.store.GetTask(ctx, taskID)
+	return e.store.GetTask(opCtx, taskID)
 }
 
 func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
+	e.registerWorker(taskID)
+	defer e.unregisterWorker(taskID)
+
 	task, err := e.store.GetTask(parentCtx, taskID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
@@ -367,7 +407,7 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		ReadyTimeout:  time.Duration(e.cfg.SandboxReadyTimeoutSeconds) * time.Second,
 		ShutdownAfter: time.Duration(task.TimeoutSeconds+e.cfg.SafetyTTLBufferSeconds) * time.Second,
 	})
-	e.metrics.HandsClaimDurationSecond.WithLabelValues(task.Profile).Observe(e.now().Sub(claimStart).Seconds())
+	e.metrics.HandsClaimDurationSecond.WithLabelValues(metricProfileLabel(task.Profile)).Observe(e.now().Sub(claimStart).Seconds())
 
 	if err != nil {
 		if parentCtx.Err() != nil {
@@ -385,6 +425,13 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		e.failBeforeRunning(task, fmt.Sprintf("claim hands failed: %v", err))
 		return
 	}
+
+	// Persist the claimed sandbox ID right away so startup recovery preserves it
+	// if shutdown occurs after Job creation before MarkRunning completes.
+	if setErr := e.store.SetHandsSandboxID(parentCtx, taskID, hands.SandboxID); setErr != nil {
+		slog.Warn("failed persisting hands_sandbox_id", "task_id", taskID, "error", setErr)
+	}
+	task.HandsSandboxID = hands.SandboxID
 
 	slog.Info("task claimed hands sandbox",
 		"task_id", taskID,
@@ -417,9 +464,16 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
-	marked, err := e.store.MarkRunning(parentCtx, taskID, hands.SandboxID, brainName)
+	marked, err := e.store.MarkRunning(parentCtx, taskID, hands.SandboxID, brainName, e.now().UTC())
 	if err != nil {
-		slog.Warn("failed marking task Running", "task_id", taskID, "error", err)
+		if parentCtx.Err() != nil {
+			return
+		}
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
+		e.cleanupBrainResources(cleanupCtx, taskID)
+		cancelCleanup()
+		e.terminateHandsBestEffort(taskID, claimName, hands)
+		e.failBeforeRunning(task, fmt.Sprintf("mark task running failed: %v", err))
 		return
 	}
 	if !marked {
@@ -438,7 +492,15 @@ func (e *Engine) failBeforeRunning(task *store.Task, errMsg string) {
 	defer cancel()
 
 	finishedAt := e.now().UTC()
-	ok, err := e.store.MarkTerminal(cleanupCtx, task.TaskID, store.StatusFailed, finishedAt, errMsg, nil, nil)
+	ok, err := e.store.MarkTerminal(
+		cleanupCtx,
+		task.TaskID,
+		store.StatusFailed,
+		finishedAt,
+		sanitizeForPostgres(errMsg),
+		nil,
+		nil,
+	)
 	if err != nil {
 		slog.Warn("failed marking task Failed", "task_id", task.TaskID, "error", err)
 		return
@@ -628,13 +690,14 @@ func (e *Engine) cleanupTaskResources(ctx context.Context, task *store.Task) {
 }
 
 func (e *Engine) observeTerminalMetrics(task *store.Task, status store.TaskStatus, finishedAt time.Time) {
-	e.metrics.TasksTotal.WithLabelValues(task.Profile, string(status)).Inc()
+	pLabel := metricProfileLabel(task.Profile)
+	e.metrics.TasksTotal.WithLabelValues(pLabel, string(status)).Inc()
 	start := task.CreatedAt
 	if task.StartedAt != nil {
 		start = *task.StartedAt
 	}
 	if !start.IsZero() && finishedAt.After(start) {
-		e.metrics.TaskDurationSeconds.WithLabelValues(task.Profile, string(status)).Observe(finishedAt.Sub(start).Seconds())
+		e.metrics.TaskDurationSeconds.WithLabelValues(pLabel, string(status)).Observe(finishedAt.Sub(start).Seconds())
 	}
 }
 
@@ -648,4 +711,9 @@ func extractResultJSON(logs string) json.RawMessage {
 		return nil
 	}
 	return json.RawMessage(trimmed)
+}
+
+func sanitizeForPostgres(s string) string {
+	valid := strings.ToValidUTF8(s, "\uFFFD")
+	return strings.ReplaceAll(valid, "\x00", "")
 }

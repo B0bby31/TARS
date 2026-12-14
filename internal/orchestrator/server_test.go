@@ -202,6 +202,7 @@ func TestCreateTaskReturns202AndValidationErrors(t *testing.T) {
 		`{"prompt":"ok","branch_prefix":""}`,
 		`{"prompt":"ok","timeout_seconds":5}`,
 		`{"prompt":"ok","timeout_seconds":9000}`,
+		`{"prompt":"ok","profile":"unknown-profile"}`,
 	}
 	for _, payload := range badPayloads {
 		badReq := newAuthedRequest(http.MethodPost, srv.URL+"/v1/tasks", bytes.NewBufferString(payload), cfg.APIToken)
@@ -401,5 +402,102 @@ func TestLogsSnapshotAndLiveSSEStream(t *testing.T) {
 	}
 	if !sawDone {
 		t.Fatal("expected SSE done event with Succeeded status")
+	}
+}
+
+func TestLogsSSEWaitsThroughPodInitializing(t *testing.T) {
+	cfg := makeServerTestConfig(t, true)
+	memStore := store.NewMemoryStore()
+	now := time.Now().UTC()
+
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "initwait1",
+		Profile:        "default",
+		Status:         store.StatusRunning,
+		Prompt:         "Wait for init",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-initwait1",
+		HandsNamespace: cfg.SandboxNamespace,
+		BrainJobName:   "agy-brain-initwait1",
+		CreatedAt:      now,
+		StartedAt:      &now,
+		RunningAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-initwait1-pod", "initwait1", corev1.PodPending)
+	kube := fake.NewSimpleClientset(pod)
+	hands := &mockHandsProvider{}
+
+	pr, pw := io.Pipe()
+	var agyAttempts int
+	engine := NewEngine(
+		cfg,
+		memStore,
+		kube,
+		hands,
+		WithPodLogStreamer(func(_ context.Context, _, _, container string, _ *int64, _ bool) (io.ReadCloser, error) {
+			if container != "agy" {
+				t.Fatalf("unexpected stream request for container %q during live follow", container)
+			}
+			agyAttempts++
+			if agyAttempts < 3 {
+				return nil, errors.New("container agy is waiting to start: PodInitializing")
+			}
+			return pr, nil
+		}),
+		WithPodLogReader(func(_ context.Context, _, _, _ string) (string, error) {
+			return "agy started\n", nil
+		}),
+	)
+
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
+	defer srv.Close()
+
+	go func() {
+		_, _ = pw.Write([]byte("agy started\n"))
+		_ = pw.Close()
+		updated := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-initwait1-pod", "initwait1", corev1.PodSucceeded)
+		_, _ = kube.CoreV1().Pods(cfg.OrchestratorNamespace).UpdateStatus(context.Background(), updated, metav1.UpdateOptions{})
+	}()
+
+	sseResp, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/initwait1/logs?follow=true", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	var logLines []string
+	var sawDone bool
+	scanner := bufio.NewScanner(sseResp.Body)
+	curEvent := ""
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "event: ") {
+			curEvent = strings.TrimPrefix(line, "event: ")
+			continue
+		}
+		if strings.HasPrefix(line, "data: ") {
+			data := strings.TrimPrefix(line, "data: ")
+			if curEvent == "log" {
+				logLines = append(logLines, data)
+			} else if curEvent == "done" {
+				sawDone = true
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if agyAttempts < 3 {
+		t.Fatalf("expected retries while PodInitializing, got %d attempt(s)", agyAttempts)
+	}
+	if !reflect.DeepEqual(logLines, []string{"agy started"}) {
+		t.Fatalf("expected agy output after PodInitializing, got %v", logLines)
+	}
+	if !sawDone {
+		t.Fatal("expected SSE done event")
 	}
 }

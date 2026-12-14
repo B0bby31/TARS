@@ -65,6 +65,7 @@ func (e *Engine) FollowLogsSSE(ctx context.Context, taskID string, tailLines *in
 	}
 
 	streamed := false
+	linesSent := 0
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -81,14 +82,17 @@ func (e *Engine) FollowLogsSSE(ctx context.Context, taskID string, tailLines *in
 			return nil
 		}
 
+		// Only follow the primary 'agy' container; do not fall back to 'seed-home'
+		// while the pod is initializing, or the stream would close before agy starts.
 		if current.Status == store.StatusRunning {
 			if pod, found := e.findBrainPod(ctx, taskID); found {
-				stream, err := e.openContainerLogStream(ctx, pod.Name, tailLines)
-				if err == nil {
+				stream, streamErr := e.streamPodLogs(ctx, e.cfg.OrchestratorNamespace, pod.Name, "agy", tailLines, true)
+				if streamErr == nil {
 					streamed = true
-					streamErr := pumpSSEStream(w, flusher, stream)
+					var pumpErr error
+					linesSent, pumpErr = pumpSSEStream(w, flusher, stream)
 					_ = stream.Close()
-					if streamErr != nil && ctx.Err() != nil {
+					if pumpErr != nil && ctx.Err() != nil {
 						return ctx.Err()
 					}
 					break
@@ -106,23 +110,36 @@ func (e *Engine) FollowLogsSSE(ctx context.Context, taskID string, tailLines *in
 		}
 	}
 
-	// Wait briefly for the reconciler to persist the final terminal status after EOF.
+	// Signal the background reconciler and inspect this task specifically while
+	// waiting for terminal state persistence.
+	e.triggerReconcile()
 	for {
 		current, err := e.store.GetTask(ctx, taskID)
 		if err != nil {
 			return err
 		}
 		if current.Status.IsTerminal() {
+			if linesSent == 0 && current.LogsText != nil && *current.LogsText != "" {
+				writeSSELines(w, flusher, tailString(*current.LogsText, tailLines))
+			}
 			writeSSEDone(w, flusher, current.TaskID, current.Status)
 			return nil
 		}
 
-		if err := e.ReconcileOnce(ctx); err == nil {
-			current, err = e.store.GetTask(ctx, taskID)
-			if err == nil && current.Status.IsTerminal() {
-				writeSSEDone(w, flusher, current.TaskID, current.Status)
-				return nil
+		reconcileCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = e.reconcileRunningTask(reconcileCtx, current)
+		cancel()
+
+		current, err = e.store.GetTask(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if current.Status.IsTerminal() {
+			if linesSent == 0 && current.LogsText != nil && *current.LogsText != "" {
+				writeSSELines(w, flusher, tailString(*current.LogsText, tailLines))
 			}
+			writeSSEDone(w, flusher, current.TaskID, current.Status)
+			return nil
 		}
 
 		select {
@@ -133,22 +150,16 @@ func (e *Engine) FollowLogsSSE(ctx context.Context, taskID string, tailLines *in
 	}
 }
 
-func (e *Engine) openContainerLogStream(ctx context.Context, podName string, tailLines *int64) (io.ReadCloser, error) {
-	stream, err := e.streamPodLogs(ctx, e.cfg.OrchestratorNamespace, podName, "agy", tailLines, true)
-	if err == nil {
-		return stream, nil
-	}
-	return e.streamPodLogs(ctx, e.cfg.OrchestratorNamespace, podName, "seed-home", tailLines, true)
-}
-
-func pumpSSEStream(w io.Writer, flusher http.Flusher, r io.Reader) error {
+func pumpSSEStream(w io.Writer, flusher http.Flusher, r io.Reader) (int, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), maxSSELogLineBytes)
+	linesSent := 0
 	for scanner.Scan() {
 		writeSSEEvent(w, "log", scanner.Text())
 		flusher.Flush()
+		linesSent++
 	}
-	return scanner.Err()
+	return linesSent, scanner.Err()
 }
 
 func writeSSELines(w io.Writer, flusher http.Flusher, text string) {

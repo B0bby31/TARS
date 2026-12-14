@@ -62,6 +62,11 @@ func validateTaskRequest(req *TaskRequest) (string, error) {
 		}
 	}
 
+	profile := strings.TrimSpace(req.Profile)
+	if profile != "" && profile != "default" {
+		return "", fmt.Errorf("unknown profile %q (only \"default\" is supported until Milestone 2 CRDs)", profile)
+	}
+
 	return branchPrefix, nil
 }
 

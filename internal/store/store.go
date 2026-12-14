@@ -52,6 +52,7 @@ type Task struct {
 	ErrorMessage   string          `json:"error_message,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
 	StartedAt      *time.Time      `json:"started_at,omitempty"`
+	RunningAt      *time.Time      `json:"running_at,omitempty"`
 	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
 	ResultJSON     json.RawMessage `json:"result_json,omitempty"`
 	LogsText       *string         `json:"-"`
@@ -65,7 +66,8 @@ type TaskStore interface {
 	ListActiveTasks(ctx context.Context) ([]*Task, error)
 	ListChildTasks(ctx context.Context, parentTaskID string) ([]*Task, error)
 	MarkClaimingHands(ctx context.Context, taskID, claimName, claimNamespace string, startedAt time.Time) (bool, error)
-	MarkRunning(ctx context.Context, taskID, handsSandboxID, brainJobName string) (bool, error)
+	SetHandsSandboxID(ctx context.Context, taskID, handsSandboxID string) error
+	MarkRunning(ctx context.Context, taskID, handsSandboxID, brainJobName string, runningAt time.Time) (bool, error)
 	MarkTerminal(ctx context.Context, taskID string, status TaskStatus, finishedAt time.Time, errMsg string, resultJSON json.RawMessage, logsText *string) (bool, error)
 	PruneExpiredLogs(ctx context.Context, olderThan time.Time) (int64, error)
 	Close()
