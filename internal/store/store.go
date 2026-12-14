@@ -59,6 +59,9 @@ type Task struct {
 	// ProfileSpec is the AgentProfile spec resolved at submit time. It is nil for
 	// tasks created before profiles were snapshotted.
 	ProfileSpec json.RawMessage `json:"-"`
+	// SkillPacks is the sorted snapshot of SkillPack sources resolved at submit
+	// time. It is nil when the task uses no SkillPacks or pre-dates Milestone 3.
+	SkillPacks json.RawMessage `json:"-"`
 }
 
 // TaskStore defines durable persistence operations for TARS tasks.

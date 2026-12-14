@@ -97,3 +97,73 @@ func TestPostgresProfileSpecMigration(t *testing.T) {
 		t.Fatalf("ListActiveTasks returned %d tasks, want 2", len(active))
 	}
 }
+
+// TestPostgresSkillPacksMigration upgrades a Milestone 2 schema (migration
+// 00002) holding a pre-existing task, then checks that 00003 keeps that row
+// readable (NULL skill_packs) and that new SkillPack snapshots round-trip.
+func TestPostgresSkillPacksMigration(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set; skipping live PostgreSQL migration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS tasks, goose_db_version`); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	subFS, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, stdlib.OpenDBFromPool(pool), subFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.UpTo(ctx, 2); err != nil {
+		t.Fatalf("migrate to 00002: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (task_id, profile, status, prompt, timeout_seconds, profile_spec)
+		VALUES ('m2task01', 'default', 'Running', 'm2 task', 900, '{"brain":{"harness":"agy","image":"img"},"hands":{"provider":"agent-sandbox"}}'::jsonb)
+	`); err != nil {
+		t.Fatalf("insert m2 row: %v", err)
+	}
+	pool.Close()
+
+	s, err := NewPostgresStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPostgresStore (upgrade): %v", err)
+	}
+	defer s.Close()
+
+	legacy, err := s.GetTask(ctx, "m2task01")
+	if err != nil {
+		t.Fatalf("read m2 row after upgrade: %v", err)
+	}
+	if legacy.SkillPacks != nil || legacy.ProfileSpec == nil {
+		t.Fatalf("m2 row = %+v", legacy)
+	}
+
+	packs := json.RawMessage(`[{"name":"core-workflows","source":{"oci":{"reference":"ghcr.io/b0bby31/tars-skill-pack-core:sha-1a2b3c4"}}}]`)
+	if err := s.CreateTask(ctx, &Task{
+		TaskID: "m3task01", Profile: "security-reviewer", Status: StatusQueued,
+		Prompt: "p", BranchPrefix: "feat", TimeoutSeconds: 600, SkillPacks: packs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetTask(ctx, "m3task01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want, have any
+	_ = json.Unmarshal(packs, &want)
+	if err := json.Unmarshal(got.SkillPacks, &have); err != nil || !reflect.DeepEqual(want, have) {
+		t.Fatalf("skill_packs round trip: %s (%v)", got.SkillPacks, err)
+	}
+}

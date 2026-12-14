@@ -67,7 +67,9 @@ Bearer-authenticated task routes (`Authorization: Bearer <TARS_API_TOKEN>`):
 
 ## Agent Profiles
 
-Tasks run with an `AgentProfile` (`tars.io/v1alpha1`) from the orchestrator namespace. Profiles are watched live, so `kubectl apply` makes a new or edited profile runnable without restarting `tars-orchestrator`; each task keeps a snapshot of the profile it was submitted with. Without a CR named `default`, the `default` profile is built from the orchestrator's environment configuration. See `deploy/profiles/default-profiles.yaml` for starter profiles.
+Tasks run with an `AgentProfile` (`tars.io/v1alpha1`) from the orchestrator namespace. Profiles and `SkillPack`s are watched live, so `kubectl apply` makes a new or edited profile runnable without restarting `tars-orchestrator`; each task keeps a snapshot of the profile and `SkillPack` sources it was submitted with. Without a CR named `default`, the `default` profile is built from the orchestrator's environment configuration. See `deploy/profiles/default-profiles.yaml` for starter profiles, `local-policies`, and `core-workflows`.
+
+Profiles can mount skills, rules (`rules/*.md`), and policies (`spec.policyFrom`) from `SkillPack` CRs (`spec.source.oci` ImageVolume or `spec.source.configMapRef`). `tars-orchestrator` mounts declared packs read-only onto the `seed-home` initContainer only, and `tars-brain-runner seed-home` copies only the declared skills, rules, and policy into `~/.gemini/` before the `agy` container starts. Note that `spec.policyFrom` omits `POLICY.md`/`GEMINI.md` from `/task-cfg`, so it requires a Milestone 3+ `agy-brain` image (`tars-brain-runner` with `skills.json` support); keep `tars-orchestrator` and `agy-brain` versions aligned when enabling `policyFrom`. Use `skills/packs.yaml` and `.github/workflows/sync-skill-packs.yml` (backed by `cmd/tars-skillpack`) to validate and build immutable OCI SkillPack artifacts from `skills/local/` and SHA-pinned upstream sources.
 
 Read-only profiles (`hands.readOnly: true`) are enforced on both sides: the Brain gets a read-only tool allowlist via `capabilities.json`, the Hands template must set `HANDS_READ_ONLY=true` (which removes `write_file`, `edit_file` and `run_command`), and the orchestrator refuses to start the Brain if the claimed sandbox is not read-only. Profiles with an `outputSchema` only succeed when the Brain's JSON result validates against it.
 
@@ -79,8 +81,8 @@ Read-only profiles (`hands.readOnly: true`) are enforced on both sides: the Brai
 - **Milestone 0 (Complete):** Pure-Go `tars-orchestrator` (`agent-sandbox` Go SDK + `client-go`, `batch/v1` Brain `Job`s with `ownerReferences` on `task-cfg-<id>`) and `tars-hands` (`go-sdk/mcp` stateless Streamable HTTP); `legacy/` Python services retired.
 - **Milestone 1 (Complete):** PostgreSQL (`pgx/v5` + embedded `goose` migrations) async `202 Accepted` task engine, reconciler loop & Job informer, Bearer auth, SSE `/logs`, `/cancel`, and Prometheus `/metrics`.
 - **Milestone 2 (Complete):** Dynamic CRD informer (`AgentProfile` / `SkillPack`) with `GET /v1/profiles`, per-task profile snapshots, Brain Contract (`capabilities.json` → agy settings, `output_schema.json` → `--json-schema` with validated `result_json`), and `HANDS_READ_ONLY` / `PROTECTED_PATHS` guardrails in `tars-hands`, with read-only Hands verified by the orchestrator before the Brain starts.
-- **Milestone 3 (Next):** SkillPack mounts (`policyFrom`, `brain.skills`) and starter persona packs.
-- **Milestones 4–5:** `/mcp` Meta-Orchestrator, then multi-repo warm/cold pools and extra harnesses.
+- **Milestone 3 (Complete):** Pluggable `SkillPack` mounts (`oci` ImageVolume and `configMapRef`), per-task `skill_packs` snapshots (migration `00003`), selective skill/rule/policy (`policyFrom`) seeding in `tars-brain-runner seed-home`, starter local policies/skills in `skills/local/` + `deploy/profiles/default-profiles.yaml`, and pure-Go OCI SkillPack validator/stager (`cmd/tars-skillpack`, `skills/packs.yaml`, `.github/workflows/sync-skill-packs.yml`).
+- **Milestones 4–5 (Next):** `/mcp` Meta-Orchestrator, then multi-repo warm/cold pools and extra harnesses.
 
 ## License
 

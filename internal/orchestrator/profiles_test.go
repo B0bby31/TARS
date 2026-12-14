@@ -84,32 +84,46 @@ func TestResolveProfileForSubmit(t *testing.T) {
 		mut(p)
 		return p
 	}
-	src := &StaticProfileSource{Profiles: map[string]*v1alpha1.AgentProfile{
-		"security-reviewer": securityReviewer(),
-		"no-hands":          bad(func(p *v1alpha1.AgentProfile) { p.Spec.Hands.Provider = "none" }),
-		"spawner":           bad(func(p *v1alpha1.AgentProfile) { p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{AllowSpawn: true} }),
-		"policy-from": bad(func(p *v1alpha1.AgentProfile) {
-			p.Spec.Policy = ""
-			p.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "local-policies", Path: "p.md"}
-		}),
-		"claude":       bad(func(p *v1alpha1.AgentProfile) { p.Spec.Brain.Harness = "claude" }),
-		"bad-schema":   bad(func(p *v1alpha1.AgentProfile) { p.Spec.OutputSchema = json.RawMessage(`{"type": 12}`) }),
-		"no-prompt":    bad(func(p *v1alpha1.AgentProfile) { p.Spec.PromptTemplate = "Review the repo" }),
-		"empty-tool":   bad(func(p *v1alpha1.AgentProfile) { p.Spec.Hands.AllowedTools = []string{" "} }),
-		"no-warm-pool": bad(func(p *v1alpha1.AgentProfile) { p.Spec.Hands.Warmpool = "" }),
-	}}
+	src := &StaticProfileSource{
+		Profiles: map[string]*v1alpha1.AgentProfile{
+			"security-reviewer": securityReviewer(),
+			"no-hands":          bad(func(p *v1alpha1.AgentProfile) { p.Spec.Hands.Provider = "none" }),
+			"spawner":           bad(func(p *v1alpha1.AgentProfile) { p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{AllowSpawn: true} }),
+			"policy-from-missing": bad(func(p *v1alpha1.AgentProfile) {
+				p.Spec.Policy = ""
+				p.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "missing-policies", Path: "p.md"}
+			}),
+			"policy-from-ok": bad(func(p *v1alpha1.AgentProfile) {
+				p.Spec.Policy = ""
+				p.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "local-policies", Path: "policies/p.md"}
+			}),
+			"claude":       bad(func(p *v1alpha1.AgentProfile) { p.Spec.Brain.Harness = "claude" }),
+			"bad-schema":   bad(func(p *v1alpha1.AgentProfile) { p.Spec.OutputSchema = json.RawMessage(`{"type": 12}`) }),
+			"no-prompt":    bad(func(p *v1alpha1.AgentProfile) { p.Spec.PromptTemplate = "Review the repo" }),
+			"empty-tool":   bad(func(p *v1alpha1.AgentProfile) { p.Spec.Hands.AllowedTools = []string{" "} }),
+			"no-warm-pool": bad(func(p *v1alpha1.AgentProfile) { p.Spec.Hands.Warmpool = "" }),
+		},
+		SkillPacks: map[string]*v1alpha1.SkillPack{
+			"local-policies": {
+				Metadata: v1alpha1.ObjectMeta{Name: "local-policies", Namespace: "agent-orchestrator"},
+				Spec: v1alpha1.SkillPackSpec{
+					Source: v1alpha1.SkillPackSource{ConfigMapRef: &v1alpha1.ConfigMapRef{Name: "tars-local-skills"}},
+				},
+			},
+		},
+	}
 	e, _ := newProfileEngine(t, src, fake.NewSimpleClientset(), &mockHandsProvider{})
 
-	for _, name := range []string{"", "default", "security-reviewer"} {
-		if _, snapshot, err := e.resolveProfileForSubmit(name); err != nil || len(snapshot) == 0 {
+	for _, name := range []string{"", "default", "security-reviewer", "policy-from-ok"} {
+		if _, snapshot, _, err := e.resolveProfileForSubmit(name); err != nil || len(snapshot) == 0 {
 			t.Errorf("%q: snapshot=%s err=%v", name, snapshot, err)
 		}
 	}
-	if _, _, err := e.resolveProfileForSubmit("nope"); !errors.Is(err, ErrProfileNotFound) {
+	if _, _, _, err := e.resolveProfileForSubmit("nope"); !errors.Is(err, ErrProfileNotFound) {
 		t.Errorf("unknown profile: %v", err)
 	}
-	for _, name := range []string{"no-hands", "spawner", "policy-from", "claude", "bad-schema", "no-prompt", "empty-tool", "no-warm-pool"} {
-		if _, _, err := e.resolveProfileForSubmit(name); !errors.Is(err, ErrProfileNotRunnable) {
+	for _, name := range []string{"no-hands", "spawner", "policy-from-missing", "claude", "bad-schema", "no-prompt", "empty-tool", "no-warm-pool"} {
+		if _, _, _, err := e.resolveProfileForSubmit(name); !errors.Is(err, ErrProfileNotRunnable) {
 			t.Errorf("%s: want ErrProfileNotRunnable, got %v", name, err)
 		}
 	}
@@ -367,7 +381,7 @@ func TestInformerProfileSourceSeesCRChangesLive(t *testing.T) {
 	waitFor(t, "informer sync", src.HasSynced)
 
 	e, _ := newProfileEngine(t, src, fake.NewSimpleClientset(), &mockHandsProvider{})
-	if _, _, err := e.resolveProfileForSubmit("security-reviewer"); !errors.Is(err, ErrProfileNotFound) {
+	if _, _, _, err := e.resolveProfileForSubmit("security-reviewer"); !errors.Is(err, ErrProfileNotFound) {
 		t.Fatalf("before apply: %v", err)
 	}
 
@@ -376,7 +390,7 @@ func TestInformerProfileSourceSeesCRChangesLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "profile visible", func() bool {
-		_, _, err := e.resolveProfileForSubmit("security-reviewer")
+		_, _, _, err := e.resolveProfileForSubmit("security-reviewer")
 		return err == nil
 	})
 	infos := e.ListProfiles()
@@ -388,7 +402,7 @@ func TestInformerProfileSourceSeesCRChangesLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "profile removed", func() bool {
-		_, _, err := e.resolveProfileForSubmit("security-reviewer")
+		_, _, _, err := e.resolveProfileForSubmit("security-reviewer")
 		return errors.Is(err, ErrProfileNotFound)
 	})
 }
@@ -438,8 +452,8 @@ func TestProfilesEndpointAndReadiness(t *testing.T) {
 		t.Fatalf("security-reviewer = %+v", sr)
 	}
 	o := byName["orchestrator"]
-	if o.Runnable || !strings.Contains(strings.Join(o.Problems, ";"), "Milestone 4") ||
-		!slices.Contains(o.Warnings, `SkillPack "core-workflows" not found`) {
+	joined := strings.Join(o.Problems, ";")
+	if o.Runnable || !strings.Contains(joined, "Milestone 4") || !strings.Contains(joined, `SkillPack "core-workflows" not found`) {
 		t.Fatalf("orchestrator = %+v", o)
 	}
 
@@ -496,6 +510,8 @@ func TestStarterProfilesManifest(t *testing.T) {
 	defer f.Close()
 
 	profiles := map[string]*v1alpha1.AgentProfile{}
+	skillPacks := map[string]*v1alpha1.SkillPack{}
+	configMaps := map[string]map[string]string{}
 	dec := utilyaml.NewYAMLOrJSONDecoder(f, 4096)
 	for {
 		var raw json.RawMessage
@@ -509,17 +525,29 @@ func TestStarterProfilesManifest(t *testing.T) {
 		if err := json.Unmarshal(raw, &meta); err != nil {
 			t.Fatal(err)
 		}
-		if meta.Kind != v1alpha1.KindAgentProfile {
-			continue
+		switch meta.Kind {
+		case v1alpha1.KindAgentProfile:
+			var p v1alpha1.AgentProfile
+			if err := json.Unmarshal(raw, &p); err != nil {
+				t.Fatal(err)
+			}
+			profiles[p.Metadata.Name] = &p
+		case v1alpha1.KindSkillPack:
+			var sp v1alpha1.SkillPack
+			if err := json.Unmarshal(raw, &sp); err != nil {
+				t.Fatal(err)
+			}
+			skillPacks[sp.Metadata.Name] = &sp
+		case "ConfigMap":
+			var cm corev1.ConfigMap
+			if err := json.Unmarshal(raw, &cm); err != nil {
+				t.Fatal(err)
+			}
+			configMaps[cm.Name] = cm.Data
 		}
-		var p v1alpha1.AgentProfile
-		if err := json.Unmarshal(raw, &p); err != nil {
-			t.Fatal(err)
-		}
-		profiles[p.Metadata.Name] = &p
 	}
 
-	e, _ := newProfileEngine(t, &StaticProfileSource{Profiles: profiles}, fake.NewSimpleClientset(), &mockHandsProvider{})
+	e, _ := newProfileEngine(t, &StaticProfileSource{Profiles: profiles, SkillPacks: skillPacks}, fake.NewSimpleClientset(), &mockHandsProvider{})
 	want := map[string]bool{"k8s-gitops": true, "security-reviewer": true, "tdd-implementer": true, "orchestrator": false}
 	if len(profiles) != len(want) {
 		t.Fatalf("profiles in manifest: %d, want %d", len(profiles), len(want))
@@ -531,6 +559,45 @@ func TestStarterProfilesManifest(t *testing.T) {
 		}
 		if problems := e.profileProblems(p); (len(problems) == 0) != runnable {
 			t.Errorf("%s: runnable=%v, problems=%v", name, len(problems) == 0, problems)
+		}
+		// Keep every ConfigMap-backed SkillPack's keys synced with skills/local/.
+		manifest := skillsManifestFor(&p.Spec)
+		if manifest == nil {
+			continue
+		}
+		checkCM := func(packName, srcPath string, isSkill bool) {
+			sp := skillPacks[packName]
+			if sp == nil || sp.Spec.Source.ConfigMapRef == nil {
+				return
+			}
+			cmData := configMaps[sp.Spec.Source.ConfigMapRef.Name]
+			key := strings.ReplaceAll(srcPath, "/", "--")
+			if isSkill {
+				key += "--SKILL.md"
+			}
+			got, ok := cmData[key]
+			if !ok {
+				t.Errorf("%s references %s/%s, missing key %q in ConfigMap %s", name, packName, srcPath, key, sp.Spec.Source.ConfigMapRef.Name)
+				return
+			}
+			localPath := "../../skills/local/" + srcPath
+			if isSkill {
+				localPath += "/SKILL.md"
+			}
+			localBytes, err := os.ReadFile(localPath)
+			if err != nil {
+				t.Errorf("read %s: %v", localPath, err)
+				return
+			}
+			if got != string(localBytes) {
+				t.Errorf("ConfigMap %s[%q] drifted from %s", sp.Spec.Source.ConfigMapRef.Name, key, localPath)
+			}
+		}
+		if manifest.PolicyFrom != nil {
+			checkCM(manifest.PolicyFrom.SkillPack, manifest.PolicyFrom.SourcePath, false)
+		}
+		for _, s := range manifest.Skills {
+			checkCM(s.SkillPack, s.SourcePath, !s.IsRule())
 		}
 	}
 	sr := profiles["security-reviewer"].Spec

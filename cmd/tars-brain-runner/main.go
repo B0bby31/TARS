@@ -56,10 +56,11 @@ func envOrDefault(key, fallback string) string {
 
 func runSeedHome() error {
 	return seedHome(seedConfig{
-		HomeDir:      envOrDefault("HOME", defaultHomeDir),
-		OAuthSeedDir: envOrDefault("OAUTH_SEED_DIR", defaultOAuthSeedDir),
-		TaskCfgDir:   envOrDefault("TASK_CFG_DIR", defaultTaskCfgDir),
-		SettingsFile: envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile),
+		HomeDir:       envOrDefault("HOME", defaultHomeDir),
+		OAuthSeedDir:  envOrDefault("OAUTH_SEED_DIR", defaultOAuthSeedDir),
+		TaskCfgDir:    envOrDefault("TASK_CFG_DIR", defaultTaskCfgDir),
+		SkillPacksDir: envOrDefault("SKILL_PACKS_DIR", contract.SkillPacksDir),
+		SettingsFile:  envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile),
 	})
 }
 
