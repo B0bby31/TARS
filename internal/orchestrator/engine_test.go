@@ -955,3 +955,157 @@ func TestEngineReconcileMissingJobMarksFailed(t *testing.T) {
 		t.Fatalf("expected SandboxClaim cleanup when job missing")
 	}
 }
+
+func TestEngineReconcilePodFailedAfterDeadlineIsTimedOut(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		runningAgo time.Duration
+		want       store.TaskStatus
+	}{
+		// The harness enforces AGY_PRINT_TIMEOUT itself and exits non-zero before
+		// activeDeadlineSeconds (timeout + buffer) marks the Job DeadlineExceeded.
+		{name: "past deadline", runningAgo: 61 * time.Second, want: store.StatusTimedOut},
+		{name: "before deadline", runningAgo: 10 * time.Second, want: store.StatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := makeEngineTestConfig(t)
+			taskID := "podfail1"
+			memStore := store.NewMemoryStore()
+			now := time.Unix(5000, 0).UTC()
+			runningAt := now.Add(-tc.runningAgo)
+			if err := memStore.CreateTask(context.Background(), &store.Task{
+				TaskID:         taskID,
+				Profile:        "default",
+				Status:         store.StatusRunning,
+				Prompt:         "p",
+				BranchPrefix:   "feat",
+				TimeoutSeconds: 60,
+				HandsClaimName: "agy-hands-" + taskID,
+				HandsNamespace: cfg.SandboxNamespace,
+				BrainJobName:   "agy-brain-" + taskID,
+				CreatedAt:      runningAt,
+				StartedAt:      &runningAt,
+				RunningAt:      &runningAt,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			job := BuildBrainJob(cfg, taskID, "agy-brain-"+taskID, "task-cfg-"+taskID, "p", 60)
+			pod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-"+taskID+"-pod", taskID, corev1.PodFailed)
+			engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(job, pod), &mockHandsProvider{},
+				WithNow(func() time.Time { return now }),
+				WithPodLogReader(func(context.Context, string, string, string) (string, error) {
+					return "print timeout exceeded", nil
+				}),
+			)
+
+			if err := engine.ReconcileOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := memStore.GetTask(context.Background(), taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != tc.want {
+				t.Fatalf("status = %s (%q), want %s", got.Status, got.ErrorMessage, tc.want)
+			}
+		})
+	}
+}
+
+// waitForStatus polls the store until taskID reaches want or the timeout elapses.
+func waitForStatus(t *testing.T, s store.TaskStore, taskID string, want store.TaskStatus) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, err := s.GetTask(context.Background(), taskID)
+		if err == nil && got.Status == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("task %s did not reach %s (last: %+v, err: %v)", taskID, want, got, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestEngineAdmissionCapsRunningTasks(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	cfg.MaxConcurrentTasks = 1
+	memStore := store.NewMemoryStore()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	now := time.Now().UTC()
+	for _, task := range []*store.Task{
+		{TaskID: "running1", Status: store.StatusRunning, RunningAt: &now},
+		{TaskID: "queued01", Status: store.StatusQueued},
+	} {
+		task.Profile, task.Prompt, task.BranchPrefix, task.TimeoutSeconds, task.CreatedAt = "default", "p", "feat", 60, now
+		if err := memStore.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hands := &mockHandsProvider{sandboxID: "sb-1"}
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), hands)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.processQueuedTask(ctx, "queued01")
+	}()
+
+	// The only slot is held by running1, so queued01 must wait without claiming Hands.
+	time.Sleep(3 * engine.pollInterval())
+	if got, _ := memStore.GetTask(ctx, "queued01"); got.Status != store.StatusQueued {
+		t.Fatalf("queued01 admitted while at capacity: %s", got.Status)
+	}
+	hands.mu.Lock()
+	claimed := hands.claimReq.ClaimName
+	hands.mu.Unlock()
+	if claimed != "" {
+		t.Fatalf("Hands claimed while at capacity: %q", claimed)
+	}
+
+	if _, err := memStore.MarkTerminal(ctx, "running1", store.StatusSucceeded, now, "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, memStore, "queued01", store.StatusRunning)
+	<-done
+}
+
+func TestEngineAdmissionReleasesWorkerWhenCancelledWhileWaiting(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	cfg.MaxConcurrentTasks = 1
+	memStore := store.NewMemoryStore()
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	for _, task := range []*store.Task{
+		{TaskID: "running2", Status: store.StatusRunning, RunningAt: &now},
+		{TaskID: "queued02", Status: store.StatusQueued},
+	} {
+		task.Profile, task.Prompt, task.BranchPrefix, task.TimeoutSeconds, task.CreatedAt = "default", "p", "feat", 60, now
+		if err := memStore.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.processQueuedTask(ctx, "queued02")
+	}()
+	time.Sleep(2 * engine.pollInterval())
+
+	if _, err := engine.CancelTask(ctx, "queued02"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker still waiting for capacity after its task was cancelled")
+	}
+	waitForStatus(t, memStore, "queued02", store.StatusCancelled)
+}
