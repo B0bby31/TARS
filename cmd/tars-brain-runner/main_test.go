@@ -112,7 +112,7 @@ func TestSeedHomeFromTarball(t *testing.T) {
 	assertFileContent(t, filepath.Join(homeDir, ".gemini/oauth_creds.json"), `{"token":"secret"}`)
 	assertFileContent(t, filepath.Join(homeDir, ".gemini/config/mcp_config.json"), `{"mcpServers":{"sandbox":{}}}`)
 	assertFileContent(t, filepath.Join(homeDir, ".gemini/GEMINI.md"), "# Strict MCP Policy")
-	assertFileContent(t, filepath.Join(homeDir, ".gemini/antigravity-cli/settings.json"), `{"permissions":{"deny":["command(*)"]}}`)
+	assertJSONFileEqual(t, filepath.Join(homeDir, ".gemini/antigravity-cli/settings.json"), `{"permissions":{"deny":["command(*)"]}}`)
 
 	mcpInfo, err := os.Stat(filepath.Join(homeDir, ".gemini/antigravity-cli/mcp"))
 	if err != nil {
@@ -233,7 +233,7 @@ func TestBuildAgyArgs(t *testing.T) {
 		"AGY_PRINT_TIMEOUT": "900s",
 		"AGY_LOG_FILE":      "/home/agy/agy.log",
 	}
-	got, err := buildAgyArgs("/usr/local/bin/agy", "/app/settings.json", func(k string) string {
+	got, err := buildAgyArgs("/usr/local/bin/agy", "/app/settings.json", "", func(k string) string {
 		return envMap[k]
 	})
 	if err != nil {
@@ -257,7 +257,7 @@ func TestBuildAgyArgs(t *testing.T) {
 }
 
 func TestBuildAgyArgsRejectsEmptyPrompt(t *testing.T) {
-	_, err := buildAgyArgs("/usr/local/bin/agy", "/app/settings.json", func(k string) string {
+	_, err := buildAgyArgs("/usr/local/bin/agy", "/app/settings.json", "", func(k string) string {
 		if k == "TASK_PROMPT" {
 			return "   "
 		}

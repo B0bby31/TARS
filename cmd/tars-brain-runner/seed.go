@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/b0bby31/tars/pkg/contract"
 )
 
 const maxTarExtractBytes int64 = 64 << 20 // 64 MiB
@@ -56,18 +58,14 @@ func seedHome(cfg seedConfig) error {
 		return fmt.Errorf("copy GEMINI.md: %w", err)
 	}
 
-	if cfg.SettingsFile != "" {
-		if _, err := os.Stat(cfg.SettingsFile); err == nil {
-			if err := copyFile(
-				cfg.SettingsFile,
-				filepath.Join(agyCliDir, "settings.json"),
-				0o600,
-			); err != nil {
-				return fmt.Errorf("copy settings.json: %w", err)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat settings file %s: %w", cfg.SettingsFile, err)
-		}
+	// Render agy settings from the image's base settings plus the task's
+	// harness-neutral capabilities.json (Brain Contract).
+	settings, err := buildAgySettings(cfg.SettingsFile, filepath.Join(cfg.TaskCfgDir, contract.CapabilitiesFile))
+	if err != nil {
+		return fmt.Errorf("render agy settings: %w", err)
+	}
+	if err := os.WriteFile(seededSettingsPath(cfg.HomeDir), settings, 0o600); err != nil {
+		return fmt.Errorf("write agy settings: %w", err)
 	}
 
 	// Make mcp schema cache directory read-only (0500) so agy falls back to eager
@@ -84,6 +82,12 @@ func seedHome(cfg seedConfig) error {
 	}
 
 	return nil
+}
+
+// seededSettingsPath is where seed-home writes the task's agy settings; run
+// passes it to agy via --settings.
+func seededSettingsPath(homeDir string) string {
+	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json")
 }
 
 func seedOAuthState(oauthSeedDir, homeDir string) error {
