@@ -1,0 +1,15 @@
+# kind cluster for the TARS e2e suite (see docs/e2e-plan.md).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      # task-cfg ConfigMaps set blockOwnerDeletion on their Job. Enforcing owner
+      # reference permissions (off by default in kind, on in some distributions)
+      # makes e2e catch RBAC gaps such as a missing jobs/finalizers rule.
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            - name: enable-admission-plugins
+              value: NodeRestriction,OwnerReferencesPermissionEnforcement

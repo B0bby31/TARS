@@ -1,6 +1,6 @@
 # End-to-End Test Plan (kind)
 
-Status: **Phase 0 done, Phase 1 in progress.** `fake-agy` and the prerequisite fixes found in review are complete; the other phases are proposed.
+Status: **Phases 0–2 done**, verified on kind: `make e2e-up` followed by `make e2e-smoke` passes. Phases 3–4 are proposed.
 
 ## Goal
 
@@ -14,7 +14,7 @@ on a laptop.
 | Topic | Decision |
 |---|---|
 | Model | **`fake-agy`**, a scripted stand-in for `agy`. Every other component is real. |
-| Deploy | **Flux** applies the real `HelmRelease`, plus a small e2e kustomize overlay. |
+| Deploy | **Flux's helm-controller** reconciles the real `HelmRelease`. `kubectl` applies the e2e kustomize overlay in three passes (CRDs, infra, app), so the cluster runs the working tree's manifests without a git or OCI source. |
 | Network policy | **Not covered yet.** kind's default CNI does not enforce `CiliumNetworkPolicy`. A Cilium tier can come later. |
 | Real model | A **manual smoke test** with the real `agy` image and OAuth bundle. It is not part of CI. |
 | Harness | Make targets manage the cluster's lifecycle. Go tests (`//go:build e2e`) make the assertions against a cluster that already exists. |
@@ -72,37 +72,36 @@ upstream images and charts.
 - [x] **Concurrency cap:** `MAX_CONCURRENT_TASKS` used to bound only concurrent provisioning, because a worker is freed once its task is Running. Workers now wait until fewer than `MAX_CONCURRENT_TASKS` tasks are ClaimingHands or Running before admitting a Queued task.
 - [x] **RBAC:** `update` on `batch/jobs/finalizers`, required when `OwnerReferencesPermissionEnforcement` is on, because `task-cfg` ConfigMaps set `blockOwnerDeletion` on their Job.
 
-### Phase 1: cluster bootstrap (`make e2e-up`)
+### Phase 1: cluster bootstrap (`make e2e-up`), done
 - [x] `fake-agy` and the `agy-brain` `e2e` image target
-- [ ] `test/e2e/kind.yaml`:
-  - a single-node cluster
-  - enables `OwnerReferencesPermissionEnforcement` through `kubeadmConfigPatches`, so the e2e run catches RBAC gaps that stricter clusters would (kind leaves it off by default)
-  - optional `extraPortMappings` for the API
-- [ ] `hack/e2e/up.sh`:
-  - builds `ghcr.io/b0bby31/tars/{tars-orchestrator,tars-hands,agy-brain}:e2e` (`agy-brain` with `--target e2e`), then runs `kind load docker-image`
-  - runs `flux install`
-  - installs the agent-sandbox controller, extensions and router, pinned to the SDK version in `go.mod` (`v1.0.14`)
-  - installs the CloudNativePG operator and a `Cluster` named `tars-pg`, matching the label the network policies use
-- [ ] `make e2e-up`, `make e2e-test` and `make e2e-down`. `E2E_KEEP=1` keeps the cluster for debugging.
+- [x] `test/e2e/kind.yaml`: a single-node cluster with `OwnerReferencesPermissionEnforcement` enabled through `kubeadmConfigPatches`, so e2e catches RBAC gaps that stricter clusters would (kind leaves it off by default)
+- [x] `hack/e2e/up.sh` (idempotent; reuses an existing cluster):
+  - builds `ghcr.io/b0bby31/tars/{tars-orchestrator,tars-hands,agy-brain}:e2e` (`agy-brain` with `--target e2e`) and loads them into kind. `E2E_SKIP_BUILD=1` skips this.
+  - installs Flux, agent-sandbox (controller and extensions) and CloudNativePG from **pinned release manifests** with `kubectl`, so no particular `flux` CLI version is needed
+  - installs the **Go sandbox-router** from `deploy/e2e/platform/sandbox-router`. The agent-sandbox release manifests don't include the router, so it comes from the same tag's `sandbox-router/deploy` with the `sandbox-router-go:v1.0.14` image and one replica.
+- [x] `make e2e-up`, `e2e-smoke`, `e2e-diagnostics` and `e2e-down`. Everything uses a dedicated kubeconfig in `.e2e/`, never `~/.kube/config`.
+- [x] `hack/e2e/smoke.sh`: one fake-agy task through the whole stack. It reads the fixture README (proving the clone), does a write/read round trip and checks `result_json`.
 
-### Phase 2: e2e deploy overlay (`deploy/e2e/`)
-- [ ] Two Flux `Kustomization`s:
-  - `tars-crds` applies `deploy/crds/`
-  - `tars-e2e` `dependsOn` it and applies everything else, so `AgentProfile` objects in `deploy/profiles/` are never applied before their CRD exists
-  - `networkpolicies/` is left out
-- [ ] An `OCIRepository` named `bjw-s-app-template` (pinned chart version), which `chartRef` needs and this repo doesn't define
-- [ ] Patches:
-  - images: `repository` stays `ghcr.io/b0bby31/tars/...` and `tag` becomes `e2e` (with `:latest`, Kubernetes would always pull from the registry)
-  - `BRAIN_IMAGE=ghcr.io/b0bby31/tars/agy-brain:e2e`
-  - `POLL_INTERVAL_SECONDS=0.5` and `TASK_TIMEOUT_SECONDS=30`. 30s is the minimum the config and `POST /v1/tasks` accept, so timeout tests use `timeout_seconds: 30` plus a longer `sleep`.
-  - `MAX_CONCURRENT_TASKS=2`
-- [ ] Secrets:
-  - `tars-orchestrator-secrets`: `DATABASE_URL` from the CNPG app secret and a random `TARS_API_TOKEN`
-  - `agy-oauth-bundle` with **`data: {}`**. A 0-byte `oauth-seed.tar.gz` key would make `seed-home` fail in `gzip.NewReader` with `io.EOF`.
-  - an **empty `agy-sandbox-creds`** Secret. `agy-cluster-dev-template` uses it in `envFrom` without `optional: true`, so without it every warm-pool pod hangs in `CreateContainerConfigError`. `tars-hands` already skips `gh auth setup-git` when `GH_TOKEN` is empty.
-- [ ] An in-cluster git server: a `git daemon` pod with `receive-pack` enabled, serving a fixture repo from `test/e2e/testdata/repo`. `REPO_URL` is patched on the `SandboxTemplate`. Pushes let tests check Hands' changes after the workspace is gone.
-- [ ] **PSA `restricted`:** the git server and the CNPG `tars-pg` pods must pass the namespaces' Pod Security level: non-root, `seccompProfile: RuntimeDefault`, all capabilities dropped. Label those namespaces explicitly rather than relying on defaults.
-- [ ] A readiness gate: wait for HelmRelease Ready, orchestrator `/readyz` returning 200, and the warm pool reporting ready replicas
+Pinned versions (in `hack/e2e/common.sh` and the overlay): Flux `v2.10.2`, agent-sandbox `v1.0.14` (matches `go.mod`; `up.sh` checks the router pin), CloudNativePG `1.31.0`, bjw-s `app-template` `5.4.0`, kind `v0.33.0`.
+
+### Phase 2: e2e deploy overlay (`deploy/e2e/`), done
+Rendered with `kubectl kustomize --load-restrictor LoadRestrictionsNone`, because the production manifests have no `kustomization.yaml` of their own. Applied in three passes:
+
+1. **`crds/`**: `deploy/crds`, then wait for `Established`, so `AgentProfile` objects never arrive before their CRD.
+2. **`infra/`**:
+   - the production namespaces (PSA `restricted`)
+   - a `tars-e2e` namespace (PSA `restricted`)
+   - the CNPG `Cluster` `tars-pg` in `agent-orchestrator`, matching the network-policy selector
+   - a writable **git server**: `git daemon` with `receive-pack`, reusing the `tars-hands` image (git, UID 1000, PSA-compliant), seeded from `infra/git-fixture/`
+
+   Then `up.sh` writes `tars-orchestrator-secrets`: `DATABASE_URL` from CNPG's `tars-pg-app` and a random `TARS_API_TOKEN` (saved to `.e2e/api-token`).
+3. **`app/`**:
+   - the production limits, profiles, sandbox templates and HelmRelease
+   - an `OCIRepository` named `bjw-s-app-template`
+   - an empty `agy-oauth-bundle` (`data: {}`) and an empty `agy-sandbox-creds`
+   - patches: HelmRelease image `tag: e2e`, `BRAIN_IMAGE`, `POLL_INTERVAL_SECONDS=0.5`, `MAX_CONCURRENT_TASKS=2`, short buffers. The SandboxTemplate gets image `:e2e` and `REPO_URL=git://tars-git.tars-e2e.svc.cluster.local:9418/fixture.git`, with JSON-patch `test` ops that fail the build if the production template's layout changes.
+
+Readiness gate: HelmRelease Ready, orchestrator rollout, a Ready warm-pool Hands pod, and `/readyz` returning 200 through the API server's service proxy.
 
 ### Phase 3: Go e2e suite (`test/e2e`, `//go:build e2e`)
 A client-go port-forward to the orchestrator Service, a small typed API client, and
@@ -146,7 +145,14 @@ scenario. `fake-agy` fails loudly on any drift, so every scenario covers it, and
 - A short guide for the manual real-`agy` smoke test.
 
 ## Risks and things to verify early
-- **Router packaging:** check that the agent-sandbox release ships the router, and what its Service is called. `orchestrator.yaml` currently flags this with a comment.
+- **Router packaging (resolved):** the release doesn't ship the router. The Go router from the same tag is the recommended one. Its Service is `sandbox-router-svc:8080` in `agent-sandbox-system`, which matches the orchestrator default. It defaults to `--authz-mode=allow-all`. TARS sends no router credentials, so **production must not enable router auth** until the orchestrator supports it. Warm-pool sandboxes have no per-sandbox Service, so the router needs `--cache-enabled=true` (the upstream default) to reach claimed sandboxes.
+- **Sandbox network defaults (found while bringing up e2e):** a `SandboxTemplate` without `networkPolicy` gets agent-sandbox's secure default:
+  - ingress only from the router
+  - egress only to public IPs (no private ranges)
+  - `dnsPolicy: None` with **8.8.8.8 and 1.1.1.1**, so Hands can't resolve cluster names
+
+  This is fine for production Hands cloning from GitHub, but it means Hands can never reach in-cluster services. The e2e template patch sets an explicit managed policy (router ingress; kube-dns, git server and public egress), which keeps a NetworkPolicy enforced and restores cluster DNS. Note that rebuilding a template doesn't change existing warm-pool `Sandbox` objects; delete them to pick up template changes.
+- **Chart version:** production's `bjw-s-app-template` `OCIRepository` is defined outside this repo. e2e pins `5.4.0`; keep it aligned with production.
 - **RBAC:** the HelmRelease Role may be missing more verbs. Phase 2 will show this quickly, especially with `OwnerReferencesPermissionEnforcement` enabled in kind.
 - **Architectures:** images are built natively (arm64 locally, amd64 in CI). Nothing may assume amd64.
 - **Speed:** the operators and warm-pool readiness dominate setup time. Cache images, and reuse the cluster locally.

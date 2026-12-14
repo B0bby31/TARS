@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Create (or reuse) the kind cluster and deploy the full TARS stack for e2e.
+# Idempotent: rerunning rebuilds and reloads images, then re-applies manifests.
+#
+# Env: E2E_SKIP_BUILD=1 reuses images already loaded into the cluster;
+#      KIND, KUBECTL, DOCKER override tool paths. See common.sh for the rest.
+
+# shellcheck source=hack/e2e/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
+require "${DOCKER}" "${KIND}" "${KUBECTL}" openssl
+
+kustomize_apply() { # <dir> [extra kubectl apply args...]
+	local dir="$1"
+	shift
+	k kustomize --load-restrictor LoadRestrictionsNone "${REPO_ROOT}/${dir}" | k apply "$@" -f -
+}
+
+check_pins() {
+	local router_kustomization="${REPO_ROOT}/deploy/e2e/platform/sandbox-router/kustomization.yaml"
+	grep -q "agent-sandbox/${AGENT_SANDBOX_VERSION}/" "${router_kustomization}" ||
+		die "sandbox-router kustomization is not pinned to AGENT_SANDBOX_VERSION=${AGENT_SANDBOX_VERSION}"
+	grep -q "sigs.k8s.io/agent-sandbox ${AGENT_SANDBOX_VERSION}\$" "${REPO_ROOT}/go.mod" ||
+		warn "go.mod agent-sandbox version differs from AGENT_SANDBOX_VERSION=${AGENT_SANDBOX_VERSION}"
+}
+
+create_cluster() {
+	if cluster_exists; then
+		log "Reusing kind cluster ${E2E_CLUSTER}"
+		"${KIND}" export kubeconfig --name "${E2E_CLUSTER}" --kubeconfig "${E2E_KUBECONFIG}"
+	else
+		log "Creating kind cluster ${E2E_CLUSTER}"
+		"${KIND}" create cluster --name "${E2E_CLUSTER}" \
+			--config "${REPO_ROOT}/test/e2e/kind.yaml" \
+			--kubeconfig "${E2E_KUBECONFIG}" --wait 120s
+	fi
+}
+
+build_and_load_images() {
+	if [[ "${E2E_SKIP_BUILD:-0}" == "1" ]]; then
+		log "Skipping image build (E2E_SKIP_BUILD=1)"
+		return
+	fi
+	log "Building images (tag ${IMAGE_TAG})"
+	"${DOCKER}" build -f "${REPO_ROOT}/build/orchestrator.Dockerfile" -t "${ORCHESTRATOR_IMAGE}" "${REPO_ROOT}"
+	"${DOCKER}" build -f "${REPO_ROOT}/build/tars-hands.Dockerfile" -t "${HANDS_IMAGE}" "${REPO_ROOT}"
+	"${DOCKER}" build -f "${REPO_ROOT}/build/agy-brain.Dockerfile" --target e2e -t "${BRAIN_IMAGE}" "${REPO_ROOT}"
+
+	log "Loading images into kind"
+	"${KIND}" load docker-image --name "${E2E_CLUSTER}" "${ORCHESTRATOR_IMAGE}" "${HANDS_IMAGE}" "${BRAIN_IMAGE}"
+}
+
+install_platform() {
+	log "Installing Flux ${FLUX_VERSION}"
+	k apply -f "https://github.com/fluxcd/flux2/releases/download/${FLUX_VERSION}/install.yaml"
+
+	log "Installing agent-sandbox ${AGENT_SANDBOX_VERSION} (controller + extensions)"
+	k apply --server-side --force-conflicts \
+		-f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox-with-extensions.yaml"
+
+	log "Installing CloudNativePG ${CNPG_VERSION}"
+	k apply --server-side --force-conflicts \
+		-f "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v${CNPG_VERSION}/cnpg-${CNPG_VERSION}.yaml"
+
+	log "Installing sandbox-router"
+	kustomize_apply deploy/e2e/platform/sandbox-router
+
+	log "Waiting for platform controllers"
+	k -n flux-system wait deployment --all --for=condition=Available --timeout=300s
+	k -n "${SANDBOX_SYSTEM_NS}" wait deployment --all --for=condition=Available --timeout=300s
+	k -n cnpg-system wait deployment --all --for=condition=Available --timeout=300s
+}
+
+deploy_tars() {
+	log "Applying TARS CRDs"
+	kustomize_apply deploy/e2e/crds
+	k wait crd agentprofiles.tars.io skillpacks.tars.io --for=condition=Established --timeout=60s
+
+	log "Applying infrastructure (namespaces, PostgreSQL, git server)"
+	# CNPG's webhook can lag its Deployment becoming Available; retry briefly.
+	wait_for "infra manifests to apply" 120 kustomize_apply deploy/e2e/infra
+	k -n "${E2E_NS}" rollout status deployment/tars-git --timeout=180s
+	wait_for "PostgreSQL cluster tars-pg" 300 \
+		k -n "${ORCH_NS}" wait cluster.postgresql.cnpg.io/tars-pg --for=condition=Ready --timeout=10s
+
+	create_orchestrator_secret
+
+	log "Applying TARS (HelmRelease, sandbox templates, profiles)"
+	kustomize_apply deploy/e2e/app
+
+	log "Waiting for the orchestrator HelmRelease"
+	if ! k -n "${ORCH_NS}" wait helmrelease/tars-orchestrator --for=condition=Ready --timeout=420s; then
+		k -n "${ORCH_NS}" get helmrelease,ocirepository -o wide || true
+		die "HelmRelease tars-orchestrator did not become Ready"
+	fi
+	# The Brain/Hands images changed on rebuild; restart so the orchestrator
+	# runs the freshly loaded image even if the HelmRelease spec did not change.
+	if [[ "${E2E_SKIP_BUILD:-0}" != "1" ]]; then
+		k -n "${ORCH_NS}" rollout restart deployment -l app.kubernetes.io/instance=tars-orchestrator
+	fi
+	k -n "${ORCH_NS}" rollout status deployment -l app.kubernetes.io/instance=tars-orchestrator --timeout=180s
+
+	log "Waiting for a ready Hands sandbox in the warm pool"
+	wait_for "warm-pool Hands pod" 300 \
+		k -n "${SANDBOX_NS}" wait pod -l role=hands --for=condition=Ready --timeout=10s
+}
+
+create_orchestrator_secret() {
+	local token_file="${E2E_DIR}/api-token" db_url
+	if [[ ! -s "${token_file}" ]]; then
+		openssl rand -hex 24 >"${token_file}"
+		chmod 600 "${token_file}"
+	fi
+	db_url="$(k -n "${ORCH_NS}" get secret tars-pg-app -o jsonpath='{.data.uri}' | base64 -d)"
+	[[ -n "${db_url}" ]] || die "CNPG secret tars-pg-app has no uri"
+
+	log "Writing tars-orchestrator-secrets"
+	k -n "${ORCH_NS}" create secret generic tars-orchestrator-secrets \
+		--from-literal=DATABASE_URL="${db_url}" \
+		--from-file=TARS_API_TOKEN="${token_file}" \
+		--dry-run=client -o yaml | k apply -f -
+}
+
+check_readyz() {
+	local svc
+	svc="$(k -n "${ORCH_NS}" get svc -l app.kubernetes.io/instance=tars-orchestrator -o jsonpath='{.items[0].metadata.name}')"
+	[[ -n "${svc}" ]] || die "orchestrator Service not found"
+	echo "${svc}" >"${E2E_DIR}/orchestrator-service"
+	log "Checking /readyz through the API server proxy (service ${svc})"
+	wait_for "orchestrator /readyz" 120 \
+		k get --raw "/api/v1/namespaces/${ORCH_NS}/services/${svc}:http/proxy/readyz"
+}
+
+main() {
+	local start=${SECONDS}
+	check_pins
+	create_cluster
+	build_and_load_images
+	install_platform
+	deploy_tars
+	check_readyz
+
+	log "TARS e2e environment is ready ($((SECONDS - start))s)"
+	cat >&2 <<EOF
+
+  export KUBECONFIG=${E2E_KUBECONFIG}
+  API token:   ${E2E_DIR}/api-token
+  Port-forward: kubectl -n ${ORCH_NS} port-forward svc/$(cat "${E2E_DIR}/orchestrator-service") 8080:8080
+  Smoke test:  make e2e-smoke
+  Tear down:   make e2e-down
+
+EOF
+}
+
+main "$@"

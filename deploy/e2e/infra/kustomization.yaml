@@ -1,0 +1,15 @@
+# Pass 2 of the e2e deploy: namespaces and the services TARS depends on
+# (PostgreSQL via CloudNativePG, an in-cluster git server for Hands).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../namespaces/namespaces.yaml
+  - namespace.yaml
+  - tars-pg.yaml
+  - git-server.yaml
+configMapGenerator:
+  - name: git-fixture
+    namespace: tars-e2e
+    files:
+      - git-fixture/README.md
+      - git-fixture/hello.txt
