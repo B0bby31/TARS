@@ -1,10 +1,12 @@
 package orchestrator
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,15 +14,14 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/b0bby31/tars/internal/store"
 )
-
-type mockTaskRunner struct {
-	fn func(ctx context.Context, prompt, branchPrefix string, timeoutSeconds *int) (*TaskResult, error)
-}
-
-func (m *mockTaskRunner) RunTask(ctx context.Context, prompt, branchPrefix string, timeoutSeconds *int) (*TaskResult, error) {
-	return m.fn(ctx, prompt, branchPrefix, timeoutSeconds)
-}
 
 func makeServerTestConfig(t *testing.T, createPolicy bool) Config {
 	t.Helper()
@@ -32,14 +33,34 @@ func makeServerTestConfig(t *testing.T, createPolicy bool) Config {
 	}
 	cfg := defaultTestConfig()
 	cfg.PolicyFile = policyPath
+	cfg.APIToken = "super-secret-tars-token"
 	return cfg
 }
 
-func TestHealthzAndReadyzOK(t *testing.T) {
+func newAuthedRequest(method, url string, body io.Reader, token string) *http.Request {
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		panic(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req
+}
+
+func TestHealthzReadyzAndMetrics(t *testing.T) {
 	cfg := makeServerTestConfig(t, true)
-	srv := httptest.NewServer(NewServer(cfg, &mockTaskRunner{}))
+	memStore := store.NewMemoryStore()
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+	engine.Metrics().TasksTotal.WithLabelValues("default", "Queued").Inc()
+
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
 	defer srv.Close()
 
+	// /healthz unauthenticated
 	respHealth, err := http.Get(srv.URL + "/healthz")
 	if err != nil {
 		t.Fatal(err)
@@ -48,14 +69,8 @@ func TestHealthzAndReadyzOK(t *testing.T) {
 	if respHealth.StatusCode != http.StatusOK {
 		t.Fatalf("/healthz status = %d, want 200", respHealth.StatusCode)
 	}
-	var healthBody map[string]string
-	if err := json.NewDecoder(respHealth.Body).Decode(&healthBody); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(healthBody, map[string]string{"status": "ok"}) {
-		t.Fatalf("healthBody = %v", healthBody)
-	}
 
+	// /readyz unauthenticated -> 200
 	respReady, err := http.Get(srv.URL + "/readyz")
 	if err != nil {
 		t.Fatal(err)
@@ -64,150 +79,119 @@ func TestHealthzAndReadyzOK(t *testing.T) {
 	if respReady.StatusCode != http.StatusOK {
 		t.Fatalf("/readyz status = %d, want 200", respReady.StatusCode)
 	}
-	var readyBody map[string]string
-	if err := json.NewDecoder(respReady.Body).Decode(&readyBody); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(readyBody, map[string]string{"status": "ready"}) {
-		t.Fatalf("readyBody = %v", readyBody)
-	}
-}
 
-func TestReadyzReturns503WhenPolicyMissing(t *testing.T) {
-	cfg := makeServerTestConfig(t, false)
-	srv := httptest.NewServer(NewServer(cfg, &mockTaskRunner{}))
-	defer srv.Close()
-
-	resp, err := http.Get(srv.URL + "/readyz")
+	// /readyz returns 503 when DB unreachable
+	memStore.SetPingError(errors.New("db down"))
+	respDown, err := http.Get(srv.URL + "/readyz")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("/readyz status = %d, want 503", resp.StatusCode)
+	respDown.Body.Close()
+	if respDown.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz with db error status = %d, want 503", respDown.StatusCode)
+	}
+	memStore.SetPingError(nil)
+
+	// /metrics unauthenticated -> exposes tars_tasks_total
+	respMetrics, err := http.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respMetrics.Body.Close()
+	if respMetrics.StatusCode != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want 200", respMetrics.StatusCode)
+	}
+	metricsBody, _ := io.ReadAll(respMetrics.Body)
+	if !strings.Contains(string(metricsBody), "tars_tasks_total") {
+		t.Fatalf("expected tars_tasks_total in /metrics output:\n%s", metricsBody)
+	}
+
+	// /readyz returns 503 when policy file missing
+	cfgNoPolicy := makeServerTestConfig(t, false)
+	srvNoPolicy := httptest.NewServer(NewServer(cfgNoPolicy, engine, memStore, engine.Metrics()))
+	defer srvNoPolicy.Close()
+	respNoPolicy, err := http.Get(srvNoPolicy.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respNoPolicy.Body.Close()
+	if respNoPolicy.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz missing policy status = %d, want 503", respNoPolicy.StatusCode)
 	}
 }
 
-func TestCreateTaskReturns200OnSucceeded(t *testing.T) {
+func TestBearerAuthEnforcedOnV1Routes(t *testing.T) {
 	cfg := makeServerTestConfig(t, true)
-	var gotPrompt, gotBranch string
-	var gotTimeout *int
-
-	runner := &mockTaskRunner{
-		fn: func(_ context.Context, prompt, branchPrefix string, timeoutSeconds *int) (*TaskResult, error) {
-			gotPrompt = prompt
-			gotBranch = branchPrefix
-			gotTimeout = timeoutSeconds
-			return &TaskResult{
-				TaskID:         "a1b2c3d4",
-				HandsSandboxID: "hands-abc",
-				BrainJobName:   "agy-brain-a1b2c3d4",
-				Phase:          "Succeeded",
-				Logs:           "Opened PR #12",
-			}, nil
-		},
-	}
-
-	srv := httptest.NewServer(NewServer(cfg, runner))
+	memStore := store.NewMemoryStore()
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
 	defer srv.Close()
 
-	resp, err := http.Post(
-		srv.URL+"/tasks",
-		"application/json",
-		bytes.NewBufferString(`{"prompt":"Enable TLS on ingress","branch_prefix":"feat/k8s"}`),
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/v1/tasks", `{"prompt":"hello"}`},
+		{http.MethodGet, "/v1/tasks/abc123", ""},
+		{http.MethodGet, "/v1/tasks/abc123/logs", ""},
+		{http.MethodPost, "/v1/tasks/abc123/cancel", ""},
+	}
+
+	for _, r := range routes {
+		for _, badToken := range []string{"", "wrong-token"} {
+			var bodyReader io.Reader
+			if r.body != "" {
+				bodyReader = bytes.NewBufferString(r.body)
+			}
+			req := newAuthedRequest(r.method, srv.URL+r.path, bodyReader, badToken)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s with token=%q returned %d, want 401", r.method, r.path, badToken, resp.StatusCode)
+			}
+		}
+	}
+}
+
+func TestCreateTaskReturns202AndValidationErrors(t *testing.T) {
+	cfg := makeServerTestConfig(t, true)
+	memStore := store.NewMemoryStore()
+	engine := NewEngine(
+		cfg,
+		memStore,
+		fake.NewSimpleClientset(),
+		&mockHandsProvider{},
+		WithTaskIDGenerator(func() (string, error) { return "a1b2c3d4", nil }),
 	)
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
+	defer srv.Close()
+
+	req := newAuthedRequest(
+		http.MethodPost,
+		srv.URL+"/v1/tasks",
+		bytes.NewBufferString(`{"prompt":"Enable TLS on ingress","branch_prefix":"feat/k8s"}`),
+		cfg.APIToken,
+	)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /tasks status = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /v1/tasks status = %d, want 202", resp.StatusCode)
 	}
 
-	var body TaskResult
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	var task store.Task
+	if err := json.NewDecoder(resp.Body).Decode(&task); err != nil {
 		t.Fatal(err)
 	}
-	if body.TaskID != "a1b2c3d4" || body.BrainJobName != "agy-brain-a1b2c3d4" || body.Phase != "Succeeded" {
-		t.Fatalf("unexpected response body: %+v", body)
+	if task.TaskID != "a1b2c3d4" || task.Status != store.StatusQueued || task.BranchName != "feat/k8s/a1b2c3d4" {
+		t.Fatalf("unexpected task response: %+v", task)
 	}
-	if gotPrompt != "Enable TLS on ingress" || gotBranch != "feat/k8s" || gotTimeout != nil {
-		t.Fatalf("runner args mismatch: prompt=%q branch=%q timeout=%v", gotPrompt, gotBranch, gotTimeout)
-	}
-}
-
-func TestCreateTaskReturns500OnFailedPhase(t *testing.T) {
-	cfg := makeServerTestConfig(t, true)
-	runner := &mockTaskRunner{
-		fn: func(context.Context, string, string, *int) (*TaskResult, error) {
-			return &TaskResult{
-				TaskID:         "deadbeef",
-				HandsSandboxID: "hands-xyz",
-				BrainJobName:   "agy-brain-deadbeef",
-				Phase:          "Failed",
-				Logs:           "agy error",
-			}, nil
-		},
-	}
-
-	srv := httptest.NewServer(NewServer(cfg, runner))
-	defer srv.Close()
-
-	resp, err := http.Post(srv.URL+"/tasks", "application/json", bytes.NewBufferString(`{"prompt":"Break something"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("POST /tasks status = %d, want 500", resp.StatusCode)
-	}
-
-	var body struct {
-		Detail TaskResult `json:"detail"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatal(err)
-	}
-	if body.Detail.Phase != "Failed" {
-		t.Fatalf("expected detail.phase=Failed, got %+v", body)
-	}
-}
-
-func TestCreateTaskReturns504OnTimeout(t *testing.T) {
-	cfg := makeServerTestConfig(t, true)
-	runner := &mockTaskRunner{
-		fn: func(context.Context, string, string, *int) (*TaskResult, error) {
-			return nil, fmt.Errorf("%w: agy-brain-1", ErrTaskTimeout)
-		},
-	}
-
-	srv := httptest.NewServer(NewServer(cfg, runner))
-	defer srv.Close()
-
-	resp, err := http.Post(srv.URL+"/tasks", "application/json", bytes.NewBufferString(`{"prompt":"Slow task","timeout_seconds":60}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusGatewayTimeout {
-		t.Fatalf("POST /tasks status = %d, want 504", resp.StatusCode)
-	}
-
-	var body struct {
-		Detail string `json:"detail"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(body.Detail, "timed out") {
-		t.Fatalf("expected 'timed out' in detail, got %q", body.Detail)
-	}
-}
-
-func TestCreateTaskValidationErrors(t *testing.T) {
-	cfg := makeServerTestConfig(t, true)
-	srv := httptest.NewServer(NewServer(cfg, &mockTaskRunner{}))
-	defer srv.Close()
 
 	badPayloads := []string{
 		`{"prompt":"   "}`,
@@ -219,15 +203,203 @@ func TestCreateTaskValidationErrors(t *testing.T) {
 		`{"prompt":"ok","timeout_seconds":5}`,
 		`{"prompt":"ok","timeout_seconds":9000}`,
 	}
-
 	for _, payload := range badPayloads {
-		resp, err := http.Post(srv.URL+"/tasks", "application/json", bytes.NewBufferString(payload))
+		badReq := newAuthedRequest(http.MethodPost, srv.URL+"/v1/tasks", bytes.NewBufferString(payload), cfg.APIToken)
+		badResp, err := http.DefaultClient.Do(badReq)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusUnprocessableEntity {
-			t.Fatalf("payload %s returned status %d, want 422", payload, resp.StatusCode)
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("payload %s returned %d, want 422", payload, badResp.StatusCode)
 		}
+	}
+}
+
+func TestGetTaskAndCancelTask(t *testing.T) {
+	cfg := makeServerTestConfig(t, true)
+	memStore := store.NewMemoryStore()
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "task9999",
+		Profile:        "default",
+		Status:         store.StatusQueued,
+		Prompt:         "Check status",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		CreatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{})
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
+	defer srv.Close()
+
+	// Missing task -> 404
+	resp404, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/missing", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET missing task = %d, want 404", resp404.StatusCode)
+	}
+
+	// Existing task -> 200
+	respGet, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/task9999", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respGet.Body.Close()
+	if respGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET task9999 = %d, want 200", respGet.StatusCode)
+	}
+
+	// Cancel task -> 200 Cancelled
+	respCancel, err := http.DefaultClient.Do(newAuthedRequest(http.MethodPost, srv.URL+"/v1/tasks/task9999/cancel", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respCancel.Body.Close()
+	if respCancel.StatusCode != http.StatusOK {
+		t.Fatalf("POST cancel = %d, want 200", respCancel.StatusCode)
+	}
+	var cancelled store.Task
+	if err := json.NewDecoder(respCancel.Body).Decode(&cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != store.StatusCancelled {
+		t.Fatalf("expected Cancelled, got %s", cancelled.Status)
+	}
+}
+
+func TestLogsSnapshotAndLiveSSEStream(t *testing.T) {
+	cfg := makeServerTestConfig(t, true)
+	memStore := store.NewMemoryStore()
+
+	// 1. Archived snapshot task with ?tail=1
+	archivedLogs := "first line\nsecond line\n"
+	now := time.Now().UTC()
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "done0001",
+		Profile:        "default",
+		Status:         store.StatusSucceeded,
+		Prompt:         "Done",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		CreatedAt:      now,
+		FinishedAt:     &now,
+		LogsText:       &archivedLogs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Live Running task for ?follow=true SSE test
+	if err := memStore.CreateTask(context.Background(), &store.Task{
+		TaskID:         "live0001",
+		Profile:        "default",
+		Status:         store.StatusRunning,
+		Prompt:         "Stream logs",
+		BranchPrefix:   "feat",
+		TimeoutSeconds: 300,
+		HandsClaimName: "agy-hands-live0001",
+		HandsNamespace: cfg.SandboxNamespace,
+		BrainJobName:   "agy-brain-live0001",
+		CreatedAt:      now,
+		StartedAt:      &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-live0001-pod", "live0001", corev1.PodRunning)
+	kube := fake.NewSimpleClientset(pod)
+	hands := &mockHandsProvider{}
+
+	pr, pw := io.Pipe()
+	engine := NewEngine(
+		cfg,
+		memStore,
+		kube,
+		hands,
+		WithPodLogStreamer(func(_ context.Context, _, _, container string, _ *int64, _ bool) (io.ReadCloser, error) {
+			if container == "agy" {
+				return pr, nil
+			}
+			return nil, errors.New("missing")
+		}),
+		WithPodLogReader(func(_ context.Context, _, _, _ string) (string, error) {
+			return "line one\nline two\n", nil
+		}),
+	)
+
+	srv := httptest.NewServer(NewServer(cfg, engine, memStore, engine.Metrics()))
+	defer srv.Close()
+
+	// Verify snapshot with ?tail=1
+	snapResp, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/done0001/logs?tail=1", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBody, _ := io.ReadAll(snapResp.Body)
+	snapResp.Body.Close()
+	if snapResp.StatusCode != http.StatusOK || string(snapBody) != "second line\n" {
+		t.Fatalf("snapshot got status=%d body=%q, want 'second line\\n'", snapResp.StatusCode, string(snapBody))
+	}
+
+	// Stream live logs in background and finish task
+	go func() {
+		_, _ = pw.Write([]byte("line one\n"))
+		time.Sleep(30 * time.Millisecond)
+		_, _ = pw.Write([]byte("line two\n"))
+		_ = pw.Close()
+		updatedPod := makeBrainPod(cfg.OrchestratorNamespace, "agy-brain-live0001-pod", "live0001", corev1.PodSucceeded)
+		_, _ = kube.CoreV1().Pods(cfg.OrchestratorNamespace).UpdateStatus(context.Background(), updatedPod, metav1.UpdateOptions{})
+	}()
+
+	sseResp, err := http.DefaultClient.Do(newAuthedRequest(http.MethodGet, srv.URL+"/v1/tasks/live0001/logs?follow=true", nil, cfg.APIToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", sseResp.StatusCode)
+	}
+	if ct := sseResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream Content-Type, got %q", ct)
+	}
+
+	var logLines []string
+	var sawDone bool
+	scanner := bufio.NewScanner(sseResp.Body)
+	curEvent := ""
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "event: ") {
+			curEvent = strings.TrimPrefix(line, "event: ")
+			continue
+		}
+		if strings.HasPrefix(line, "data: ") {
+			data := strings.TrimPrefix(line, "data: ")
+			if curEvent == "log" {
+				logLines = append(logLines, data)
+			} else if curEvent == "done" {
+				var donePayload map[string]string
+				if err := json.Unmarshal([]byte(data), &donePayload); err != nil {
+					t.Fatal(err)
+				}
+				if donePayload["task_id"] == "live0001" && donePayload["status"] == "Succeeded" {
+					sawDone = true
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(logLines, []string{"line one", "line two"}) {
+		t.Fatalf("SSE log lines = %v, want [line one line two]", logLines)
+	}
+	if !sawDone {
+		t.Fatal("expected SSE done event with Succeeded status")
 	}
 }
