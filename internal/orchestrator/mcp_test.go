@@ -327,14 +327,17 @@ func TestMCPToolsGuardrailsAndIsolation(t *testing.T) {
 		t.Fatalf("expected maxChildren error on 3rd child, err=%v res=%+v", err, thirdRes)
 	}
 
-	// 4. Cross-parent isolation and self-inspection prevention.
-	for _, forbiddenID := range []string{parentA.TaskID, parentB.TaskID} {
+	// 4. Cross-parent isolation, self-inspection prevention, and no task-ID existence oracle.
+	for _, forbiddenID := range []string{parentA.TaskID, parentB.TaskID, "nonexistent-task-id"} {
 		getForbidden, err := parentSession.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "get_task",
 			Arguments: map[string]any{"task_id": forbiddenID},
 		})
 		if err != nil || !getForbidden.IsError {
 			t.Fatalf("parent A should not access %s: err=%v res=%+v", forbiddenID, err, getForbidden)
+		}
+		if txt := toolText(t, getForbidden); !strings.Contains(txt, ErrTaskForbidden.Error()) {
+			t.Fatalf("parent A got %q for %s, want %q (uniform forbidden response)", txt, forbiddenID, ErrTaskForbidden.Error())
 		}
 	}
 	crossGet, err := otherParentSession.CallTool(ctx, &mcp.CallToolParams{

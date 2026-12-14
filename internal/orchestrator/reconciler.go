@@ -24,7 +24,7 @@ func (e *Engine) Start(ctx context.Context) {
 	e.recoverOnStartup(ctx)
 
 	var wg sync.WaitGroup
-	workers := max(e.cfg.MaxConcurrentTasks*2, 4)
+	workers := max(e.cfg.MaxConcurrentTasks, 2)
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -146,7 +146,19 @@ func (e *Engine) recoverClaimingHandsTask(ctx context.Context, task *store.Task)
 		return
 	}
 
-	if jobErr == nil && cmErr == nil {
+	var secretErr error
+	if e.isMetaOrchestratorTask(latest) {
+		secretName := taskMCPTokenSecretName(latest.TaskID)
+		if _, sErr := e.kubeClient.CoreV1().Secrets(e.cfg.OrchestratorNamespace).Get(ctx, secretName, metav1.GetOptions{}); sErr != nil {
+			if !apierrors.IsNotFound(sErr) {
+				slog.Warn("recover ClaimingHands failed querying Secret", "task_id", latest.TaskID, "error", sErr)
+				return
+			}
+			secretErr = sErr
+		}
+	}
+
+	if jobErr == nil && cmErr == nil && secretErr == nil {
 		runningAt := job.CreationTimestamp.Time.UTC()
 		if runningAt.IsZero() {
 			runningAt = e.now().UTC()
@@ -176,19 +188,30 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 	}
 
 	activeIDs := make(map[string]bool, len(active))
-	var activeJobs, activeClaims int
+	var activeJobs, activeClaims, inFlightWorkers, inFlightOrchestrators int
 	for _, task := range active {
 		activeIDs[task.TaskID] = true
 		taskUsesHands := e.taskUsesHands(task)
+		isMeta := e.isMetaOrchestratorTask(task)
 		switch task.Status {
 		case store.StatusClaimingHands:
 			if taskUsesHands {
 				activeClaims++
 			}
+			if isMeta {
+				inFlightOrchestrators++
+			} else {
+				inFlightWorkers++
+			}
 		case store.StatusRunning:
 			activeJobs++
 			if taskUsesHands {
 				activeClaims++
+			}
+			if isMeta {
+				inFlightOrchestrators++
+			} else {
+				inFlightWorkers++
 			}
 		}
 	}
@@ -215,7 +238,14 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 		switch task.Status {
 		case store.StatusQueued:
 			if !e.hasActiveWorker(task.TaskID) && !e.isQueued(task.TaskID) {
-				_ = e.enqueueTask(task.TaskID)
+				isMeta := e.isMetaOrchestratorTask(task)
+				inFlight := &inFlightWorkers
+				if isMeta {
+					inFlight = &inFlightOrchestrators
+				}
+				if *inFlight < e.partitionLimit(isMeta) && e.enqueueTask(task.TaskID) {
+					*inFlight++
+				}
 			}
 		case store.StatusClaimingHands:
 			if !e.hasActiveWorker(task.TaskID) {
@@ -444,6 +474,7 @@ func (e *Engine) finishRunningTask(
 	}
 	if ok {
 		e.observeTerminalMetrics(task, status, finishedAt)
+		e.triggerReconcile()
 	}
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)

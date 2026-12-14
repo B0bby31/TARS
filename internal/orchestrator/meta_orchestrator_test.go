@@ -22,9 +22,18 @@ import (
 	"github.com/b0bby31/tars/pkg/contract"
 )
 
+func pureReasoningWorkerProfile(name string) *v1alpha1.AgentProfile {
+	p := securityReviewer()
+	p.Metadata.Name = name
+	p.Spec.Hands = v1alpha1.HandsSpec{Provider: "none"}
+	p.Spec.OutputSchema = nil
+	return p
+}
+
 func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 	cfg := makeEngineTestConfig(t)
-	cfg.MaxConcurrentTasks = 1 // critical: parent must NOT starve its worker child
+	cfg.MaxConcurrentTasks = 1
+	cfg.MaxConcurrentOrchestrators = 1
 	cfg.OrchestratorURL = "http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080"
 
 	memStore := store.NewMemoryStore()
@@ -32,6 +41,7 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 
 	jobsByID := map[string]*batchv1.Job{}
 	cmsByID := map[string]*corev1.ConfigMap{}
+	secretsByID := map[string]*corev1.Secret{}
 	kube.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		j := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job).DeepCopy()
 		jobsByID[j.Labels["task-id"]] = j
@@ -42,12 +52,18 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 		cmsByID[cm.Labels["task-id"]] = cm
 		return false, nil, nil
 	})
+	kube.PrependReactor("create", "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		sec := a.(k8stesting.CreateAction).GetObject().(*corev1.Secret).DeepCopy()
+		secretsByID[sec.Labels["task-id"]] = sec
+		return false, nil, nil
+	})
 
 	hands := &mockHandsProvider{sandboxID: "worker-sb-1", readOnly: false}
 	src := &StaticProfileSource{
 		Profiles: map[string]*v1alpha1.AgentProfile{
-			"orchestrator": metaOrchestratorProfile("orchestrator", 3, "k8s-gitops", "security-reviewer"),
+			"orchestrator": metaOrchestratorProfile("orchestrator", 4, "k8s-gitops", "pure-analyst", "security-reviewer"),
 			"k8s-gitops":   workerProfile("k8s-gitops"),
+			"pure-analyst": pureReasoningWorkerProfile("pure-analyst"),
 		},
 	}
 
@@ -79,7 +95,7 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 	}
 
 	// Verify Job labels match CiliumNetworkPolicy selector (role=orchestrator, depth="0")
-	// and prompt avoids sandbox MCP instructions.
+	// and /task-secret is mounted read-only on seed-home ONLY (never on agy).
 	parentJob := jobsByID[parent.TaskID]
 	if parentJob == nil {
 		t.Fatal("missing parent Job")
@@ -87,16 +103,31 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 	if parentJob.Spec.Template.Labels["role"] != "orchestrator" || parentJob.Spec.Template.Labels["depth"] != "0" {
 		t.Fatalf("parent pod labels = %v", parentJob.Spec.Template.Labels)
 	}
+	podSpec := parentJob.Spec.Template.Spec
+	hasSeedSecret := false
+	for _, vm := range podSpec.InitContainers[0].VolumeMounts {
+		if vm.MountPath == contract.TaskSecretDir && vm.ReadOnly {
+			hasSeedSecret = true
+		}
+	}
+	if !hasSeedSecret {
+		t.Fatalf("seed-home missing read-only %s mount: %+v", contract.TaskSecretDir, podSpec.InitContainers[0].VolumeMounts)
+	}
+	for _, vm := range podSpec.Containers[0].VolumeMounts {
+		if vm.MountPath == contract.TaskSecretDir || vm.Name == "task-secret" {
+			t.Fatalf("agy container unexpectedly mounts task-secret: %+v", vm)
+		}
+	}
 	agyEnv := map[string]string{}
-	for _, ev := range parentJob.Spec.Template.Spec.Containers[0].Env {
+	for _, ev := range podSpec.Containers[0].Env {
 		agyEnv[ev.Name] = ev.Value
 	}
 	if agyEnv["TASK_PROMPT"] != "Ship feature X" {
 		t.Fatalf("TASK_PROMPT = %q, want raw prompt", agyEnv["TASK_PROMPT"])
 	}
 
-	// Verify /task-cfg mcp_config.json points at orchestrator /mcp with scoped parent token
-	// and capabilities.json enables mcp(tars/*).
+	// Verify /task-cfg ConfigMap contains NO Authorization header / token, and the
+	// token lives exclusively in the Job-owned Secret.
 	parentCM := cmsByID[parent.TaskID]
 	if parentCM == nil {
 		t.Fatal("missing parent ConfigMap")
@@ -109,8 +140,18 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 	if !ok || tarsSrv.ServerURL != cfg.OrchestratorURL+"/mcp" {
 		t.Fatalf("tars MCP server = %+v", mcpCfg)
 	}
-	if !strings.HasPrefix(tarsSrv.Headers["Authorization"], "Bearer "+parentTokenPrefix) {
-		t.Fatalf("Authorization header missing scoped parent token: %q", tarsSrv.Headers["Authorization"])
+	if _, leaked := tarsSrv.Headers["Authorization"]; leaked || len(tarsSrv.Headers) != 0 {
+		t.Fatalf("ConfigMap unexpectedly contains bearer token headers: %+v", tarsSrv.Headers)
+	}
+	parentSec := secretsByID[parent.TaskID]
+	if parentSec == nil || parentSec.Name != taskMCPTokenSecretName(parent.TaskID) {
+		t.Fatalf("missing task MCP token Secret: %+v", parentSec)
+	}
+	if !strings.HasPrefix(parentSec.StringData[contract.MCPTokenFile], parentTokenPrefix) {
+		t.Fatalf("Secret token missing prefix: %q", parentSec.StringData[contract.MCPTokenFile])
+	}
+	if len(parentSec.OwnerReferences) != 1 || parentSec.OwnerReferences[0].Name != parentJob.Name {
+		t.Fatalf("Secret missing Job ownerReference: %+v", parentSec.OwnerReferences)
 	}
 	var caps contract.Capabilities
 	if err := json.Unmarshal([]byte(parentCM.Data[contract.CapabilitiesFile]), &caps); err != nil {
@@ -120,29 +161,52 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 		t.Fatalf("capabilities allowedTools = %v", caps.AllowedTools)
 	}
 
-	// With MaxConcurrentTasks=1 and parent Running in hands-free partition, a spawned
-	// Hands worker child MUST still be admitted and reach Running immediately.
-	child, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{
+	// With MaxConcurrentTasks=1 and MaxConcurrentOrchestrators=1, while parent holds
+	// the orchestrator slot, a hands-free pure-reasoning child MUST admit immediately.
+	pureChild, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{
+		Profile: "pure-analyst",
+		Prompt:  "Analyze logs",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.processQueuedTask(ctx, pureChild.TaskID)
+	gotPure, err := memStore.GetTask(ctx, pureChild.TaskID)
+	if err != nil || gotPure.Status != store.StatusRunning {
+		t.Fatalf("hands-free child failed to run while parent holds orchestrator slot: status=%s err=%q", gotPure.Status, gotPure.ErrorMessage)
+	}
+
+	// A second worker child (Hands-backed) shares MaxConcurrentTasks=1 with pureChild,
+	// so it defers cleanly until pureChild completes, then runs.
+	handsChild, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{
 		Profile: "k8s-gitops",
 		Prompt:  "Implement part 1",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine.processQueuedTask(ctx, child.TaskID)
-
-	gotChild, err := memStore.GetTask(ctx, child.TaskID)
-	if err != nil || gotChild.Status != store.StatusRunning {
-		t.Fatalf("child failed to run concurrently while parent holds hands-free slot: status=%s err=%q", gotChild.Status, gotChild.ErrorMessage)
+	engine.processQueuedTask(ctx, handsChild.TaskID)
+	if deferred, _ := memStore.GetTask(ctx, handsChild.TaskID); deferred.Status != store.StatusQueued {
+		t.Fatalf("handsChild admitted while pureChild holds MaxConcurrentTasks=1: %s", deferred.Status)
 	}
-	childJob := jobsByID[child.TaskID]
+	_, _ = memStore.MarkTerminal(ctx, pureChild.TaskID, store.StatusSucceeded, time.Now().UTC(), "", nil, nil)
+	engine.processQueuedTask(ctx, handsChild.TaskID)
+
+	gotChild, err := memStore.GetTask(ctx, handsChild.TaskID)
+	if err != nil || gotChild.Status != store.StatusRunning {
+		t.Fatalf("handsChild failed after worker slot freed: status=%s err=%q", gotChild.Status, gotChild.ErrorMessage)
+	}
+	childJob := jobsByID[handsChild.TaskID]
 	if childJob.Spec.Template.Labels["role"] != "brain" || childJob.Spec.Template.Labels["depth"] != "1" {
 		t.Fatalf("child pod labels = %v", childJob.Spec.Template.Labels)
 	}
 
-	// Hands-free cleanup skips DeleteClaim, while worker cleanup deletes its claim.
+	// Hands-free cleanup deletes the Secret and skips DeleteClaim, while worker cleanup deletes its claim.
 	if ok := engine.cleanupTaskResources(ctx, gotParent); !ok {
 		t.Fatal("parent cleanup returned false")
+	}
+	if _, err := kube.CoreV1().Secrets(cfg.OrchestratorNamespace).Get(ctx, parentSec.Name, metav1.GetOptions{}); err == nil {
+		t.Fatalf("parent Secret %s was not deleted by cleanupTaskResources", parentSec.Name)
 	}
 	if hands.hasDeletedClaim(cfg.SandboxNamespace, "agy-hands-"+gotParent.TaskID) {
 		t.Fatal("cleanup unexpectedly called DeleteClaim for hands-free parent")
@@ -152,6 +216,76 @@ func TestMetaOrchestratorLifecycleAndConcurrencyPartitioning(t *testing.T) {
 	}
 	if !hands.hasDeletedClaim(cfg.SandboxNamespace, gotChild.HandsClaimName) {
 		t.Fatal("child cleanup did not delete Hands claim")
+	}
+}
+
+func TestQueuedParentsDoNotStarveWorkerChildren(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	cfg.MaxConcurrentTasks = 1
+	cfg.MaxConcurrentOrchestrators = 1
+
+	memStore := store.NewMemoryStore()
+	kube := fake.NewSimpleClientset()
+	hands := &mockHandsProvider{sandboxID: "sb-worker"}
+	src := &StaticProfileSource{
+		Profiles: map[string]*v1alpha1.AgentProfile{
+			"orchestrator": metaOrchestratorProfile("orchestrator", 3, "k8s-gitops", "pure-analyst"),
+			"k8s-gitops":   workerProfile("k8s-gitops"),
+			"pure-analyst": pureReasoningWorkerProfile("pure-analyst"),
+		},
+	}
+
+	var idSeq atomic.Int64
+	engine := NewEngine(cfg, memStore, kube, hands,
+		WithProfileSource(src),
+		WithTaskIDGenerator(func() (string, error) {
+			return "starve0" + string(rune('0'+idSeq.Add(1))), nil
+		}),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// P1 runs and fills MaxConcurrentOrchestrators=1; P2..P7 stay Queued (> worker pool size 2).
+	p1, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "P1", Profile: "orchestrator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, memStore, p1.TaskID, store.StatusRunning)
+
+	queuedParents := make([]string, 0, 6)
+	for i := 0; i < 6; i++ {
+		p, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "extra parent", Profile: "orchestrator"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		queuedParents = append(queuedParents, p.TaskID)
+	}
+	time.Sleep(3 * engine.pollInterval())
+
+	// P1 spawns a child task; despite 6 queued parents, workers must stay free to admit C1!
+	c1, err := engine.SpawnChildTask(ctx, p1.TaskID, SubmitTaskRequest{
+		Profile: "k8s-gitops",
+		Prompt:  "child work",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, memStore, c1.TaskID, store.StatusRunning)
+
+	for _, pid := range queuedParents {
+		got, _ := memStore.GetTask(ctx, pid)
+		if got.Status != store.StatusQueued {
+			t.Fatalf("queued parent %s status = %s, want Queued while P1 is Running", pid, got.Status)
+		}
 	}
 }
 

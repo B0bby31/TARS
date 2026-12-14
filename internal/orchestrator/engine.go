@@ -269,6 +269,9 @@ func (e *Engine) AuthorizeTaskAccess(ctx context.Context, caller *MCPCaller, tas
 	}
 	task, err := e.store.GetTask(ctx, taskID)
 	if err != nil {
+		if !caller.IsAdmin && errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrTaskForbidden, taskID)
+		}
 		return nil, err
 	}
 	if caller.IsAdmin {
@@ -765,6 +768,7 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
+	isMeta := task.Depth == 0 && spec.Orchestration != nil && spec.Orchestration.AllowSpawn
 	usesHands := spec.Hands.Provider != providerNone
 	var claimName, claimNamespace string
 	if usesHands {
@@ -772,15 +776,19 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		claimNamespace = orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace)
 	}
 
-	startedAt, ok, err := e.admitTask(parentCtx, taskID, claimName, claimNamespace, usesHands)
+	startedAt, ok, err := e.tryAdmitTask(parentCtx, taskID, claimName, claimNamespace, isMeta)
 	if err != nil {
 		if parentCtx.Err() == nil {
 			slog.Warn("failed admitting task", "task_id", taskID, "error", err)
 		}
-		// The task stays Queued; ReconcileOnce re-enqueues it once this worker exits.
+		// The task stays Queued; ReconcileOnce re-enqueues it once capacity opens.
 		return
 	}
 	if !ok {
+		slog.Debug("task deferred at admission capacity",
+			"task_id", taskID,
+			"meta_orchestrator", isMeta,
+		)
 		return
 	}
 	task.StartedAt = &startedAt
@@ -923,61 +931,45 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 	e.triggerReconcile()
 }
 
-// admitTask waits until fewer than MaxConcurrentTasks tasks of the same class
-// (Hands-backed or Hands-free) hold resources, then moves taskID from Queued to
-// ClaimingHands. Partitioning avoids parent/child deadlocks when
-// MaxConcurrentTasks == 1 and keeps Hands-claim capacity bounded independently.
-func (e *Engine) admitTask(ctx context.Context, taskID, claimName, claimNamespace string, usesHands bool) (time.Time, bool, error) {
-	ticker := time.NewTicker(e.pollInterval())
-	defer ticker.Stop()
+// tryAdmitTask atomically admits taskID into ClaimingHands when its partition
+// (meta-orchestrator parents vs. worker/child tasks) is below capacity. When at
+// capacity it returns ok=false immediately so the worker goroutine is never
+// held while waiting; ReconcileOnce re-enqueues the task when a slot opens.
+func (e *Engine) tryAdmitTask(ctx context.Context, taskID, claimName, claimNamespace string, isMeta bool) (time.Time, bool, error) {
+	e.admitMu.Lock()
+	defer e.admitMu.Unlock()
 
-	loggedWait := false
-	for {
-		e.admitMu.Lock()
-		inFlight, err := e.countInFlight(ctx, usesHands)
-		if err != nil {
-			e.admitMu.Unlock()
-			return time.Time{}, false, fmt.Errorf("count in-flight tasks: %w", err)
-		}
-		if inFlight < e.cfg.MaxConcurrentTasks {
-			startedAt := e.now().UTC()
-			ok, err := e.store.MarkClaimingHands(ctx, taskID, claimName, claimNamespace, startedAt)
-			e.admitMu.Unlock()
-			if err != nil {
-				return time.Time{}, false, fmt.Errorf("mark task ClaimingHands: %w", err)
-			}
-			return startedAt, ok, nil
-		}
-		e.admitMu.Unlock()
-
-		if !loggedWait {
-			slog.Info("task waiting for capacity",
-				"task_id", taskID,
-				"uses_hands", usesHands,
-				"in_flight", inFlight,
-				"max_concurrent_tasks", e.cfg.MaxConcurrentTasks,
-			)
-			loggedWait = true
-		}
-
-		select {
-		case <-ctx.Done():
-			return time.Time{}, false, ctx.Err()
-		case <-ticker.C:
-		}
-
-		task, err := e.store.GetTask(ctx, taskID)
-		if err != nil {
-			return time.Time{}, false, err
-		}
-		if task.Status != store.StatusQueued {
-			return time.Time{}, false, nil
-		}
+	inFlight, err := e.countInFlight(ctx, isMeta)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("count in-flight tasks: %w", err)
 	}
+	if inFlight >= e.partitionLimit(isMeta) {
+		return time.Time{}, false, nil
+	}
+	startedAt := e.now().UTC()
+	ok, err := e.store.MarkClaimingHands(ctx, taskID, claimName, claimNamespace, startedAt)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("mark task ClaimingHands: %w", err)
+	}
+	return startedAt, ok, nil
 }
 
-// countInFlight counts active tasks holding resources in the given concurrency partition.
-func (e *Engine) countInFlight(ctx context.Context, usesHands bool) (int, error) {
+func (e *Engine) partitionLimit(isMeta bool) int {
+	if isMeta {
+		if e.cfg.MaxConcurrentOrchestrators > 0 {
+			return e.cfg.MaxConcurrentOrchestrators
+		}
+		return 2
+	}
+	if e.cfg.MaxConcurrentTasks > 0 {
+		return e.cfg.MaxConcurrentTasks
+	}
+	return 1
+}
+
+// countInFlight counts active tasks holding resources in the given concurrency
+// partition (meta-orchestrator parents vs. worker/child tasks).
+func (e *Engine) countInFlight(ctx context.Context, isMeta bool) (int, error) {
 	active, err := e.store.ListActiveTasks(ctx)
 	if err != nil {
 		return 0, err
@@ -987,11 +979,19 @@ func (e *Engine) countInFlight(ctx context.Context, usesHands bool) (int, error)
 		if t.Status != store.StatusClaimingHands && t.Status != store.StatusRunning {
 			continue
 		}
-		if e.taskUsesHands(t) == usesHands {
+		if e.isMetaOrchestratorTask(t) == isMeta {
 			n++
 		}
 	}
 	return n, nil
+}
+
+func (e *Engine) isMetaOrchestratorTask(t *store.Task) bool {
+	if t.Depth != 0 {
+		return false
+	}
+	spec, err := e.taskProfile(t)
+	return err == nil && spec.Orchestration != nil && spec.Orchestration.AllowSpawn
 }
 
 func (e *Engine) taskUsesHands(t *store.Task) bool {
@@ -1028,6 +1028,7 @@ func (e *Engine) failBeforeRunning(task *store.Task, errMsg string) {
 	}
 	if ok {
 		e.observeTerminalMetrics(task, store.StatusFailed, finishedAt)
+		e.triggerReconcile()
 	}
 }
 
@@ -1078,9 +1079,20 @@ func (e *Engine) createBrainResources(
 	}
 
 	isMeta := spec.Orchestration != nil && spec.Orchestration.AllowSpawn && task.Depth == 0
+	var parentToken string
+	if isMeta {
+		var mintErr error
+		parentToken, mintErr = e.MintParentToken(task.TaskID)
+		if mintErr != nil {
+			return "", mintErr
+		}
+	}
 	brain := e.brainSettings(spec)
 	brain.SkillPacks = packs
 	brain.IsMetaOrchestrator = isMeta
+	if isMeta {
+		brain.MCPTokenSecretName = taskMCPTokenSecretName(task.TaskID)
+	}
 
 	workspaceDir := orDefault(spec.Hands.WorkspaceDir, e.cfg.SandboxWorkspaceDir)
 	instruction := task.Prompt
@@ -1092,11 +1104,7 @@ func (e *Engine) createBrainResources(
 	var mcpCfg contract.MCPConfig
 	switch {
 	case isMeta:
-		token, err := e.MintParentToken(task.TaskID)
-		if err != nil {
-			return "", err
-		}
-		mcpCfg = BuildOrchestratorMCPConfig(e.cfg.OrchestratorURL, token)
+		mcpCfg = BuildOrchestratorMCPConfig(e.cfg.OrchestratorURL)
 	case spec.Hands.Provider == providerNone:
 		mcpCfg = contract.MCPConfig{MCPServers: map[string]contract.MCPServer{}}
 	default:
@@ -1120,6 +1128,23 @@ func (e *Engine) createBrainResources(
 	)
 	if err != nil {
 		return "", fmt.Errorf("create brain job %s: %w", brainName, err)
+	}
+
+	if isMeta {
+		secretManifest := BuildTaskMCPTokenSecret(
+			brain.MCPTokenSecretName,
+			e.cfg.OrchestratorNamespace,
+			task.TaskID,
+			parentToken,
+			createdJob,
+		)
+		if _, err := e.kubeClient.CoreV1().Secrets(e.cfg.OrchestratorNamespace).Create(
+			ctx,
+			secretManifest,
+			metav1.CreateOptions{},
+		); err != nil {
+			return "", fmt.Errorf("create task mcp token secret %s: %w", brain.MCPTokenSecretName, err)
+		}
 	}
 
 	cmManifest, err := BuildTaskConfigMapForTask(
@@ -1244,9 +1269,14 @@ func formatPodStatus(pod *corev1.Pod) string {
 	return strings.Join(parts, " | ")
 }
 
+func taskMCPTokenSecretName(taskID string) string {
+	return "task-mcp-token-" + taskID
+}
+
 func (e *Engine) cleanupBrainResources(ctx context.Context, taskID string) bool {
 	brainName := "agy-brain-" + taskID
 	cmName := "task-cfg-" + taskID
+	secretName := taskMCPTokenSecretName(taskID)
 	propagation := metav1.DeletePropagationBackground
 	allClean := true
 
@@ -1265,6 +1295,15 @@ func (e *Engine) cleanupBrainResources(ctx context.Context, taskID string) bool 
 		metav1.DeleteOptions{},
 	); err != nil && !apierrors.IsNotFound(err) {
 		slog.Warn("failed deleting ConfigMap", "task_id", taskID, "configmap", cmName, "error", err)
+		allClean = false
+	}
+
+	if err := e.kubeClient.CoreV1().Secrets(e.cfg.OrchestratorNamespace).Delete(
+		ctx,
+		secretName,
+		metav1.DeleteOptions{},
+	); err != nil && !apierrors.IsNotFound(err) {
+		slog.Warn("failed deleting task MCP Secret", "task_id", taskID, "secret", secretName, "error", err)
 		allClean = false
 	}
 

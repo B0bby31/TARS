@@ -48,18 +48,55 @@ func BuildMCPConfig(
 }
 
 // BuildOrchestratorMCPConfig builds the MCP client configuration connecting a
-// Meta-Orchestrator Brain Job to tars-orchestrator's /mcp endpoint with a scoped Bearer token.
-func BuildOrchestratorMCPConfig(orchestratorURL, bearerToken string) contract.MCPConfig {
+// Meta-Orchestrator Brain Job to tars-orchestrator's /mcp endpoint. The scoped
+// Bearer token is delivered separately via an ephemeral Job-owned Secret so it
+// is never stored in plaintext inside the ConfigMap.
+func BuildOrchestratorMCPConfig(orchestratorURL string) contract.MCPConfig {
 	return contract.MCPConfig{
 		MCPServers: map[string]contract.MCPServer{
 			"tars": {
 				ServerURL: strings.TrimRight(orchestratorURL, "/") + "/mcp",
-				Headers: map[string]string{
-					"Authorization": "Bearer " + bearerToken,
-				},
 			},
 		},
 	}
+}
+
+// BuildTaskMCPTokenSecret builds an ephemeral Secret holding a parent task's
+// scoped MCP Bearer token, owned by the Brain batch/v1 Job for GC.
+func BuildTaskMCPTokenSecret(
+	secretName string,
+	namespace string,
+	taskID string,
+	token string,
+	ownerJob *batchv1.Job,
+) *corev1.Secret {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      secretName,
+			Namespace: namespace,
+			Labels: map[string]string{
+				"task-id":                      taskID,
+				"app.kubernetes.io/managed-by": ManagedByLabel,
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		StringData: map[string]string{
+			contract.MCPTokenFile: token,
+		},
+	}
+	if ownerJob != nil {
+		secret.OwnerReferences = []metav1.OwnerReference{
+			{
+				APIVersion:         "batch/v1",
+				Kind:               "Job",
+				Name:               ownerJob.Name,
+				UID:                ownerJob.UID,
+				Controller:         ptr(true),
+				BlockOwnerDeletion: ptr(true),
+			},
+		}
+	}
+	return secret
 }
 
 // BuildTaskInstruction builds the task prompt passed to the Brain Job agent.
@@ -218,6 +255,9 @@ type BrainSettings struct {
 	// SkillPacks are mounted read-only under /skill-packs/<name> on the seed-home
 	// initContainer ONLY so the Brain container only receives declared skills.
 	SkillPacks []SkillPackMount
+	// MCPTokenSecretName holds the task-scoped Bearer token mounted read-only at
+	// /task-secret on seed-home only so seed-home injects it into ~/.gemini/config/mcp_config.json.
+	MCPTokenSecretName string
 	// IsMetaOrchestrator selects orchestrator network/pod labels (role=orchestrator, depth=0).
 	IsMetaOrchestrator bool
 }
@@ -323,6 +363,17 @@ func BuildBrainJobWithSettings(
 			LocalObjectReference: corev1.LocalObjectReference{Name: cmName},
 		}},
 	})
+	if brain.MCPTokenSecretName != "" {
+		seedMounts = append(seedMounts, corev1.VolumeMount{
+			Name:      "task-secret",
+			MountPath: contract.TaskSecretDir,
+			ReadOnly:  true,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name:         "task-secret",
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: brain.MCPTokenSecretName}},
+		})
+	}
 	if len(brain.SkillPacks) > 0 {
 		packs := append([]SkillPackMount(nil), brain.SkillPacks...)
 		sort.Slice(packs, func(i, j int) bool { return packs[i].Name < packs[j].Name })

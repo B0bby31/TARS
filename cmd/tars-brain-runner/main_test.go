@@ -271,13 +271,13 @@ func TestBuildAgyArgsRejectsEmptyPrompt(t *testing.T) {
 func TestPackOAuthTarGzAndRoundTrip(t *testing.T) {
 	homeDir := t.TempDir()
 	files := map[string]string{
-		".gemini/oauth_creds.json":               `{"refresh":"tok"}`,
-		".config/antigravity/state.json":         `{"user":"ok"}`,
-		".gemini/config/mcp_config.json":         `{"should":"skip"}`,
-		".gemini/GEMINI.md":                      "should skip",
-		".gemini/antigravity-cli/settings.json":  `{"should":"skip"}`,
-		".gemini/antigravity-cli/mcp/tool.json":  `{"should":"skip"}`,
-		".gemini/antigravity-cli/cli.log":        "log line",
+		".gemini/oauth_creds.json":              `{"refresh":"tok"}`,
+		".config/antigravity/state.json":        `{"user":"ok"}`,
+		".gemini/config/mcp_config.json":        `{"should":"skip"}`,
+		".gemini/GEMINI.md":                     "should skip",
+		".gemini/antigravity-cli/settings.json": `{"should":"skip"}`,
+		".gemini/antigravity-cli/mcp/tool.json": `{"should":"skip"}`,
+		".gemini/antigravity-cli/cli.log":       "log line",
 	}
 	for rel, content := range files {
 		full := filepath.Join(homeDir, rel)

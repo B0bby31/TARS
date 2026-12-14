@@ -34,6 +34,7 @@ type Config struct {
 	DatabaseURL                string
 	APIToken                   string
 	MaxConcurrentTasks         int
+	MaxConcurrentOrchestrators int
 	LogRetentionDays           int
 }
 
@@ -69,6 +70,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		DatabaseURL:                strings.TrimSpace(getenv("DATABASE_URL")),
 		APIToken:                   strings.TrimSpace(getenv("TARS_API_TOKEN")),
 		MaxConcurrentTasks:         4,
+		MaxConcurrentOrchestrators: 2,
 		LogRetentionDays:           30,
 	}
 	cfg.OrchestratorURL = strings.TrimRight(
@@ -103,6 +105,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.MaxConcurrentTasks, err = parseIntRange(getenv, "MAX_CONCURRENT_TASKS", cfg.MaxConcurrentTasks, 1, 100); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxConcurrentOrchestrators, err = parseIntRange(getenv, "MAX_CONCURRENT_ORCHESTRATORS", cfg.MaxConcurrentOrchestrators, 1, 50); err != nil {
 		return Config{}, err
 	}
 	if cfg.LogRetentionDays, err = parseIntRange(getenv, "LOG_RETENTION_DAYS", cfg.LogRetentionDays, 1, 3650); err != nil {

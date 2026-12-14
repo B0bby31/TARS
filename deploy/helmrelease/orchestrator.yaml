@@ -39,6 +39,7 @@ spec:
               BRAIN_IMAGE: ghcr.io/b0bby31/tars/agy-brain:latest
               OAUTH_SECRET_NAME: agy-oauth-bundle
               MAX_CONCURRENT_TASKS: "4"
+              MAX_CONCURRENT_ORCHESTRATORS: "2"
               LOG_RETENTION_DAYS: "30"
             envFrom:
               - secretRef:
@@ -92,6 +93,9 @@ spec:
               verbs: ["update"]
             - apiGroups: [""]
               resources: ["configmaps"]
+              verbs: ["create", "get", "delete"]
+            - apiGroups: [""]
+              resources: ["secrets"]
               verbs: ["create", "get", "delete"]
             - apiGroups: [""]
               resources: ["pods", "pods/log"]

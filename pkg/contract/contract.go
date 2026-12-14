@@ -27,6 +27,10 @@ const (
 	OutputSchemaFile = "output_schema.json"
 	// SkillPacksDir is the read-only mount root for SkillPack volumes.
 	SkillPacksDir = "/skill-packs"
+	// TaskSecretDir is the read-only Secret mount containing ephemeral per-task MCP credentials.
+	TaskSecretDir = "/task-secret"
+	// MCPTokenFile is the filename holding the task-scoped Bearer token inside TaskSecretDir.
+	MCPTokenFile = "token"
 )
 
 // Capabilities specifies harness-neutral tool restrictions for a Brain run.

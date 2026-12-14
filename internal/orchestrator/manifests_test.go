@@ -161,9 +161,9 @@ func TestBuildBrainJobBatchV1AndRestrictedPSS(t *testing.T) {
 
 	podTmpl := job.Spec.Template
 	wantLabels := map[string]string{
-		"task-id":                    "1234abcd",
-		"role":                       "brain",
-		"depth":                      "1",
+		"task-id":                      "1234abcd",
+		"role":                         "brain",
+		"depth":                        "1",
 		"app.kubernetes.io/managed-by": ManagedByLabel,
 	}
 	if !reflect.DeepEqual(podTmpl.Labels, wantLabels) {

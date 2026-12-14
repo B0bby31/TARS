@@ -97,19 +97,19 @@ func (s *StaticProfileSource) HasSynced() bool { return true }
 
 // ProfileInfo is the GET /v1/profiles representation of a profile.
 type ProfileInfo struct {
-	Name         string                 `json:"name"`
-	Description  string                 `json:"description,omitempty"`
-	Source       string                 `json:"source"`
-	Harness      string                 `json:"harness"`
-	Image        string                 `json:"image"`
-	Skills       []v1alpha1.SkillRef    `json:"skills,omitempty"`
-	PolicyFrom   *v1alpha1.PolicyFromRef `json:"policy_from,omitempty"`
-	Hands         ProfileHandsInfo           `json:"hands"`
+	Name          string                      `json:"name"`
+	Description   string                      `json:"description,omitempty"`
+	Source        string                      `json:"source"`
+	Harness       string                      `json:"harness"`
+	Image         string                      `json:"image"`
+	Skills        []v1alpha1.SkillRef         `json:"skills,omitempty"`
+	PolicyFrom    *v1alpha1.PolicyFromRef     `json:"policy_from,omitempty"`
+	Hands         ProfileHandsInfo            `json:"hands"`
 	Orchestration *v1alpha1.OrchestrationSpec `json:"orchestration,omitempty"`
-	OutputSchema  json.RawMessage            `json:"output_schema,omitempty"`
-	Runnable     bool                   `json:"runnable"`
-	Problems     []string               `json:"problems,omitempty"`
-	Warnings     []string               `json:"warnings,omitempty"`
+	OutputSchema  json.RawMessage             `json:"output_schema,omitempty"`
+	Runnable      bool                        `json:"runnable"`
+	Problems      []string                    `json:"problems,omitempty"`
+	Warnings      []string                    `json:"warnings,omitempty"`
 }
 
 // ProfileHandsInfo summarizes a profile's Hands configuration.
@@ -300,18 +300,17 @@ func (e *Engine) profileProblems(p *v1alpha1.AgentProfile) []string {
 			problems = append(problems, "orchestration.allowedChildProfiles must list at least one child profile when allowSpawn is true")
 		}
 		for _, child := range spec.Orchestration.AllowedChildProfiles {
-			trimmed := strings.TrimSpace(child)
-			if trimmed == "" || len(trimmed) > 253 || !profileNameRE.MatchString(trimmed) {
-				problems = append(problems, fmt.Sprintf("orchestration.allowedChildProfiles entry %q must be a valid Kubernetes object name", child))
+			if child == "" || child != strings.TrimSpace(child) || len(child) > 253 || !profileNameRE.MatchString(child) {
+				problems = append(problems, fmt.Sprintf("orchestration.allowedChildProfiles entry %q must be a valid Kubernetes object name without whitespace", child))
 				continue
 			}
-			if trimmed == p.Metadata.Name {
+			if child == p.Metadata.Name {
 				problems = append(problems, "orchestration.allowedChildProfiles must not include self")
 				continue
 			}
 			if e.profiles != nil {
-				if cp, ok := e.profiles.GetProfile(trimmed); ok && cp.Spec.Orchestration != nil && cp.Spec.Orchestration.AllowSpawn {
-					problems = append(problems, fmt.Sprintf("allowed child profile %q cannot enable allowSpawn (max depth is 1)", trimmed))
+				if cp, ok := e.profiles.GetProfile(child); ok && cp.Spec.Orchestration != nil && cp.Spec.Orchestration.AllowSpawn {
+					problems = append(problems, fmt.Sprintf("allowed child profile %q cannot enable allowSpawn (max depth is 1)", child))
 				}
 			}
 		}
@@ -402,12 +401,11 @@ func (e *Engine) profileWarnings(p *v1alpha1.AgentProfile) []string {
 	}
 	if p.Spec.Orchestration != nil && p.Spec.Orchestration.AllowSpawn && e.profiles != nil {
 		for _, child := range p.Spec.Orchestration.AllowedChildProfiles {
-			trimmed := strings.TrimSpace(child)
-			if trimmed == "" || trimmed == DefaultProfileName {
+			if child == "" || child != strings.TrimSpace(child) || child == DefaultProfileName {
 				continue
 			}
-			if _, ok := e.profiles.GetProfile(trimmed); !ok {
-				warnings = append(warnings, fmt.Sprintf("allowed child profile %q not found", trimmed))
+			if _, ok := e.profiles.GetProfile(child); !ok {
+				warnings = append(warnings, fmt.Sprintf("allowed child profile %q not found", child))
 			}
 		}
 	}
@@ -457,9 +455,9 @@ func (e *Engine) ListProfiles() []ProfileInfo {
 			},
 			Orchestration: p.Spec.Orchestration,
 			OutputSchema:  p.Spec.OutputSchema,
-			Runnable:     len(problems) == 0,
-			Problems:     problems,
-			Warnings:     e.profileWarnings(p),
+			Runnable:      len(problems) == 0,
+			Problems:      problems,
+			Warnings:      e.profileWarnings(p),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

@@ -122,6 +122,13 @@ func TestResolveProfileForSubmit(t *testing.T) {
 					AllowedChildProfiles: []string{"spawner-ok"},
 				}
 			}),
+			"spawner-untrimmed-child": bad(func(p *v1alpha1.AgentProfile) {
+				p.Spec.Hands = v1alpha1.HandsSpec{Provider: "none"}
+				p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{
+					AllowSpawn:           true,
+					AllowedChildProfiles: []string{" security-reviewer"},
+				}
+			}),
 			"policy-from-missing": bad(func(p *v1alpha1.AgentProfile) {
 				p.Spec.Policy = ""
 				p.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "missing-policies", Path: "p.md"}
@@ -155,7 +162,7 @@ func TestResolveProfileForSubmit(t *testing.T) {
 	if _, _, _, err := e.resolveProfileForSubmit("nope"); !errors.Is(err, ErrProfileNotFound) {
 		t.Errorf("unknown profile: %v", err)
 	}
-	for _, name := range []string{"spawner-with-hands", "spawner-no-children", "spawner-self-child", "spawner-nested", "policy-from-missing", "claude", "bad-schema", "no-prompt", "empty-tool", "no-warm-pool"} {
+	for _, name := range []string{"spawner-with-hands", "spawner-no-children", "spawner-self-child", "spawner-nested", "spawner-untrimmed-child", "policy-from-missing", "claude", "bad-schema", "no-prompt", "empty-tool", "no-warm-pool"} {
 		if _, _, _, err := e.resolveProfileForSubmit(name); !errors.Is(err, ErrProfileNotRunnable) {
 			t.Errorf("%s: want ErrProfileNotRunnable, got %v", name, err)
 		}
