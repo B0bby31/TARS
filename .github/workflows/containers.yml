@@ -14,6 +14,10 @@ on:
 env:
   REGISTRY: ghcr.io
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Go Vet & Test
@@ -26,7 +30,17 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Cache Go modules and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
 
       - name: Run go vet
         run: go vet ./...
@@ -49,15 +63,19 @@ jobs:
         include:
           - name: tars-orchestrator
             dockerfile: build/orchestrator.Dockerfile
+            needs_qemu: false
           - name: agy-brain
             dockerfile: build/agy-brain.Dockerfile
+            needs_qemu: false
           - name: tars-hands
             dockerfile: build/tars-hands.Dockerfile
+            needs_qemu: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up QEMU
+        if: matrix.needs_qemu && github.event_name != 'pull_request'
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx

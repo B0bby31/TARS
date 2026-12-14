@@ -2,17 +2,21 @@
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
 
-ARG TARGETARCH
-
 WORKDIR /src
 COPY go.mod go.su[m] ./
+RUN go mod download
+
 COPY cmd/tars-orchestrator/ ./cmd/tars-orchestrator/
 COPY pkg/ ./pkg/
-COPY internal/ ./internal/
+COPY internal/orchestrator/ ./internal/orchestrator/
+COPY internal/store/ ./internal/store/
+COPY internal/mcpserver/ ./internal/mcpserver/
 
-RUN go test -v ./cmd/tars-orchestrator/... ./pkg/... ./internal/... \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
-       go build -trimpath -ldflags="-s -w" -o /out/tars-orchestrator ./cmd/tars-orchestrator
+ARG TARGETARCH
+
+RUN --mount=type=cache,id=go-build-orchestrator-${TARGETARCH},target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/tars-orchestrator ./cmd/tars-orchestrator
 
 COPY skills/local/policies/default.md /out/app/policies/default.md
 RUN chmod 0755 /out/app /out/app/policies \

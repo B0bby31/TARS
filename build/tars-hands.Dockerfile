@@ -2,24 +2,22 @@
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS go-builder
 
-ARG TARGETARCH
-
 WORKDIR /src
 COPY go.mod go.su[m] ./
-COPY cmd/tars-hands/ ./cmd/tars-hands/
-COPY pkg/ ./pkg/
-COPY internal/ ./internal/
+RUN go mod download
 
-RUN go test -v ./cmd/tars-hands/... ./internal/hands/... ./internal/mcpserver/... \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
-       go build -trimpath -ldflags="-s -w" -o /out/tars-hands ./cmd/tars-hands
+COPY cmd/tars-hands/ ./cmd/tars-hands/
+COPY internal/hands/ ./internal/hands/
+COPY internal/mcpserver/ ./internal/mcpserver/
+
+ARG TARGETARCH
+
+RUN --mount=type=cache,id=go-build-hands-${TARGETARCH},target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/tars-hands ./cmd/tars-hands
 
 
 FROM --platform=$BUILDPLATFORM debian:trixie-slim AS cli-fetcher
-
-ARG TARGETARCH
-ARG KUBECTL_VERSION="v1.32.3"
-ARG HELM_VERSION="v3.17.2"
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -28,6 +26,10 @@ RUN apt-get update \
         ca-certificates \
         curl \
     && rm -rf /var/lib/apt/lists/*
+
+ARG TARGETARCH
+ARG KUBECTL_VERSION="v1.32.3"
+ARG HELM_VERSION="v3.17.2"
 
 RUN set -eu; \
     case "${TARGETARCH}" in \
