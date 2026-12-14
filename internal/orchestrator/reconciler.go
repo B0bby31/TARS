@@ -24,7 +24,8 @@ func (e *Engine) Start(ctx context.Context) {
 	e.recoverOnStartup(ctx)
 
 	var wg sync.WaitGroup
-	for i := 0; i < e.cfg.MaxConcurrentTasks; i++ {
+	workers := max(e.cfg.MaxConcurrentTasks*2, 4)
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -178,12 +179,17 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 	var activeJobs, activeClaims int
 	for _, task := range active {
 		activeIDs[task.TaskID] = true
+		taskUsesHands := e.taskUsesHands(task)
 		switch task.Status {
 		case store.StatusClaimingHands:
-			activeClaims++
+			if taskUsesHands {
+				activeClaims++
+			}
 		case store.StatusRunning:
 			activeJobs++
-			activeClaims++
+			if taskUsesHands {
+				activeClaims++
+			}
 		}
 	}
 	e.metrics.ActiveBrainJobs.Set(float64(activeJobs))
@@ -192,6 +198,19 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 	for _, task := range active {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if task.ParentTaskID != nil {
+			if parent, pErr := e.store.GetTask(ctx, *task.ParentTaskID); pErr == nil &&
+				(parent.Status == store.StatusCancelled || parent.Status == store.StatusTimedOut || parent.Status == store.StatusFailed) {
+				if _, cErr := e.cancelTaskWithReason(ctx, task.TaskID, "parent task "+string(parent.Status)); cErr != nil {
+					slog.Warn("failed cascade-cancelling orphaned child task",
+						"parent_task_id", parent.TaskID,
+						"child_task_id", task.TaskID,
+						"error", cErr,
+					)
+				}
+				continue
+			}
 		}
 		switch task.Status {
 		case store.StatusQueued:
@@ -256,13 +275,27 @@ func (e *Engine) sweepTerminalJobs(ctx context.Context, activeIDs map[string]boo
 }
 
 func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) error {
+	termStatus, err := e.reconcileRunningTaskLocked(ctx, task)
+	if err != nil {
+		return err
+	}
+	if termStatus == store.StatusTimedOut || termStatus == store.StatusFailed || termStatus == store.StatusCancelled {
+		spawnLock := e.parentSpawnLock(task.TaskID)
+		spawnLock.Lock()
+		spawnLock.Unlock()
+		e.cascadeCancelChildren(ctx, task.TaskID, "parent task "+string(termStatus))
+	}
+	return nil
+}
+
+func (e *Engine) reconcileRunningTaskLocked(ctx context.Context, task *store.Task) (store.TaskStatus, error) {
 	lock := e.taskLock(task.TaskID)
 	lock.Lock()
 	defer lock.Unlock()
 
 	latest, err := e.store.GetTask(ctx, task.TaskID)
 	if err != nil || latest.Status != store.StatusRunning {
-		return err
+		return "", err
 	}
 
 	jobName := latest.BrainJobName
@@ -272,15 +305,15 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 
 	job, jobErr := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Get(ctx, jobName, metav1.GetOptions{})
 	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
-		return fmt.Errorf("get brain job %s: %w", jobName, jobErr)
+		return "", fmt.Errorf("get brain job %s: %w", jobName, jobErr)
 	}
 	jobMissing := apierrors.IsNotFound(jobErr)
 
 	pods, podsErr := e.kubeClient.CoreV1().Pods(e.cfg.OrchestratorNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("task-id=%s,role=brain", latest.TaskID),
+		LabelSelector: fmt.Sprintf("task-id=%s,role in (brain,orchestrator)", latest.TaskID),
 	})
 	if podsErr != nil {
-		return fmt.Errorf("list brain pods for %s: %w", latest.TaskID, podsErr)
+		return "", fmt.Errorf("list brain pods for %s: %w", latest.TaskID, podsErr)
 	}
 
 	if len(pods.Items) > 0 {
@@ -304,51 +337,44 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 					errMsg = "brain pod failed"
 				}
 			}
-			e.finishRunningTask(ctx, latest, termStatus, errMsg, &logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, termStatus, errMsg, &logs), nil
 		}
 	}
 
 	if !jobMissing && job != nil {
 		if jobHasDeadlineExceeded(job) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
-			e.finishRunningTask(ctx, latest, store.StatusTimedOut, "brain job exceeded activeDeadlineSeconds", logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, store.StatusTimedOut, "brain job exceeded activeDeadlineSeconds", logs), nil
 		}
 		if jobHasCondition(job, batchv1.JobFailed) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
 			if e.taskDeadlinePassed(latest) {
-				e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs)
-				return nil
+				return e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs), nil
 			}
-			e.finishRunningTask(ctx, latest, store.StatusFailed, "brain job failed", logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, store.StatusFailed, "brain job failed", logs), nil
 		}
 		if jobHasCondition(job, batchv1.JobComplete) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
-			e.finishRunningTask(ctx, latest, store.StatusSucceeded, "", logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, store.StatusSucceeded, "", logs), nil
 		}
 	}
 
 	if jobMissing && len(pods.Items) == 0 {
-		e.finishRunningTask(
+		return e.finishRunningTask(
 			ctx,
 			latest,
 			store.StatusFailed,
 			"brain job missing before logs could be archived (deleted externally or expired by TTL)",
 			nil,
-		)
-		return nil
+		), nil
 	}
 
 	if e.taskDeadlinePassed(latest) {
 		logs := e.bestEffortPodLogs(ctx, pods.Items)
-		e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs)
-		return nil
+		return e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs), nil
 	}
 
-	return nil
+	return "", nil
 }
 
 // taskDeadlinePassed reports whether the task has exceeded timeout_seconds,
@@ -384,7 +410,7 @@ func (e *Engine) finishRunningTask(
 	status store.TaskStatus,
 	errMsg string,
 	logs *string,
-) {
+) store.TaskStatus {
 	var cleanLogs *string
 	var resultJSON []byte
 	if logs != nil {
@@ -414,7 +440,7 @@ func (e *Engine) finishRunningTask(
 	if err != nil {
 		e.metrics.ReconcilerErrorsTotal.Inc()
 		slog.Warn("failed persisting terminal task status", "task_id", task.TaskID, "status", status, "error", err)
-		return
+		return ""
 	}
 	if ok {
 		e.observeTerminalMetrics(task, status, finishedAt)
@@ -425,6 +451,10 @@ func (e *Engine) finishRunningTask(
 	if !e.cleanupTaskResources(cleanupCtx, task) {
 		e.addPendingCleanup(task)
 	}
+	if ok {
+		return status
+	}
+	return ""
 }
 
 func jobHasCondition(job *batchv1.Job, condType batchv1.JobConditionType) bool {

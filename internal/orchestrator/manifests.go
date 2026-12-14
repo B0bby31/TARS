@@ -47,6 +47,21 @@ func BuildMCPConfig(
 	}
 }
 
+// BuildOrchestratorMCPConfig builds the MCP client configuration connecting a
+// Meta-Orchestrator Brain Job to tars-orchestrator's /mcp endpoint with a scoped Bearer token.
+func BuildOrchestratorMCPConfig(orchestratorURL, bearerToken string) contract.MCPConfig {
+	return contract.MCPConfig{
+		MCPServers: map[string]contract.MCPServer{
+			"tars": {
+				ServerURL: strings.TrimRight(orchestratorURL, "/") + "/mcp",
+				Headers: map[string]string{
+					"Authorization": "Bearer " + bearerToken,
+				},
+			},
+		},
+	}
+}
+
 // BuildTaskInstruction builds the task prompt passed to the Brain Job agent.
 func BuildTaskInstruction(prompt, branchPrefix, taskID, workspaceDir string) string {
 	if strings.TrimSpace(workspaceDir) == "" {
@@ -203,6 +218,8 @@ type BrainSettings struct {
 	// SkillPacks are mounted read-only under /skill-packs/<name> on the seed-home
 	// initContainer ONLY so the Brain container only receives declared skills.
 	SkillPacks []SkillPackMount
+	// IsMetaOrchestrator selects orchestrator network/pod labels (role=orchestrator, depth=0).
+	IsMetaOrchestrator bool
 }
 
 // DefaultBrainSettings returns the Brain settings from orchestrator config.
@@ -242,10 +259,16 @@ func BuildBrainJobWithSettings(
 	ttlSecondsAfterFinished := int32(max(cfg.BrainJobTTLSeconds, cfg.SafetyTTLBufferSeconds, 60))
 	backoffLimit := int32(0)
 
+	roleLabel := "brain"
+	depthLabel := "1"
+	if brain.IsMetaOrchestrator {
+		roleLabel = "orchestrator"
+		depthLabel = "0"
+	}
 	labels := map[string]string{
 		"task-id":                      taskID,
-		"role":                         "brain",
-		"depth":                        "1",
+		"role":                         roleLabel,
+		"depth":                        depthLabel,
 		"app.kubernetes.io/managed-by": ManagedByLabel,
 	}
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
+	"github.com/b0bby31/tars/pkg/contract"
 )
 
 const (
@@ -30,8 +32,26 @@ const (
 	taskLockStripes = 256
 )
 
-// ErrTaskTimeout indicates a Brain job exceeded its execution timeout.
-var ErrTaskTimeout = errors.New("brain job timed out")
+var (
+	// ErrTaskTimeout indicates a Brain job exceeded its execution timeout.
+	ErrTaskTimeout = errors.New("brain job timed out")
+	// ErrTaskForbidden indicates an authenticated /mcp caller tried to inspect
+	// or cancel a task outside its parent scope.
+	ErrTaskForbidden = errors.New("caller is not authorized to access task")
+)
+
+// TaskTreeNode represents a task and its spawned descendant tasks.
+type TaskTreeNode struct {
+	Task     *store.Task     `json:"task"`
+	Children []*TaskTreeNode `json:"children"`
+}
+
+// WaitForTasksResult describes the outcome of WaitForTasks.
+type WaitForTasksResult struct {
+	Completed bool          `json:"completed"`
+	TimedOut  bool          `json:"timed_out"`
+	Tasks     []*store.Task `json:"tasks"`
+}
 
 // SubmitTaskRequest describes a task submitted to the async engine.
 type SubmitTaskRequest struct {
@@ -126,7 +146,8 @@ type Engine struct {
 	streamStopCh   chan struct{}
 	streamStopOnce sync.Once
 
-	taskLocks [taskLockStripes]sync.Mutex
+	taskLocks  [taskLockStripes]sync.Mutex
+	spawnLocks [taskLockStripes]sync.Mutex
 
 	// admitMu serializes the in-flight count and the Queued -> ClaimingHands
 	// transition across workers (see admitTask).
@@ -197,6 +218,66 @@ func (e *Engine) taskLock(taskID string) *sync.Mutex {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(taskID))
 	return &e.taskLocks[h.Sum32()%taskLockStripes]
+}
+
+func (e *Engine) parentSpawnLock(parentTaskID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(parentTaskID))
+	return &e.spawnLocks[h.Sum32()%taskLockStripes]
+}
+
+// MintParentToken mints a per-parent HMAC Bearer token scoped to parentTaskID.
+func (e *Engine) MintParentToken(parentTaskID string) (string, error) {
+	return mintParentToken(e.cfg.APIToken, parentTaskID)
+}
+
+// VerifyParentToken validates a scoped parent MCP token against both its HMAC
+// signature and current parent task liveness/eligibility in TaskStore.
+func (e *Engine) VerifyParentToken(ctx context.Context, token string) (*MCPCaller, error) {
+	parentTaskID, ok := parseAndVerifyParentToken(e.cfg.APIToken, token)
+	if !ok {
+		return nil, errors.New("invalid parent token")
+	}
+	parentTask, err := e.store.GetTask(ctx, parentTaskID)
+	if err != nil {
+		return nil, fmt.Errorf("load parent task %s: %w", parentTaskID, err)
+	}
+	if parentTask.Status.IsTerminal() {
+		return nil, ErrParentNotActive
+	}
+	if parentTask.Depth != 0 {
+		return nil, ErrMaxDepthExceeded
+	}
+	parentSpec, err := e.taskProfile(parentTask)
+	if err != nil {
+		return nil, fmt.Errorf("load parent profile %q: %w", parentTask.Profile, err)
+	}
+	if parentSpec.Orchestration == nil || !parentSpec.Orchestration.AllowSpawn {
+		return nil, errors.New("parent profile does not permit spawning")
+	}
+	return &MCPCaller{
+		IsAdmin:      false,
+		ParentTaskID: parentTaskID,
+		ParentSpec:   parentSpec,
+	}, nil
+}
+
+// AuthorizeTaskAccess verifies that caller is permitted to read or cancel taskID.
+func (e *Engine) AuthorizeTaskAccess(ctx context.Context, caller *MCPCaller, taskID string) (*store.Task, error) {
+	if caller == nil {
+		return nil, ErrTaskForbidden
+	}
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if caller.IsAdmin {
+		return task, nil
+	}
+	if task.ParentTaskID == nil || *task.ParentTaskID != caller.ParentTaskID {
+		return nil, fmt.Errorf("%w: %s", ErrTaskForbidden, taskID)
+	}
+	return task, nil
 }
 
 func (e *Engine) enqueueTask(taskID string) bool {
@@ -349,14 +430,211 @@ func (e *Engine) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.
 	return task, nil
 }
 
+// SpawnChildTask enqueues a child task under parentTaskID while enforcing
+// recursion depth <= 1, allowedChildProfiles, and maxChildren guardrails.
+func (e *Engine) SpawnChildTask(ctx context.Context, parentTaskID string, req SubmitTaskRequest) (*store.Task, error) {
+	spawnLock := e.parentSpawnLock(parentTaskID)
+	spawnLock.Lock()
+	defer spawnLock.Unlock()
+
+	parentTask, err := e.store.GetTask(ctx, parentTaskID)
+	if err != nil {
+		return nil, err
+	}
+	if parentTask.Status.IsTerminal() {
+		return nil, ErrParentNotActive
+	}
+	if parentTask.Depth != 0 {
+		return nil, ErrMaxDepthExceeded
+	}
+	parentSpec, err := e.taskProfile(parentTask)
+	if err != nil {
+		return nil, fmt.Errorf("resolve parent profile %q: %w", parentTask.Profile, err)
+	}
+	if parentSpec.Orchestration == nil || !parentSpec.Orchestration.AllowSpawn {
+		return nil, ErrChildProfileNotAllowed
+	}
+
+	childProfile := strings.TrimSpace(req.Profile)
+	if childProfile == "" {
+		childProfile = DefaultProfileName
+	}
+	if !slices.Contains(parentSpec.Orchestration.AllowedChildProfiles, childProfile) {
+		return nil, fmt.Errorf("%w: %q", ErrChildProfileNotAllowed, childProfile)
+	}
+
+	if cp, _, err := e.lookupProfile(childProfile); err == nil {
+		if cp.Spec.Orchestration != nil && cp.Spec.Orchestration.AllowSpawn {
+			return nil, fmt.Errorf("%w: profile %q enables allowSpawn", ErrMaxDepthExceeded, childProfile)
+		}
+	}
+
+	maxChildren := parentSpec.Orchestration.MaxChildren
+	if maxChildren <= 0 {
+		maxChildren = defaultMaxChildren
+	}
+	existing, err := e.store.ListChildTasks(ctx, parentTaskID)
+	if err != nil {
+		return nil, fmt.Errorf("list child tasks for %s: %w", parentTaskID, err)
+	}
+	if len(existing) >= maxChildren {
+		return nil, fmt.Errorf("%w (%d)", ErrMaxChildrenExceeded, maxChildren)
+	}
+
+	parentIDCopy := parentTaskID
+	req.Profile = childProfile
+	req.ParentTaskID = &parentIDCopy
+	req.Depth = parentTask.Depth + 1
+
+	child, err := e.SubmitTask(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	e.metrics.ChildTasksSpawnedTotal.WithLabelValues(
+		metricProfileLabel(parentTask.Profile),
+		metricProfileLabel(child.Profile),
+	).Inc()
+	slog.Info("spawned child task",
+		"task_id", child.TaskID,
+		"parent_task_id", parentTaskID,
+		"profile", child.Profile,
+		"depth", child.Depth,
+	)
+	return child, nil
+}
+
 // GetTask fetches a task by ID.
 func (e *Engine) GetTask(ctx context.Context, taskID string) (*store.Task, error) {
 	return e.store.GetTask(ctx, taskID)
 }
 
+// GetTaskTree returns taskID and its recursive tree of spawned child tasks.
+func (e *Engine) GetTaskTree(ctx context.Context, taskID string) (*TaskTreeNode, error) {
+	rootTask, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	visited := map[string]bool{taskID: true}
+	return e.buildTaskTreeNode(ctx, rootTask, 0, visited)
+}
+
+func (e *Engine) buildTaskTreeNode(ctx context.Context, task *store.Task, depth int, visited map[string]bool) (*TaskTreeNode, error) {
+	node := &TaskTreeNode{
+		Task:     task,
+		Children: []*TaskTreeNode{},
+	}
+	if depth >= 8 {
+		return node, nil
+	}
+	children, err := e.store.ListChildTasks(ctx, task.TaskID)
+	if err != nil {
+		return nil, fmt.Errorf("list child tasks for %s: %w", task.TaskID, err)
+	}
+	for _, child := range children {
+		if visited[child.TaskID] {
+			continue
+		}
+		visited[child.TaskID] = true
+		childNode, err := e.buildTaskTreeNode(ctx, child, depth+1, visited)
+		if err != nil {
+			return nil, err
+		}
+		node.Children = append(node.Children, childNode)
+	}
+	return node, nil
+}
+
+// WaitForTasks polls until all specified taskIDs reach a terminal state,
+// caller's parent task becomes terminal, or timeout elapses.
+func (e *Engine) WaitForTasks(ctx context.Context, caller *MCPCaller, taskIDs []string, timeout time.Duration) (*WaitForTasksResult, error) {
+	if len(taskIDs) == 0 {
+		return nil, errors.New("task_ids must not be empty")
+	}
+	uniqueIDs := make([]string, 0, len(taskIDs))
+	seen := make(map[string]bool, len(taskIDs))
+	for _, id := range taskIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return nil, errors.New("task_ids must contain at least one non-empty task ID")
+	}
+
+	tasks := make([]*store.Task, len(uniqueIDs))
+	allTerminal := true
+	for i, id := range uniqueIDs {
+		t, err := e.AuthorizeTaskAccess(ctx, caller, id)
+		if err != nil {
+			return nil, err
+		}
+		tasks[i] = t
+		if !t.Status.IsTerminal() {
+			allTerminal = false
+		}
+	}
+	if allTerminal {
+		return &WaitForTasksResult{Completed: true, Tasks: tasks}, nil
+	}
+
+	waitCtx := ctx
+	var cancelTimeout context.CancelFunc
+	if timeout > 0 {
+		waitCtx, cancelTimeout = context.WithTimeout(ctx, timeout)
+		defer cancelTimeout()
+	}
+
+	ticker := time.NewTicker(e.pollInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-e.streamStopCh:
+			return &WaitForTasksResult{Completed: false, Tasks: tasks}, nil
+		case <-waitCtx.Done():
+			timedOut := timeout > 0 && errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+			return &WaitForTasksResult{Completed: false, TimedOut: timedOut, Tasks: tasks}, nil
+		case <-ticker.C:
+		}
+
+		allTerminal = true
+		for i, id := range uniqueIDs {
+			t, err := e.store.GetTask(waitCtx, id)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+					return &WaitForTasksResult{Completed: false, TimedOut: true, Tasks: tasks}, nil
+				}
+				return nil, err
+			}
+			tasks[i] = t
+			if !t.Status.IsTerminal() {
+				allTerminal = false
+			}
+		}
+		if allTerminal {
+			return &WaitForTasksResult{Completed: true, Tasks: tasks}, nil
+		}
+		if caller != nil && !caller.IsAdmin && caller.ParentTaskID != "" {
+			if parent, err := e.store.GetTask(waitCtx, caller.ParentTaskID); err == nil && parent.Status.IsTerminal() {
+				return &WaitForTasksResult{Completed: false, Tasks: tasks}, nil
+			}
+		}
+	}
+}
+
 // CancelTask cancels a task (and any active children), archives best-effort logs,
 // and cleans up Brain and Hands resources.
 func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, error) {
+	return e.cancelTaskWithReason(ctx, taskID, "cancelled by user")
+}
+
+func (e *Engine) cancelTaskWithReason(ctx context.Context, taskID, reason string) (*store.Task, error) {
 	if _, err := e.store.GetTask(ctx, taskID); err != nil {
 		return nil, err
 	}
@@ -374,6 +652,9 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 	}
 	if task.Status.IsTerminal() {
 		lock.Unlock()
+		if task.Status == store.StatusCancelled || task.Status == store.StatusTimedOut || task.Status == store.StatusFailed {
+			e.cascadeCancelChildren(dbCtx, taskID, "parent task "+string(task.Status))
+		}
 		return task, nil
 	}
 
@@ -392,12 +673,13 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 	}
 
 	finishedAt := e.now().UTC()
+	cleanReason := sanitizeForPostgres(reason)
 	transitioned, err := e.store.MarkTerminal(
 		dbCtx,
 		taskID,
 		store.StatusCancelled,
 		finishedAt,
-		"cancelled by user",
+		cleanReason,
 		nil,
 		logsPtr,
 	)
@@ -408,7 +690,7 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 			taskID,
 			store.StatusCancelled,
 			finishedAt,
-			"cancelled by user",
+			cleanReason,
 			nil,
 			nil,
 		)
@@ -431,23 +713,35 @@ func (e *Engine) CancelTask(ctx context.Context, taskID string) (*store.Task, er
 	}
 	cancelCleanup()
 
-	children, err := e.store.ListChildTasks(dbCtx, taskID)
-	if err == nil {
-		for _, child := range children {
-			if !child.Status.IsTerminal() {
-				if _, cErr := e.CancelTask(dbCtx, child.TaskID); cErr != nil {
-					slog.Warn("failed cascade-cancelling child task",
-						"parent_task_id", taskID,
-						"child_task_id", child.TaskID,
-						"error", cErr,
-					)
-				}
-			}
-		}
-	}
+	// Synchronize with any in-flight SpawnChildTask before cascading so no
+	// newly created child slips past cancellation.
+	spawnLock := e.parentSpawnLock(taskID)
+	spawnLock.Lock()
+	spawnLock.Unlock()
+
+	e.cascadeCancelChildren(dbCtx, taskID, "parent task cancelled")
 
 	e.triggerReconcile()
 	return e.store.GetTask(dbCtx, taskID)
+}
+
+func (e *Engine) cascadeCancelChildren(ctx context.Context, parentTaskID, reason string) {
+	children, err := e.store.ListChildTasks(ctx, parentTaskID)
+	if err != nil {
+		slog.Warn("failed listing child tasks for cascade cancel", "parent_task_id", parentTaskID, "error", err)
+		return
+	}
+	for _, child := range children {
+		if !child.Status.IsTerminal() {
+			if _, cErr := e.cancelTaskWithReason(ctx, child.TaskID, reason); cErr != nil {
+				slog.Warn("failed cascade-cancelling child task",
+					"parent_task_id", parentTaskID,
+					"child_task_id", child.TaskID,
+					"error", cErr,
+				)
+			}
+		}
+	}
 }
 
 func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
@@ -471,10 +765,14 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
-	claimName := "agy-hands-" + taskID
-	claimNamespace := orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace)
+	usesHands := spec.Hands.Provider != providerNone
+	var claimName, claimNamespace string
+	if usesHands {
+		claimName = "agy-hands-" + taskID
+		claimNamespace = orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace)
+	}
 
-	startedAt, ok, err := e.admitTask(parentCtx, taskID, claimName, claimNamespace)
+	startedAt, ok, err := e.admitTask(parentCtx, taskID, claimName, claimNamespace, usesHands)
 	if err != nil {
 		if parentCtx.Err() == nil {
 			slog.Warn("failed admitting task", "task_id", taskID, "error", err)
@@ -496,73 +794,84 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		e.unregisterCancel(taskID)
 	}()
 
-	claimStart := e.now()
-	hands, err := e.handsProvider.Claim(taskCtx, ClaimRequest{
-		Warmpool:      orDefault(spec.Hands.Warmpool, e.cfg.SandboxWarmpool),
-		Namespace:     claimNamespace,
-		ClaimName:     claimName,
-		ReadyTimeout:  time.Duration(e.cfg.SandboxReadyTimeoutSeconds) * time.Second,
-		ShutdownAfter: time.Duration(task.TimeoutSeconds+e.cfg.SafetyTTLBufferSeconds) * time.Second,
-	})
-	e.metrics.HandsClaimDurationSecond.WithLabelValues(metricProfileLabel(task.Profile)).Observe(e.now().Sub(claimStart).Seconds())
+	var hands *ClaimedHands
+	var handsSandboxID string
+	if usesHands {
+		claimStart := e.now()
+		hands, err = e.handsProvider.Claim(taskCtx, ClaimRequest{
+			Warmpool:      orDefault(spec.Hands.Warmpool, e.cfg.SandboxWarmpool),
+			Namespace:     claimNamespace,
+			ClaimName:     claimName,
+			ReadyTimeout:  time.Duration(e.cfg.SandboxReadyTimeoutSeconds) * time.Second,
+			ShutdownAfter: time.Duration(task.TimeoutSeconds+e.cfg.SafetyTTLBufferSeconds) * time.Second,
+		})
+		e.metrics.HandsClaimDurationSecond.WithLabelValues(metricProfileLabel(task.Profile)).Observe(e.now().Sub(claimStart).Seconds())
 
-	if err != nil {
-		if parentCtx.Err() != nil {
-			// Orchestrator is shutting down; leave task ClaimingHands for startup recovery.
+		if err != nil {
+			if parentCtx.Err() != nil {
+				// Orchestrator is shutting down; leave task ClaimingHands for startup recovery.
+				return
+			}
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
+			if delErr := e.handsProvider.DeleteClaim(cleanupCtx, claimName, claimNamespace); delErr != nil {
+				e.addPendingCleanup(task)
+			}
+			cancelCleanup()
+
+			if taskCtx.Err() != nil {
+				// Cancelled mid-claim via CancelTask.
+				return
+			}
+			e.failBeforeRunning(task, fmt.Sprintf("claim hands failed: %v", err))
 			return
 		}
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
-		if delErr := e.handsProvider.DeleteClaim(cleanupCtx, claimName, claimNamespace); delErr != nil {
-			e.addPendingCleanup(task)
-		}
-		cancelCleanup()
 
-		if taskCtx.Err() != nil {
-			// Cancelled mid-claim via CancelTask.
+		// Persist the claimed sandbox ID right away so startup recovery preserves it
+		// if shutdown occurs after Job creation before MarkRunning completes.
+		if setErr := e.store.SetHandsSandboxID(parentCtx, taskID, hands.SandboxID); setErr != nil {
+			slog.Warn("failed persisting hands_sandbox_id", "task_id", taskID, "error", setErr)
+		}
+		task.HandsSandboxID = hands.SandboxID
+		handsSandboxID = hands.SandboxID
+
+		slog.Info("task claimed hands sandbox",
+			"task_id", taskID,
+			"profile", task.Profile,
+			"hands_sandbox_id", hands.SandboxID,
+			"claim", claimName,
+		)
+
+		// Re-check store state in case CancelTask arrived right as Claim finished.
+		latest, getErr := e.store.GetTask(parentCtx, taskID)
+		if getErr != nil || latest.Status.IsTerminal() {
+			e.terminateHandsBestEffort(task, hands)
 			return
 		}
-		e.failBeforeRunning(task, fmt.Sprintf("claim hands failed: %v", err))
-		return
-	}
 
-	// Persist the claimed sandbox ID right away so startup recovery preserves it
-	// if shutdown occurs after Job creation before MarkRunning completes.
-	if setErr := e.store.SetHandsSandboxID(parentCtx, taskID, hands.SandboxID); setErr != nil {
-		slog.Warn("failed persisting hands_sandbox_id", "task_id", taskID, "error", setErr)
-	}
-	task.HandsSandboxID = hands.SandboxID
-
-	slog.Info("task claimed hands sandbox",
-		"task_id", taskID,
-		"profile", task.Profile,
-		"hands_sandbox_id", hands.SandboxID,
-		"claim", claimName,
-	)
-
-	// Re-check store state in case CancelTask arrived right as Claim finished.
-	latest, getErr := e.store.GetTask(parentCtx, taskID)
-	if getErr != nil || latest.Status.IsTerminal() {
-		e.terminateHandsBestEffort(task, hands)
-		return
-	}
-
-	// Two-sided read-only enforcement: the Brain gets a read-only allowlist via
-	// capabilities.json, and Hands must itself refuse writes. Verify the claimed
-	// sandbox really runs with HANDS_READ_ONLY=true instead of trusting the
-	// profile's warmpool name; fail closed otherwise.
-	if spec.Hands.ReadOnly && !hands.ReadOnly {
-		e.terminateHandsBestEffort(task, hands)
-		e.failBeforeRunning(task, fmt.Sprintf(
-			"profile requires read-only Hands but sandbox %s (warmpool %q) does not set HANDS_READ_ONLY=true",
-			hands.SandboxID, orDefault(spec.Hands.Warmpool, e.cfg.SandboxWarmpool)))
-		return
+		// Two-sided read-only enforcement: the Brain gets a read-only allowlist via
+		// capabilities.json, and Hands must itself refuse writes. Verify the claimed
+		// sandbox really runs with HANDS_READ_ONLY=true instead of trusting the
+		// profile's warmpool name; fail closed otherwise.
+		if spec.Hands.ReadOnly && !hands.ReadOnly {
+			e.terminateHandsBestEffort(task, hands)
+			e.failBeforeRunning(task, fmt.Sprintf(
+				"profile requires read-only Hands but sandbox %s (warmpool %q) does not set HANDS_READ_ONLY=true",
+				hands.SandboxID, orDefault(spec.Hands.Warmpool, e.cfg.SandboxWarmpool)))
+			return
+		}
+	} else {
+		slog.Info("admitted hands-free task", "task_id", taskID, "profile", task.Profile, "depth", task.Depth)
+		latest, getErr := e.store.GetTask(parentCtx, taskID)
+		if getErr != nil || latest.Status.IsTerminal() {
+			return
+		}
 	}
 
 	// Stamp running_at before the Job exists: the harness starts its own
 	// AGY_PRINT_TIMEOUT clock only after the pod starts, so the timeout deadline
 	// (running_at + timeout_seconds) can never fall after the harness gives up.
 	runningAt := e.now().UTC()
-	brainName, err := e.createBrainResources(taskCtx, task, spec, hands.SandboxID)
+	brainName, err := e.createBrainResources(taskCtx, task, spec, handsSandboxID)
 	if err != nil {
 		if parentCtx.Err() != nil {
 			return
@@ -572,7 +881,9 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 			e.addPendingCleanup(task)
 		}
 		cancelCleanup()
-		e.terminateHandsBestEffort(task, hands)
+		if usesHands {
+			e.terminateHandsBestEffort(task, hands)
+		}
 
 		if taskCtx.Err() != nil {
 			return
@@ -581,7 +892,7 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 		return
 	}
 
-	marked, err := e.store.MarkRunning(parentCtx, taskID, hands.SandboxID, brainName, runningAt)
+	marked, err := e.store.MarkRunning(parentCtx, taskID, handsSandboxID, brainName, runningAt)
 	if err != nil {
 		if parentCtx.Err() != nil {
 			return
@@ -591,7 +902,9 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 			e.addPendingCleanup(task)
 		}
 		cancelCleanup()
-		e.terminateHandsBestEffort(task, hands)
+		if usesHands {
+			e.terminateHandsBestEffort(task, hands)
+		}
 		e.failBeforeRunning(task, fmt.Sprintf("mark task running failed: %v", err))
 		return
 	}
@@ -601,31 +914,27 @@ func (e *Engine) processQueuedTask(parentCtx context.Context, taskID string) {
 			e.addPendingCleanup(task)
 		}
 		cancelCleanup()
-		e.terminateHandsBestEffort(task, hands)
+		if usesHands {
+			e.terminateHandsBestEffort(task, hands)
+		}
 		return
 	}
 
 	e.triggerReconcile()
 }
 
-// admitTask waits until fewer than MaxConcurrentTasks tasks hold Hands or Brain
-// resources (ClaimingHands or Running), then moves taskID from Queued to
-// ClaimingHands. Worker goroutines alone only bound concurrent provisioning: a
-// worker is freed as soon as its task reaches Running.
-//
-// admitMu makes the count and the transition atomic across this process's
-// workers. That is sufficient because the orchestrator runs as a single replica.
-//
-// It returns ok=false without error when the task left Queued while waiting
-// (for example, it was cancelled).
-func (e *Engine) admitTask(ctx context.Context, taskID, claimName, claimNamespace string) (time.Time, bool, error) {
+// admitTask waits until fewer than MaxConcurrentTasks tasks of the same class
+// (Hands-backed or Hands-free) hold resources, then moves taskID from Queued to
+// ClaimingHands. Partitioning avoids parent/child deadlocks when
+// MaxConcurrentTasks == 1 and keeps Hands-claim capacity bounded independently.
+func (e *Engine) admitTask(ctx context.Context, taskID, claimName, claimNamespace string, usesHands bool) (time.Time, bool, error) {
 	ticker := time.NewTicker(e.pollInterval())
 	defer ticker.Stop()
 
 	loggedWait := false
 	for {
 		e.admitMu.Lock()
-		inFlight, err := e.countInFlight(ctx)
+		inFlight, err := e.countInFlight(ctx, usesHands)
 		if err != nil {
 			e.admitMu.Unlock()
 			return time.Time{}, false, fmt.Errorf("count in-flight tasks: %w", err)
@@ -644,6 +953,7 @@ func (e *Engine) admitTask(ctx context.Context, taskID, claimName, claimNamespac
 		if !loggedWait {
 			slog.Info("task waiting for capacity",
 				"task_id", taskID,
+				"uses_hands", usesHands,
 				"in_flight", inFlight,
 				"max_concurrent_tasks", e.cfg.MaxConcurrentTasks,
 			)
@@ -666,19 +976,32 @@ func (e *Engine) admitTask(ctx context.Context, taskID, claimName, claimNamespac
 	}
 }
 
-// countInFlight counts tasks that currently hold Hands or Brain resources.
-func (e *Engine) countInFlight(ctx context.Context) (int, error) {
+// countInFlight counts active tasks holding resources in the given concurrency partition.
+func (e *Engine) countInFlight(ctx context.Context, usesHands bool) (int, error) {
 	active, err := e.store.ListActiveTasks(ctx)
 	if err != nil {
 		return 0, err
 	}
 	n := 0
 	for _, t := range active {
-		if t.Status == store.StatusClaimingHands || t.Status == store.StatusRunning {
+		if t.Status != store.StatusClaimingHands && t.Status != store.StatusRunning {
+			continue
+		}
+		if e.taskUsesHands(t) == usesHands {
 			n++
 		}
 	}
 	return n, nil
+}
+
+func (e *Engine) taskUsesHands(t *store.Task) bool {
+	if t.HandsClaimName != "" || t.HandsSandboxID != "" {
+		return true
+	}
+	if spec, err := e.taskProfile(t); err == nil && spec.Hands.Provider == providerNone {
+		return false
+	}
+	return true
 }
 
 func (e *Engine) pollInterval() time.Duration {
@@ -754,12 +1077,41 @@ func (e *Engine) createBrainResources(
 		policy = string(policyBytes)
 	}
 
+	isMeta := spec.Orchestration != nil && spec.Orchestration.AllowSpawn && task.Depth == 0
 	brain := e.brainSettings(spec)
 	brain.SkillPacks = packs
+	brain.IsMetaOrchestrator = isMeta
 
 	workspaceDir := orDefault(spec.Hands.WorkspaceDir, e.cfg.SandboxWorkspaceDir)
-	instruction := renderPrompt(spec.PromptTemplate, task.Prompt, task.BranchPrefix, task.TaskID, workspaceDir)
+	instruction := task.Prompt
+	if spec.PromptTemplate != "" || spec.Hands.Provider != providerNone {
+		instruction = renderPrompt(spec.PromptTemplate, task.Prompt, task.BranchPrefix, task.TaskID, workspaceDir)
+	}
 	jobManifest := BuildBrainJobWithSettings(e.cfg, brain, task.TaskID, brainName, cmName, instruction, task.TimeoutSeconds)
+
+	var mcpCfg contract.MCPConfig
+	switch {
+	case isMeta:
+		token, err := e.MintParentToken(task.TaskID)
+		if err != nil {
+			return "", err
+		}
+		mcpCfg = BuildOrchestratorMCPConfig(e.cfg.OrchestratorURL, token)
+	case spec.Hands.Provider == providerNone:
+		mcpCfg = contract.MCPConfig{MCPServers: map[string]contract.MCPServer{}}
+	default:
+		mcpPort := spec.Hands.MCPPort
+		if mcpPort == 0 {
+			mcpPort = e.cfg.SandboxMCPPort
+		}
+		mcpCfg = BuildMCPConfig(
+			e.cfg.SandboxRouterURL,
+			handsSandboxID,
+			orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace),
+			mcpPort,
+			orDefault(spec.Hands.MCPPath, e.cfg.SandboxMCPPath),
+		)
+	}
 
 	createdJob, err := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Create(
 		ctx,
@@ -770,17 +1122,6 @@ func (e *Engine) createBrainResources(
 		return "", fmt.Errorf("create brain job %s: %w", brainName, err)
 	}
 
-	mcpPort := spec.Hands.MCPPort
-	if mcpPort == 0 {
-		mcpPort = e.cfg.SandboxMCPPort
-	}
-	mcpCfg := BuildMCPConfig(
-		e.cfg.SandboxRouterURL,
-		handsSandboxID,
-		orDefault(spec.Hands.Namespace, e.cfg.SandboxNamespace),
-		mcpPort,
-		orDefault(spec.Hands.MCPPath, e.cfg.SandboxMCPPath),
-	)
 	cmManifest, err := BuildTaskConfigMapForTask(
 		cmName,
 		e.cfg.OrchestratorNamespace,
@@ -838,7 +1179,7 @@ func (e *Engine) brainSettings(spec *v1alpha1.AgentProfileSpec) BrainSettings {
 
 func (e *Engine) findBrainPod(ctx context.Context, taskID string) (*corev1.Pod, bool) {
 	pods, err := e.kubeClient.CoreV1().Pods(e.cfg.OrchestratorNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("task-id=%s,role=brain", taskID),
+		LabelSelector: fmt.Sprintf("task-id=%s,role in (brain,orchestrator)", taskID),
 	})
 	if err != nil || len(pods.Items) == 0 {
 		return nil, false
@@ -932,6 +1273,10 @@ func (e *Engine) cleanupBrainResources(ctx context.Context, taskID string) bool 
 
 func (e *Engine) cleanupTaskResources(ctx context.Context, task *store.Task) bool {
 	allClean := e.cleanupBrainResources(ctx, task.TaskID)
+
+	if !e.taskUsesHands(task) {
+		return allClean
+	}
 
 	claimName := task.HandsClaimName
 	if claimName == "" {

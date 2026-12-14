@@ -17,6 +17,7 @@ type Metrics struct {
 	ActiveBrainJobs          prometheus.Gauge
 	ActiveHandsClaims        prometheus.Gauge
 	HandsClaimDurationSecond *prometheus.HistogramVec
+	ChildTasksSpawnedTotal   *prometheus.CounterVec
 	ReconcilerErrorsTotal    prometheus.Counter
 }
 
@@ -52,6 +53,10 @@ func NewMetrics() *Metrics {
 			Help:    "Latency in seconds to claim a Hands sandbox from a warm pool.",
 			Buckets: []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120},
 		}, []string{"profile"}),
+		ChildTasksSpawnedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tars_child_tasks_spawned_total",
+			Help: "Total number of child tasks spawned by parent profile and child profile.",
+		}, []string{"parent_profile", "child_profile"}),
 		ReconcilerErrorsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "tars_reconciler_errors_total",
 			Help: "Total number of errors encountered by the orchestrator reconciler loop.",
@@ -64,6 +69,7 @@ func NewMetrics() *Metrics {
 		m.ActiveBrainJobs,
 		m.ActiveHandsClaims,
 		m.HandsClaimDurationSecond,
+		m.ChildTasksSpawnedTotal,
 		m.ReconcilerErrorsTotal,
 	)
 

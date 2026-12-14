@@ -115,7 +115,10 @@ func TestContractValidationErrors(t *testing.T) {
 	}
 
 	if err := (MCPConfig{}).Validate(); err == nil {
-		t.Fatal("expected error for empty mcpServers")
+		t.Fatal("expected error for nil mcpServers")
+	}
+	if err := (MCPConfig{MCPServers: map[string]MCPServer{}}).Validate(); err != nil {
+		t.Fatalf("empty non-nil mcpServers should validate for hands-free profiles: %v", err)
 	}
 
 	if err := (MCPConfig{

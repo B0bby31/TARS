@@ -32,6 +32,7 @@ spec:
               tag: latest
             env:
               ORCHESTRATOR_NAMESPACE: agent-orchestrator
+              ORCHESTRATOR_URL: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080
               SANDBOX_NAMESPACE: agent-sandboxes
               SANDBOX_WARMPOOL: agy-cluster-dev-pool
               SANDBOX_ROUTER_URL: http://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080 # match Service name in agent-sandbox-system (e.g. sandbox-router-svc or sandbox-router)

@@ -10,6 +10,7 @@ import (
 type Config struct {
 	ListenAddr                 string
 	OrchestratorNamespace      string
+	OrchestratorURL            string
 	SandboxNamespace           string
 	SandboxWarmpool            string
 	SandboxRouterURL           string
@@ -70,6 +71,14 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		MaxConcurrentTasks:         4,
 		LogRetentionDays:           30,
 	}
+	cfg.OrchestratorURL = strings.TrimRight(
+		envOrDefault(
+			getenv,
+			"ORCHESTRATOR_URL",
+			fmt.Sprintf("http://tars-orchestrator.%s.svc.cluster.local:8080", cfg.OrchestratorNamespace),
+		),
+		"/",
+	)
 
 	var err error
 	if cfg.SandboxMCPPort, err = parseIntRange(getenv, "SANDBOX_MCP_PORT", cfg.SandboxMCPPort, 1, 65535); err != nil {

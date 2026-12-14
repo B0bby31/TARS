@@ -55,15 +55,21 @@ Unauthenticated health & observability routes (restrict via `CiliumNetworkPolicy
 
 - `GET /healthz` — Liveness probe (`200 {"status":"ok"}`).
 - `GET /readyz` — Readiness probe (`200 {"status":"ready"}` when the policy file exists, PostgreSQL is reachable and the `AgentProfile` cache has synced; `503` otherwise).
-- `GET /metrics` — Prometheus metrics (`tars_tasks_total`, `tars_task_duration_seconds`, `tars_active_brain_jobs`, `tars_active_hands_claims`, `tars_hands_claim_duration_seconds`, `tars_reconciler_errors_total`).
+- `GET /metrics` — Prometheus metrics (`tars_tasks_total`, `tars_task_duration_seconds`, `tars_active_brain_jobs`, `tars_active_hands_claims`, `tars_hands_claim_duration_seconds`, `tars_child_tasks_spawned_total`, `tars_reconciler_errors_total`).
 
 Bearer-authenticated task routes (`Authorization: Bearer <TARS_API_TOKEN>`):
 
 - `POST /v1/tasks` — Enqueue an async task for an `AgentProfile` (`"profile"`, default `default`) and return `202 Accepted` with `task_id` and `Queued` status. Unknown or not-yet-runnable profiles return `422`.
 - `GET /v1/profiles` — List the loaded `AgentProfile`s with their Hands settings, `output_schema`, and whether they are runnable (with `problems` / `warnings`).
 - `GET /v1/tasks/{task_id}` — Fetch current task status, metadata, and `result_json`.
+- `GET /v1/tasks/{task_id}/tree` — Fetch a task and its spawned child task tree.
 - `GET /v1/tasks/{task_id}/logs` — Snapshot logs (`?tail=N`) or live SSE stream (`?follow=true`).
 - `POST /v1/tasks/{task_id}/cancel` — Cancel a task (and any children) and tear down Brain + Hands resources.
+
+Stateless Streamable HTTP MCP route (`POST/GET/DELETE /mcp`):
+
+- Accepts either `TARS_API_TOKEN` (admin) or an active per-parent scoped HMAC Bearer token minted automatically for `orchestrator` (`depth=0`) tasks.
+- Tools: `list_profiles`, `spawn_task`, `get_task`, `wait_for_tasks`, `get_task_logs`, `cancel_task` — enforcing `depth <= 1`, `allowedChildProfiles`, `maxChildren`, and cross-parent isolation in code.
 
 ## Agent Profiles
 
@@ -82,7 +88,8 @@ Read-only profiles (`hands.readOnly: true`) are enforced on both sides: the Brai
 - **Milestone 1 (Complete):** PostgreSQL (`pgx/v5` + embedded `goose` migrations) async `202 Accepted` task engine, reconciler loop & Job informer, Bearer auth, SSE `/logs`, `/cancel`, and Prometheus `/metrics`.
 - **Milestone 2 (Complete):** Dynamic CRD informer (`AgentProfile` / `SkillPack`) with `GET /v1/profiles`, per-task profile snapshots, Brain Contract (`capabilities.json` → agy settings, `output_schema.json` → `--json-schema` with validated `result_json`), and `HANDS_READ_ONLY` / `PROTECTED_PATHS` guardrails in `tars-hands`, with read-only Hands verified by the orchestrator before the Brain starts.
 - **Milestone 3 (Complete):** Pluggable `SkillPack` mounts (`oci` ImageVolume and `configMapRef`), per-task `skill_packs` snapshots (migration `00003`), selective skill/rule/policy (`policyFrom`) seeding in `tars-brain-runner seed-home`, starter local policies/skills in `skills/local/` + `deploy/profiles/default-profiles.yaml`, and pure-Go OCI SkillPack validator/stager (`cmd/tars-skillpack`, `skills/packs.yaml`, `.github/workflows/sync-skill-packs.yml`).
-- **Milestones 4–5 (Next):** `/mcp` Meta-Orchestrator, then multi-repo warm/cold pools and extra harnesses.
+- **Milestone 4 (Complete):** Stateless Streamable HTTP `/mcp` server on `tars-orchestrator` (`list_profiles`, `spawn_task`, `get_task`, `wait_for_tasks`, `get_task_logs`, `cancel_task`), `GET /v1/tasks/{task_id}/tree`, `hands.provider: none` (`role=orchestrator, depth=0`) with per-parent scoped HMAC Bearer tokens, `depth <= 1` / `allowedChildProfiles` / `maxChildren` guardrails, partitioned concurrency, and parent-to-child cascade cancellation.
+- **Milestone 5 (Next):** Multi-repo warm/cold pools, extra Brain harnesses, and event/cron triggers.
 
 ## License
 
