@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -545,5 +546,86 @@ func TestMCPAuthTransientErrorsReturn503(t *testing.T) {
 				t.Fatal("missing WWW-Authenticate header on 401")
 			}
 		})
+	}
+}
+
+type countingGetTaskStore struct {
+	*store.MemoryStore
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func (c *countingGetTaskStore) GetTask(ctx context.Context, taskID string) (*store.Task, error) {
+	c.mu.Lock()
+	c.calls[taskID]++
+	c.mu.Unlock()
+	return c.MemoryStore.GetTask(ctx, taskID)
+}
+
+func (c *countingGetTaskStore) getCount(taskID string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls[taskID]
+}
+
+func TestWaitForTasksSkipsTerminalChildrenOnSubsequentPolls(t *testing.T) {
+	cfg := makeEngineTestConfig(t)
+	cfg.PollIntervalSeconds = 0.05
+	memStore := &countingGetTaskStore{
+		MemoryStore: store.NewMemoryStore(),
+		calls:       make(map[string]int),
+	}
+	src := &StaticProfileSource{
+		Profiles: map[string]*v1alpha1.AgentProfile{
+			"orchestrator": metaOrchestratorProfile("orchestrator", 3, "k8s-gitops"),
+			"k8s-gitops":   workerProfile("k8s-gitops"),
+		},
+	}
+
+	var seq atomic.Int64
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), &mockHandsProvider{},
+		WithProfileSource(src),
+		WithTaskIDGenerator(func() (string, error) {
+			return "wt00000" + string(rune('0'+seq.Add(1))), nil
+		}),
+	)
+
+	ctx := context.Background()
+	parent, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "root", Profile: "orchestrator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	_, _ = memStore.MarkClaimingHands(ctx, parent.TaskID, "", "", now)
+	_, _ = memStore.MarkRunning(ctx, parent.TaskID, "", "agy-brain-"+parent.TaskID, now)
+
+	cDone, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "already done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = memStore.MarkTerminal(ctx, cDone.TaskID, store.StatusSucceeded, now, "", nil, nil)
+
+	cActive, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "still active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	caller := &MCPCaller{
+		IsAdmin:      false,
+		ParentTaskID: parent.TaskID,
+	}
+
+	res, err := engine.WaitForTasks(ctx, caller, []string{cDone.TaskID, cActive.TaskID}, 220*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Completed || !res.TimedOut {
+		t.Fatalf("expected timed_out=true completed=false, got %+v", res)
+	}
+	if got := memStore.getCount(cDone.TaskID); got != 1 {
+		t.Fatalf("already-terminal child GetTask calls = %d, want 1 (only initial AuthorizeTaskAccess check)", got)
+	}
+	if got := memStore.getCount(cActive.TaskID); got < 2 {
+		t.Fatalf("active child GetTask calls = %d, want >= 2 across polls", got)
 	}
 }

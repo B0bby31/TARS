@@ -24,7 +24,7 @@ func (e *Engine) Start(ctx context.Context) {
 	e.recoverOnStartup(ctx)
 
 	var wg sync.WaitGroup
-	workers := max(e.cfg.MaxConcurrentTasks, 2)
+	workers := max(e.partitionLimit(false)+e.partitionLimit(true), 2)
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -69,7 +69,7 @@ func (e *Engine) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			wg.Wait()
-			e.waitForCascades()
+			e.shutdownCascades()
 			return
 		case <-e.reconcileCh:
 			if err := e.ReconcileOnce(ctx); err != nil {

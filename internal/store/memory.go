@@ -93,7 +93,9 @@ func (m *MemoryStore) ListChildTasks(_ context.Context, parentTaskID string) ([]
 	var out []*Task
 	for _, t := range m.tasks {
 		if t.ParentTaskID != nil && *t.ParentTaskID == parentTaskID {
-			out = append(out, cloneTask(t))
+			cp := cloneTask(t)
+			cp.LogsText = nil
+			out = append(out, cp)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

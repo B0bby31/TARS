@@ -762,6 +762,106 @@ func TestAdmissionPreservesFIFOOrder(t *testing.T) {
 	if gotOlder.Status != store.StatusRunning {
 		t.Fatalf("older status = %s, want Running", gotOlder.Status)
 	}
+
+	t.Run("deferral wakes up to limit-inFlight older queued tasks", func(t *testing.T) {
+		cfg2 := makeEngineTestConfig(t)
+		cfg2.MaxConcurrentTasks = 2
+		store2 := store.NewMemoryStore()
+		engine2 := NewEngine(cfg2, store2, fake.NewSimpleClientset(), &mockHandsProvider{sandboxID: "sb-multi"})
+
+		base := time.Now().UTC().Add(-time.Minute)
+		for i, id := range []string{"older1", "older2", "newer3"} {
+			if err := store2.CreateTask(ctx, &store.Task{
+				TaskID: id, Profile: "default", Status: store.StatusQueued, Prompt: "p", BranchPrefix: "feat",
+				TimeoutSeconds: 60, CreatedAt: base.Add(time.Duration(i) * time.Second),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		engine2.processQueuedTask(ctx, "newer3")
+		if got, _ := store2.GetTask(ctx, "newer3"); got.Status != store.StatusQueued {
+			t.Fatalf("newer3 jumped ahead: status=%s", got.Status)
+		}
+		if !engine2.isQueued("older1") || !engine2.isQueued("older2") {
+			t.Fatalf("expected both older1 and older2 to be enqueued; older1=%t older2=%t", engine2.isQueued("older1"), engine2.isQueued("older2"))
+		}
+	})
+}
+
+func TestCancelParentCascadesAsyncAndShutdownSafe(t *testing.T) {
+	src := &StaticProfileSource{
+		Profiles: map[string]*v1alpha1.AgentProfile{
+			"orchestrator": metaOrchestratorProfile("orchestrator", 3, "k8s-gitops"),
+			"k8s-gitops":   workerProfile("k8s-gitops"),
+		},
+	}
+
+	cfg := makeEngineTestConfig(t)
+	memStore := store.NewMemoryStore()
+	kube := fake.NewSimpleClientset()
+	baseHands := &mockHandsProvider{sandboxID: "sb-cancel-async"}
+	blockingHands := &blockingDeleteHandsProvider{
+		mockHandsProvider: baseHands,
+		targetClaim:       "agy-hands-ca000002",
+		started:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+	var seq atomic.Int64
+	engine := NewEngine(cfg, memStore, kube, blockingHands,
+		WithProfileSource(src),
+		WithTaskIDGenerator(func() (string, error) {
+			return "ca00000" + string(rune('0'+seq.Add(1))), nil
+		}),
+	)
+
+	ctx := context.Background()
+	parent, err := engine.SubmitTask(ctx, SubmitTaskRequest{Prompt: "parent", Profile: "orchestrator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.processQueuedTask(ctx, parent.TaskID)
+
+	child, err := engine.SpawnChildTask(ctx, parent.TaskID, SubmitTaskRequest{Profile: "k8s-gitops", Prompt: "child"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.processQueuedTask(ctx, child.TaskID)
+
+	// CancelTask on a running parent must return promptly without waiting for slow child cleanup.
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, cErr := engine.CancelTask(ctx, parent.TaskID)
+		cancelDone <- cErr
+	}()
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("CancelTask failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(blockingHands.release)
+		t.Fatal("CancelTask blocked waiting for async child cascade cleanup")
+	}
+
+	select {
+	case <-blockingHands.started:
+	case <-time.After(2 * time.Second):
+		close(blockingHands.release)
+		t.Fatal("async cascade did not start child DeleteClaim")
+	}
+	close(blockingHands.release)
+	engine.waitForCascades()
+
+	gotChild, _ := memStore.GetTask(ctx, child.TaskID)
+	if gotChild.Status != store.StatusCancelled {
+		t.Fatalf("child status = %s, want Cancelled", gotChild.Status)
+	}
+
+	// Late dispatch calls after shutdownCascades must be safe no-ops (no WaitGroup race/panic).
+	engine.shutdownCascades()
+	engine.dispatchCascadeCancel(parent.TaskID, "late shutdown")
+	engine.dispatchChildCancel(child.TaskID, "late shutdown")
+	engine.waitForCascades()
 }
 
 func TestRecoverClaimingHandsNeverReadsSecrets(t *testing.T) {

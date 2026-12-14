@@ -599,6 +599,8 @@ func TestEngineCancelTaskSameLockStripeNoDeadlock(t *testing.T) {
 		t.Fatal("CancelTask deadlocked across colliding lock stripes")
 	}
 
+	engine.waitForCascades()
+
 	child, err := memStore.GetTask(context.Background(), childID)
 	if err != nil || child.Status != store.StatusCancelled {
 		t.Fatalf("expected child Cancelled, got %+v err=%v", child, err)
@@ -897,6 +899,8 @@ func TestEngineCancelTaskMidRunAndCascade(t *testing.T) {
 		t.Fatalf("expected parent Cancelled, got %s", cancelled.Status)
 	}
 
+	engine.waitForCascades()
+
 	child, err := memStore.GetTask(context.Background(), childID)
 	if err != nil {
 		t.Fatal(err)
@@ -915,6 +919,7 @@ func TestEngineCancelTaskMidRunAndCascade(t *testing.T) {
 	if err != nil || again.Status != store.StatusCancelled {
 		t.Fatalf("expected idempotent cancel, got task=%+v err=%v", again, err)
 	}
+	engine.waitForCascades()
 }
 
 func TestEngineReconcileMissingJobMarksFailed(t *testing.T) {

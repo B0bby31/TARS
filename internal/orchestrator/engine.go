@@ -155,6 +155,7 @@ type Engine struct {
 	admitMu sync.Mutex
 
 	mu             sync.Mutex
+	shuttingDown   bool
 	queuedTasks    map[string]struct{}
 	activeWorkers  map[string]struct{}
 	cancelFuncs    map[string]context.CancelFunc
@@ -621,6 +622,9 @@ func (e *Engine) WaitForTasks(ctx context.Context, caller *MCPCaller, taskIDs []
 
 		allTerminal = true
 		for i, id := range uniqueIDs {
+			if tasks[i] != nil && tasks[i].Status.IsTerminal() {
+				continue
+			}
 			t, err := e.store.GetTask(waitCtx, id)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -730,13 +734,9 @@ func (e *Engine) cancelTaskWithReason(ctx context.Context, taskID, reason string
 	}
 	cancelCleanup()
 
-	// Synchronize with any in-flight SpawnChildTask before cascading so no
-	// newly created child slips past cancellation.
-	spawnLock := e.parentSpawnLock(taskID)
-	spawnLock.Lock()
-	spawnLock.Unlock()
-
-	e.cascadeCancelChildren(taskID, "parent task cancelled")
+	// Cascade child cancellations asynchronously so HTTP/MCP cancel requests
+	// return promptly without blocking up to N * cleanupTimeout.
+	e.dispatchCascadeCancel(taskID, "parent task cancelled")
 
 	e.triggerReconcile()
 	readCtx, cancelRead := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -748,9 +748,20 @@ func (e *Engine) waitForCascades() {
 	e.cascadeWG.Wait()
 }
 
+func (e *Engine) shutdownCascades() {
+	e.mu.Lock()
+	e.shuttingDown = true
+	e.mu.Unlock()
+	e.cascadeWG.Wait()
+}
+
 func (e *Engine) dispatchCascadeCancel(parentTaskID, reason string) {
 	key := "parent:" + parentTaskID
 	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return
+	}
 	if _, exists := e.cascading[key]; exists {
 		e.mu.Unlock()
 		return
@@ -776,6 +787,10 @@ func (e *Engine) dispatchCascadeCancel(parentTaskID, reason string) {
 func (e *Engine) dispatchChildCancel(childTaskID, reason string) {
 	key := "child:" + childTaskID
 	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return
+	}
 	if _, exists := e.cascading[key]; exists {
 		e.mu.Unlock()
 		return
@@ -1054,9 +1069,7 @@ func (e *Engine) tryAdmitTask(ctx context.Context, taskID, claimName, claimNames
 	}
 
 	inFlight := 0
-	olderQueued := 0
-	oldestQueuedID := ""
-	var oldestQueuedAt time.Time
+	var olderQueuedIDs []string
 	for _, t := range active {
 		taskIsMeta, _ := e.classifyTask(t)
 		if taskIsMeta != isMeta {
@@ -1067,20 +1080,22 @@ func (e *Engine) tryAdmitTask(ctx context.Context, taskID, claimName, claimNames
 			inFlight++
 		case store.StatusQueued:
 			if t.TaskID != taskID && t.CreatedAt.Before(self.CreatedAt) {
-				olderQueued++
-				if oldestQueuedID == "" || t.CreatedAt.Before(oldestQueuedAt) {
-					oldestQueuedID = t.TaskID
-					oldestQueuedAt = t.CreatedAt
-				}
+				olderQueuedIDs = append(olderQueuedIDs, t.TaskID)
 			}
 		}
 	}
 
 	limit := e.partitionLimit(isMeta)
-	if inFlight+olderQueued >= limit {
+	if inFlight+len(olderQueuedIDs) >= limit {
 		e.admitMu.Unlock()
-		if inFlight < limit && oldestQueuedID != "" && !e.hasActiveWorker(oldestQueuedID) {
-			e.enqueueTask(oldestQueuedID)
+		freeSlots := limit - inFlight
+		for _, id := range olderQueuedIDs {
+			if freeSlots <= 0 {
+				break
+			}
+			if !e.hasActiveWorker(id) && e.enqueueTask(id) {
+				freeSlots--
+			}
 		}
 		return time.Time{}, false, nil
 	}
