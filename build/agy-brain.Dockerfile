@@ -68,7 +68,45 @@ RUN set -eu; \
     rm -rf /tmp/agy
 
 
-FROM gcr.io/distroless/cc-debian13:nonroot
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS fake-agy-builder
+
+ARG TARGETARCH
+
+WORKDIR /src
+COPY go.mod go.su[m] ./
+COPY cmd/fake-agy/ ./cmd/fake-agy/
+COPY internal/fakeagy/ ./internal/fakeagy/
+COPY pkg/ ./pkg/
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/agy ./cmd/fake-agy
+
+
+# End-to-end test image: identical to the production image except that
+# /usr/local/bin/agy is the scripted fake (internal/fakeagy), so no model
+# credentials or agy download are needed. Build with `--target e2e`.
+# Must stay above the production stage: an untargeted build uses the last stage.
+FROM gcr.io/distroless/cc-debian13:nonroot AS e2e
+
+ENV HOME="/home/agy" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    AGY_CLI_DISABLE_AUTO_UPDATE="true" \
+    BRAIN_SETTINGS_FILE="/app/settings.json" \
+    BRAIN_AGY_BIN="/usr/local/bin/agy"
+
+WORKDIR /home/agy
+
+COPY --from=fake-agy-builder --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
+COPY --from=runner-builder --chown=65532:65532 --chmod=0555 /out/tars-brain-runner /usr/local/bin/tars-brain-runner
+COPY --from=runner-builder --chown=65532:65532 /out/app /app
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/tars-brain-runner"]
+CMD ["run"]
+
+
+FROM gcr.io/distroless/cc-debian13:nonroot AS production
 
 ENV HOME="/home/agy" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
