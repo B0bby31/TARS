@@ -1,0 +1,30 @@
+# Pass 3 of the e2e deploy: TARS itself, built from the production manifests
+# with e2e patches. Flux's helm-controller reconciles the real HelmRelease.
+#
+# Render with: kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/e2e/app
+# (the production manifests live outside this directory and have no kustomization.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../limits/agent-sandboxes-limits.yaml
+  - ../../profiles/default-profiles.yaml
+  - ../../sandboxes/sandbox-template.yaml
+  - ../../helmrelease/orchestrator.yaml
+  - oci-repository.yaml
+  - secrets.yaml
+patches:
+  - target:
+      group: helm.toolkit.fluxcd.io
+      kind: HelmRelease
+      name: tars-orchestrator
+    path: helmrelease-patch.yaml
+  - target:
+      group: extensions.agents.x-k8s.io
+      kind: SandboxTemplate
+      name: agy-cluster-dev-template
+    path: sandbox-template-patch.yaml
+  - target:
+      group: extensions.agents.x-k8s.io
+      kind: SandboxTemplate
+      name: agy-cluster-dev-template-ro
+    path: sandbox-template-patch.yaml

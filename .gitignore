@@ -22,3 +22,6 @@ __pycache__/
 .env
 .env.*
 oauth-tmp/
+
+# e2e environment (kubeconfig, API token, diagnostics)
+.e2e/

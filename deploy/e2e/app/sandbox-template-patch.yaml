@@ -1,0 +1,60 @@
+# Hands clones the fixture repo from the in-cluster git server instead of GitHub.
+# The `test` ops fail the build if the production template's layout changes.
+- op: test
+  path: /spec/podTemplate/spec/containers/0/name
+  value: hands
+- op: replace
+  path: /spec/podTemplate/spec/containers/0/image
+  value: ghcr.io/b0bby31/tars/tars-hands:e2e
+- op: test
+  path: /spec/podTemplate/spec/containers/0/env/0/name
+  value: REPO_URL
+- op: replace
+  path: /spec/podTemplate/spec/containers/0/env/0/value
+  value: git://tars-git.tars-e2e.svc.cluster.local:9418/fixture.git
+# agent-sandbox's secure default (no networkPolicy) blocks all private egress and
+# forces public DNS resolvers (8.8.8.8/1.1.1.1), so Hands could not resolve or
+# reach the in-cluster git server. An explicit Managed policy keeps a
+# NetworkPolicy enforced, restores cluster DNS, and opens only what e2e needs.
+- op: add
+  path: /spec/networkPolicy
+  value:
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: agent-sandbox-system
+            podSelector:
+              matchLabels:
+                app: sandbox-router
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: tars-e2e
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: tars-git
+        ports:
+          - protocol: TCP
+            port: 9418
+      - to:
+          - ipBlock:
+              cidr: 0.0.0.0/0
+              except:
+                - 10.0.0.0/8
+                - 172.16.0.0/12
+                - 192.168.0.0/16
+                - 169.254.0.0/16

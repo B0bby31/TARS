@@ -1,0 +1,26 @@
+# Go sandbox-router for the e2e cluster. The agent-sandbox release manifests
+# install the controller and extensions but not the router, so it is pulled
+# from the same tag. The version must match AGENT_SANDBOX_VERSION in
+# hack/e2e/common.sh (up.sh checks this).
+#
+# networkpolicy.yaml is left out: e2e does not enforce network policy yet
+# (no Cilium tier), and its egress rules are written for production topologies.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agent-sandbox-system
+resources:
+  - https://raw.githubusercontent.com/kubernetes-sigs/agent-sandbox/v1.0.14/sandbox-router/deploy/serviceaccount.yaml
+  - https://raw.githubusercontent.com/kubernetes-sigs/agent-sandbox/v1.0.14/sandbox-router/deploy/rbac.yaml
+  - https://raw.githubusercontent.com/kubernetes-sigs/agent-sandbox/v1.0.14/sandbox-router/deploy/deployment.yaml
+  - https://raw.githubusercontent.com/kubernetes-sigs/agent-sandbox/v1.0.14/sandbox-router/deploy/service.yaml
+images:
+  - name: registry.k8s.io/agent-sandbox/sandbox-router-go
+    newTag: v1.0.14
+patches:
+  - target:
+      kind: Deployment
+      name: sandbox-router
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 1

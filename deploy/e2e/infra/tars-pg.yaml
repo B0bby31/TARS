@@ -1,0 +1,17 @@
+# Single-instance PostgreSQL for the orchestrator. The name and namespace match
+# the cnpg.io/cluster: tars-pg selector in deploy/networkpolicies. CNPG writes
+# the connection URI to Secret tars-pg-app (key: uri); up.sh copies it into
+# tars-orchestrator-secrets as DATABASE_URL.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: tars-pg
+  namespace: agent-orchestrator
+spec:
+  instances: 1
+  storage:
+    size: 1Gi
+  bootstrap:
+    initdb:
+      database: tars
+      owner: tars

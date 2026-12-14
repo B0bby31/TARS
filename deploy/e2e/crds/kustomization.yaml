@@ -1,0 +1,7 @@
+# Pass 1 of the e2e deploy: CRDs, applied and Established before anything that
+# uses them (AgentProfile/SkillPack objects in deploy/profiles).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../crds/agentprofiles.tars.io.yaml
+  - ../../crds/skillpacks.tars.io.yaml
