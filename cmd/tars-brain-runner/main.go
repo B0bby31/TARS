@@ -59,6 +59,7 @@ func runSeedHome() error {
 		HomeDir:       envOrDefault("HOME", defaultHomeDir),
 		OAuthSeedDir:  envOrDefault("OAUTH_SEED_DIR", defaultOAuthSeedDir),
 		TaskCfgDir:    envOrDefault("TASK_CFG_DIR", defaultTaskCfgDir),
+		TaskSecretDir: envOrDefault("TASK_SECRET_DIR", contract.TaskSecretDir),
 		SkillPacksDir: envOrDefault("SKILL_PACKS_DIR", contract.SkillPacksDir),
 		SettingsFile:  envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile),
 	})

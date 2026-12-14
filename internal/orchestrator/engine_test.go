@@ -599,6 +599,8 @@ func TestEngineCancelTaskSameLockStripeNoDeadlock(t *testing.T) {
 		t.Fatal("CancelTask deadlocked across colliding lock stripes")
 	}
 
+	engine.waitForCascades()
+
 	child, err := memStore.GetTask(context.Background(), childID)
 	if err != nil || child.Status != store.StatusCancelled {
 		t.Fatalf("expected child Cancelled, got %+v err=%v", child, err)
@@ -897,6 +899,8 @@ func TestEngineCancelTaskMidRunAndCascade(t *testing.T) {
 		t.Fatalf("expected parent Cancelled, got %s", cancelled.Status)
 	}
 
+	engine.waitForCascades()
+
 	child, err := memStore.GetTask(context.Background(), childID)
 	if err != nil {
 		t.Fatal(err)
@@ -915,6 +919,7 @@ func TestEngineCancelTaskMidRunAndCascade(t *testing.T) {
 	if err != nil || again.Status != store.StatusCancelled {
 		t.Fatalf("expected idempotent cancel, got task=%+v err=%v", again, err)
 	}
+	engine.waitForCascades()
 }
 
 func TestEngineReconcileMissingJobMarksFailed(t *testing.T) {
@@ -1050,12 +1055,27 @@ func TestEngineAdmissionCapsRunningTasks(t *testing.T) {
 	}
 
 	hands := &mockHandsProvider{sandboxID: "sb-1"}
-	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(), hands)
+	runningJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "agy-brain-running1",
+			Namespace: cfg.OrchestratorNamespace,
+			Labels: map[string]string{
+				"task-id":                      "running1",
+				"role":                         "brain",
+				"app.kubernetes.io/managed-by": ManagedByLabel,
+			},
+		},
+	}
+	engine := NewEngine(cfg, memStore, fake.NewSimpleClientset(runningJob), hands)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		engine.processQueuedTask(ctx, "queued01")
+		engine.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
 	}()
 
 	// The only slot is held by running1, so queued01 must wait without claiming Hands.
@@ -1073,8 +1093,8 @@ func TestEngineAdmissionCapsRunningTasks(t *testing.T) {
 	if _, err := memStore.MarkTerminal(ctx, "running1", store.StatusSucceeded, now, "", nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	engine.triggerReconcile()
 	waitForStatus(t, memStore, "queued01", store.StatusRunning)
-	<-done
 }
 
 func TestEngineAdmissionReleasesWorkerWhenCancelledWhileWaiting(t *testing.T) {

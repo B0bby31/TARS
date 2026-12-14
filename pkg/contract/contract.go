@@ -27,6 +27,10 @@ const (
 	OutputSchemaFile = "output_schema.json"
 	// SkillPacksDir is the read-only mount root for SkillPack volumes.
 	SkillPacksDir = "/skill-packs"
+	// TaskSecretDir is the read-only Secret mount containing ephemeral per-task MCP credentials.
+	TaskSecretDir = "/task-secret"
+	// MCPTokenFile is the filename holding the task-scoped Bearer token inside TaskSecretDir.
+	MCPTokenFile = "token"
 )
 
 // Capabilities specifies harness-neutral tool restrictions for a Brain run.
@@ -58,10 +62,11 @@ type MCPServer struct {
 	Headers   map[string]string `json:"headers,omitempty"`
 }
 
-// Validate checks that MCPConfig defines at least one server with a non-empty URL.
+// Validate checks that MCPConfig defines a non-nil server map (which may be
+// empty for hands-free pure-reasoning profiles) and valid server URLs.
 func (m MCPConfig) Validate() error {
-	if len(m.MCPServers) == 0 {
-		return errors.New("mcpServers must contain at least one server")
+	if m.MCPServers == nil {
+		return errors.New("mcpServers must not be nil")
 	}
 	for name, srv := range m.MCPServers {
 		if strings.TrimSpace(name) == "" {

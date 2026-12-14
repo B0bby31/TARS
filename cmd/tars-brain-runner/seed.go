@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ type seedConfig struct {
 	HomeDir       string
 	OAuthSeedDir  string
 	TaskCfgDir    string
+	TaskSecretDir string
 	SkillPacksDir string
 	SettingsFile  string
 }
@@ -43,12 +45,12 @@ func seedHome(cfg seedConfig) error {
 		return fmt.Errorf("seed oauth state: %w", err)
 	}
 
-	if err := copyFile(
-		filepath.Join(cfg.TaskCfgDir, "mcp_config.json"),
-		filepath.Join(geminiConfigDir, "mcp_config.json"),
-		0o600,
+	if err := seedMCPConfig(
+		cfg.TaskCfgDir,
+		cfg.TaskSecretDir,
+		filepath.Join(geminiConfigDir, contract.MCPConfigFile),
 	); err != nil {
-		return fmt.Errorf("copy mcp_config.json: %w", err)
+		return fmt.Errorf("seed %s: %w", contract.MCPConfigFile, err)
 	}
 
 	manifest, err := loadSkillsManifest(cfg.TaskCfgDir)
@@ -98,6 +100,64 @@ func seedHome(cfg seedConfig) error {
 // passes it to agy via --settings.
 func seededSettingsPath(homeDir string) string {
 	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json")
+}
+
+func seedMCPConfig(taskCfgDir, taskSecretDir, dstPath string) error {
+	srcPath := filepath.Join(taskCfgDir, contract.MCPConfigFile)
+	if taskSecretDir == "" {
+		return copyFile(srcPath, dstPath, 0o600)
+	}
+	tokenPath := filepath.Join(taskSecretDir, contract.MCPTokenFile)
+	rawToken, err := os.ReadFile(tokenPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return copyFile(srcPath, dstPath, 0o600)
+	}
+	if err != nil {
+		return fmt.Errorf("read task MCP token %s: %w", tokenPath, err)
+	}
+	token := strings.TrimSpace(string(rawToken))
+	if token == "" {
+		return errors.New("task MCP token is empty")
+	}
+
+	rawCfg, err := os.ReadFile(srcPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", srcPath, err)
+	}
+	var mcpCfg contract.MCPConfig
+	if err := contract.DecodeObject(rawCfg, &mcpCfg, true); err != nil {
+		return fmt.Errorf("parse %s: %w", contract.MCPConfigFile, err)
+	}
+	if err := mcpCfg.Validate(); err != nil {
+		return fmt.Errorf("validate %s: %w", contract.MCPConfigFile, err)
+	}
+	srv, ok := mcpCfg.MCPServers["tars"]
+	if !ok {
+		return errors.New(`mcp_config.json missing "tars" server for task token`)
+	}
+	if srv.Headers == nil {
+		srv.Headers = make(map[string]string, 1)
+	}
+	srv.Headers["Authorization"] = "Bearer " + token
+	mcpCfg.MCPServers["tars"] = srv
+
+	if err := mcpCfg.Validate(); err != nil {
+		return fmt.Errorf("validate rendered %s: %w", contract.MCPConfigFile, err)
+	}
+	rendered, err := json.MarshalIndent(mcpCfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", contract.MCPConfigFile, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return fmt.Errorf("create dir for %s: %w", dstPath, err)
+	}
+	if err := os.WriteFile(dstPath, rendered, 0o600); err != nil {
+		return fmt.Errorf("write %s: %w", dstPath, err)
+	}
+	if err := os.Chmod(dstPath, 0o600); err != nil {
+		return fmt.Errorf("chmod %s: %w", dstPath, err)
+	}
+	return nil
 }
 
 func seedOAuthState(oauthSeedDir, homeDir string) error {

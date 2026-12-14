@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	defaultServiceAccountDir  = "/var/run/secrets/kubernetes.io/serviceaccount"
-	defaultOAuthSecretName    = "agy-oauth-bundle"
-	defaultOAuthSecretNS      = "agent-orchestrator"
-	maxSecretArchiveBytes int = 700 << 10 // ~700 KiB raw so base64 stays below K8s 1 MiB Secret limit
+	defaultServiceAccountDir     = "/var/run/secrets/kubernetes.io/serviceaccount"
+	defaultOAuthSecretName       = "agy-oauth-bundle"
+	defaultOAuthSecretNS         = "agent-orchestrator"
+	maxSecretArchiveBytes    int = 700 << 10 // ~700 KiB raw so base64 stays below K8s 1 MiB Secret limit
 )
 
 type k8sClientConfig struct {

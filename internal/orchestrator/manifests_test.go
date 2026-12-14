@@ -161,9 +161,9 @@ func TestBuildBrainJobBatchV1AndRestrictedPSS(t *testing.T) {
 
 	podTmpl := job.Spec.Template
 	wantLabels := map[string]string{
-		"task-id":                    "1234abcd",
-		"role":                       "brain",
-		"depth":                      "1",
+		"task-id":                      "1234abcd",
+		"role":                         "brain",
+		"depth":                        "0",
 		"app.kubernetes.io/managed-by": ManagedByLabel,
 	}
 	if !reflect.DeepEqual(podTmpl.Labels, wantLabels) {
@@ -277,5 +277,55 @@ func TestBuildBrainJobEnforcesMinTTLAfterFinished(t *testing.T) {
 	}
 	if *job.Spec.TTLSecondsAfterFinished != 60 {
 		t.Fatalf("TTLSecondsAfterFinished = %d, want 60", *job.Spec.TTLSecondsAfterFinished)
+	}
+}
+
+func TestBuildBrainJobWithSettingsRoleAndDepthLabels(t *testing.T) {
+	cfg := defaultTestConfig()
+
+	cases := []struct {
+		name      string
+		settings  BrainSettings
+		wantRole  string
+		wantDepth string
+	}{
+		{
+			name:      "top-level worker depth 0",
+			settings:  DefaultBrainSettings(cfg),
+			wantRole:  "brain",
+			wantDepth: "0",
+		},
+		{
+			name: "spawned child worker depth 1",
+			settings: func() BrainSettings {
+				s := DefaultBrainSettings(cfg)
+				s.Depth = 1
+				return s
+			}(),
+			wantRole:  "brain",
+			wantDepth: "1",
+		},
+		{
+			name: "meta-orchestrator depth 0",
+			settings: func() BrainSettings {
+				s := DefaultBrainSettings(cfg)
+				s.Depth = 0
+				s.IsMetaOrchestrator = true
+				return s
+			}(),
+			wantRole:  "orchestrator",
+			wantDepth: "0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			job := BuildBrainJobWithSettings(cfg, tc.settings, "t1234", "agy-brain-t1234", "task-cfg-t1234", "prompt", 60)
+			for _, lbls := range []map[string]string{job.Labels, job.Spec.Template.Labels} {
+				if lbls["role"] != tc.wantRole || lbls["depth"] != tc.wantDepth {
+					t.Fatalf("labels = %v, want role=%s depth=%s", lbls, tc.wantRole, tc.wantDepth)
+				}
+			}
+		})
 	}
 }

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/b0bby31/tars/pkg/contract"
 )
 
 func writeSkillFile(t *testing.T, dir, rel, content string) string {
@@ -302,6 +305,85 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "max size") {
 			t.Fatalf("expected byte limit error, got %v", err)
+		}
+	})
+}
+
+func TestSeedHomeInjectsMCPTokenFromSecret(t *testing.T) {
+	t.Run("injects bearer token into tars server", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		taskCfg := filepath.Join(root, "task-cfg")
+		taskSecret := filepath.Join(root, "task-secret")
+
+		writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"tars":{"serverUrl":"http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080/mcp"}}}`)
+		writeSkillFile(t, taskCfg, "POLICY.md", "# Meta Policy\n")
+		writeSkillFile(t, taskSecret, "token", "tars_pt1.parent01.deadbeef\n")
+
+		if err := seedHome(seedConfig{
+			HomeDir:       home,
+			TaskCfgDir:    taskCfg,
+			TaskSecretDir: taskSecret,
+			SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
+		}); err != nil {
+			t.Fatalf("seedHome failed: %v", err)
+		}
+
+		dst := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+		raw, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatalf("read seeded mcp_config.json: %v", err)
+		}
+		var cfg contract.MCPConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("unmarshal seeded mcp_config.json: %v", err)
+		}
+		if got := cfg.MCPServers["tars"].Headers["Authorization"]; got != "Bearer tars_pt1.parent01.deadbeef" {
+			t.Fatalf("Authorization = %q, want Bearer tars_pt1.parent01.deadbeef", got)
+		}
+		info, err := os.Stat(dst)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("seeded mcp_config mode = %v, want 0600 (err=%v)", info.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("rejects empty token file", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		taskCfg := filepath.Join(root, "task-cfg")
+		taskSecret := filepath.Join(root, "task-secret")
+		writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"tars":{"serverUrl":"http://tars-orchestrator/mcp"}}}`)
+		writeSkillFile(t, taskCfg, "POLICY.md", "# Policy\n")
+		writeSkillFile(t, taskSecret, "token", "   \n")
+
+		err := seedHome(seedConfig{
+			HomeDir:       home,
+			TaskCfgDir:    taskCfg,
+			TaskSecretDir: taskSecret,
+			SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
+		})
+		if err == nil || !strings.Contains(err.Error(), "empty") {
+			t.Fatalf("expected empty token error, got %v", err)
+		}
+	})
+
+	t.Run("rejects missing tars server when token present", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		taskCfg := filepath.Join(root, "task-cfg")
+		taskSecret := filepath.Join(root, "task-secret")
+		writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
+		writeSkillFile(t, taskCfg, "POLICY.md", "# Policy\n")
+		writeSkillFile(t, taskSecret, "token", "tars_pt1.abc.def")
+
+		err := seedHome(seedConfig{
+			HomeDir:       home,
+			TaskCfgDir:    taskCfg,
+			TaskSecretDir: taskSecret,
+			SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
+		})
+		if err == nil || !strings.Contains(err.Error(), `missing "tars"`) {
+			t.Fatalf("expected missing tars server error, got %v", err)
 		}
 	})
 }

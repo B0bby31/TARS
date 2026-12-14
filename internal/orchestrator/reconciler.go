@@ -24,7 +24,8 @@ func (e *Engine) Start(ctx context.Context) {
 	e.recoverOnStartup(ctx)
 
 	var wg sync.WaitGroup
-	for i := 0; i < e.cfg.MaxConcurrentTasks; i++ {
+	workers := max(e.partitionLimit(false)+e.partitionLimit(true), 2)
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -68,6 +69,7 @@ func (e *Engine) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			wg.Wait()
+			e.shutdownCascades()
 			return
 		case <-e.reconcileCh:
 			if err := e.ReconcileOnce(ctx); err != nil {
@@ -145,6 +147,10 @@ func (e *Engine) recoverClaimingHandsTask(ctx context.Context, task *store.Task)
 		return
 	}
 
+	// createBrainResources creates Job -> Secret (for meta-orchestrators) -> ConfigMap
+	// in strict order, so seeing both Job and ConfigMap proves the Secret already exists
+	// without requiring secrets:get RBAC. If the ConfigMap is missing, cleanup deletes Job,
+	// Secret, and ConfigMap best-effort and marks the task Failed.
 	if jobErr == nil && cmErr == nil {
 		runningAt := job.CreationTimestamp.Time.UTC()
 		if runningAt.IsZero() {
@@ -175,37 +181,89 @@ func (e *Engine) ReconcileOnce(ctx context.Context) error {
 	}
 
 	activeIDs := make(map[string]bool, len(active))
-	var activeJobs, activeClaims int
+	metaByID := make(map[string]bool, len(active))
+	var activeJobs, activeClaims, inFlightWorkers, inFlightOrchestrators int
 	for _, task := range active {
 		activeIDs[task.TaskID] = true
+		isMeta, taskUsesHands := e.classifyTask(task)
+		metaByID[task.TaskID] = isMeta
 		switch task.Status {
 		case store.StatusClaimingHands:
-			activeClaims++
+			if taskUsesHands {
+				activeClaims++
+			}
+			if isMeta {
+				inFlightOrchestrators++
+			} else {
+				inFlightWorkers++
+			}
 		case store.StatusRunning:
 			activeJobs++
-			activeClaims++
+			if taskUsesHands {
+				activeClaims++
+			}
+			if isMeta {
+				inFlightOrchestrators++
+			} else {
+				inFlightWorkers++
+			}
 		}
 	}
 	e.metrics.ActiveBrainJobs.Set(float64(activeJobs))
 	e.metrics.ActiveHandsClaims.Set(float64(activeClaims))
 
+	terminatedInPass := make(map[string]store.TaskStatus)
+	terminalParentStatus := make(map[string]store.TaskStatus)
 	for _, task := range active {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if task.ParentTaskID != nil {
+			parentID := *task.ParentTaskID
+			parentTermStatus, hasParentTerm := terminatedInPass[parentID]
+			if !hasParentTerm && !activeIDs[parentID] {
+				if cached, cachedOK := terminalParentStatus[parentID]; cachedOK {
+					parentTermStatus = cached
+				} else if parent, pErr := e.store.GetTask(ctx, parentID); pErr == nil && parent.Status.IsTerminal() {
+					parentTermStatus = parent.Status
+					terminalParentStatus[parentID] = parentTermStatus
+				} else {
+					terminalParentStatus[parentID] = ""
+				}
+			}
+			if parentTermStatus.IsTerminal() {
+				if task.Status == store.StatusRunning {
+					if childTerm, rErr := e.reconcileRunningTaskLocked(ctx, task, true); rErr == nil && childTerm.IsTerminal() {
+						continue
+					}
+				}
+				e.dispatchChildCancel(task.TaskID, "parent task "+string(parentTermStatus))
+				continue
+			}
+		}
 		switch task.Status {
 		case store.StatusQueued:
 			if !e.hasActiveWorker(task.TaskID) && !e.isQueued(task.TaskID) {
-				_ = e.enqueueTask(task.TaskID)
+				isMeta := metaByID[task.TaskID]
+				inFlight := &inFlightWorkers
+				if isMeta {
+					inFlight = &inFlightOrchestrators
+				}
+				if *inFlight < e.partitionLimit(isMeta) && e.enqueueTask(task.TaskID) {
+					*inFlight++
+				}
 			}
 		case store.StatusClaimingHands:
 			if !e.hasActiveWorker(task.TaskID) {
 				e.recoverClaimingHandsTask(ctx, task)
 			}
 		case store.StatusRunning:
-			if err := e.reconcileRunningTask(ctx, task); err != nil {
+			termStatus, err := e.reconcileRunningTask(ctx, task)
+			if err != nil {
 				e.metrics.ReconcilerErrorsTotal.Inc()
 				slog.Warn("reconcile task failed", "task_id", task.TaskID, "error", err)
+			} else if termStatus.IsTerminal() {
+				terminatedInPass[task.TaskID] = termStatus
 			}
 		}
 	}
@@ -255,14 +313,25 @@ func (e *Engine) sweepTerminalJobs(ctx context.Context, activeIDs map[string]boo
 	}
 }
 
-func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) error {
+func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) (store.TaskStatus, error) {
+	termStatus, err := e.reconcileRunningTaskLocked(ctx, task, false)
+	if err != nil {
+		return "", err
+	}
+	if termStatus.IsTerminal() {
+		e.dispatchCascadeCancel(task.TaskID, "parent task "+string(termStatus))
+	}
+	return termStatus, nil
+}
+
+func (e *Engine) reconcileRunningTaskLocked(ctx context.Context, task *store.Task, onlyCompleted bool) (store.TaskStatus, error) {
 	lock := e.taskLock(task.TaskID)
 	lock.Lock()
 	defer lock.Unlock()
 
 	latest, err := e.store.GetTask(ctx, task.TaskID)
 	if err != nil || latest.Status != store.StatusRunning {
-		return err
+		return "", err
 	}
 
 	jobName := latest.BrainJobName
@@ -272,15 +341,15 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 
 	job, jobErr := e.kubeClient.BatchV1().Jobs(e.cfg.OrchestratorNamespace).Get(ctx, jobName, metav1.GetOptions{})
 	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
-		return fmt.Errorf("get brain job %s: %w", jobName, jobErr)
+		return "", fmt.Errorf("get brain job %s: %w", jobName, jobErr)
 	}
 	jobMissing := apierrors.IsNotFound(jobErr)
 
 	pods, podsErr := e.kubeClient.CoreV1().Pods(e.cfg.OrchestratorNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("task-id=%s,role=brain", latest.TaskID),
+		LabelSelector: fmt.Sprintf("task-id=%s,role in (brain,orchestrator)", latest.TaskID),
 	})
 	if podsErr != nil {
-		return fmt.Errorf("list brain pods for %s: %w", latest.TaskID, podsErr)
+		return "", fmt.Errorf("list brain pods for %s: %w", latest.TaskID, podsErr)
 	}
 
 	if len(pods.Items) > 0 {
@@ -304,51 +373,48 @@ func (e *Engine) reconcileRunningTask(ctx context.Context, task *store.Task) err
 					errMsg = "brain pod failed"
 				}
 			}
-			e.finishRunningTask(ctx, latest, termStatus, errMsg, &logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, termStatus, errMsg, &logs), nil
 		}
 	}
 
 	if !jobMissing && job != nil {
 		if jobHasDeadlineExceeded(job) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
-			e.finishRunningTask(ctx, latest, store.StatusTimedOut, "brain job exceeded activeDeadlineSeconds", logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, store.StatusTimedOut, "brain job exceeded activeDeadlineSeconds", logs), nil
 		}
 		if jobHasCondition(job, batchv1.JobFailed) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
 			if e.taskDeadlinePassed(latest) {
-				e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs)
-				return nil
+				return e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs), nil
 			}
-			e.finishRunningTask(ctx, latest, store.StatusFailed, "brain job failed", logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, store.StatusFailed, "brain job failed", logs), nil
 		}
 		if jobHasCondition(job, batchv1.JobComplete) {
 			logs := e.bestEffortPodLogs(ctx, pods.Items)
-			e.finishRunningTask(ctx, latest, store.StatusSucceeded, "", logs)
-			return nil
+			return e.finishRunningTask(ctx, latest, store.StatusSucceeded, "", logs), nil
 		}
 	}
 
+	if onlyCompleted {
+		return "", nil
+	}
+
 	if jobMissing && len(pods.Items) == 0 {
-		e.finishRunningTask(
+		return e.finishRunningTask(
 			ctx,
 			latest,
 			store.StatusFailed,
 			"brain job missing before logs could be archived (deleted externally or expired by TTL)",
 			nil,
-		)
-		return nil
+		), nil
 	}
 
 	if e.taskDeadlinePassed(latest) {
 		logs := e.bestEffortPodLogs(ctx, pods.Items)
-		e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs)
-		return nil
+		return e.finishRunningTask(ctx, latest, store.StatusTimedOut, e.timeoutMessage(latest), logs), nil
 	}
 
-	return nil
+	return "", nil
 }
 
 // taskDeadlinePassed reports whether the task has exceeded timeout_seconds,
@@ -384,7 +450,7 @@ func (e *Engine) finishRunningTask(
 	status store.TaskStatus,
 	errMsg string,
 	logs *string,
-) {
+) store.TaskStatus {
 	var cleanLogs *string
 	var resultJSON []byte
 	if logs != nil {
@@ -414,10 +480,11 @@ func (e *Engine) finishRunningTask(
 	if err != nil {
 		e.metrics.ReconcilerErrorsTotal.Inc()
 		slog.Warn("failed persisting terminal task status", "task_id", task.TaskID, "status", status, "error", err)
-		return
+		return ""
 	}
 	if ok {
 		e.observeTerminalMetrics(task, status, finishedAt)
+		e.triggerReconcile()
 	}
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -425,6 +492,10 @@ func (e *Engine) finishRunningTask(
 	if !e.cleanupTaskResources(cleanupCtx, task) {
 		e.addPendingCleanup(task)
 	}
+	if ok {
+		return status
+	}
+	return ""
 }
 
 func jobHasCondition(job *batchv1.Job, condType batchv1.JobConditionType) bool {

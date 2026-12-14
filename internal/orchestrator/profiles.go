@@ -23,6 +23,8 @@ const DefaultProfileName = "default"
 const (
 	harnessAgy           = "agy"
 	providerAgentSandbox = "agent-sandbox"
+	providerNone         = "none"
+	defaultMaxChildren   = 5
 
 	profileSourceCRD     = "crd"
 	profileSourceBuiltin = "builtin"
@@ -36,6 +38,14 @@ var (
 	ErrProfileNotRunnable = errors.New("profile is not runnable")
 	// ErrProfilesNotSynced means the AgentProfile cache has not synced yet.
 	ErrProfilesNotSynced = errors.New("agent profiles are not synced yet")
+	// ErrChildProfileNotAllowed means a parent profile cannot spawn the requested child profile.
+	ErrChildProfileNotAllowed = errors.New("child profile is not allowed by parent profile")
+	// ErrMaxChildrenExceeded means a parent task already reached maxChildren.
+	ErrMaxChildrenExceeded = errors.New("parent task reached maxChildren limit")
+	// ErrMaxDepthExceeded means a task exceeded the maximum orchestration recursion depth (1).
+	ErrMaxDepthExceeded = errors.New("task depth limit exceeded (max depth is 1)")
+	// ErrParentNotActive means a parent task is already terminal and cannot spawn children.
+	ErrParentNotActive = errors.New("parent task is no longer active")
 )
 
 // readOnlyHandsTools is the Brain allowlist for read-only profiles that do not
@@ -87,18 +97,19 @@ func (s *StaticProfileSource) HasSynced() bool { return true }
 
 // ProfileInfo is the GET /v1/profiles representation of a profile.
 type ProfileInfo struct {
-	Name         string                 `json:"name"`
-	Description  string                 `json:"description,omitempty"`
-	Source       string                 `json:"source"`
-	Harness      string                 `json:"harness"`
-	Image        string                 `json:"image"`
-	Skills       []v1alpha1.SkillRef    `json:"skills,omitempty"`
-	PolicyFrom   *v1alpha1.PolicyFromRef `json:"policy_from,omitempty"`
-	Hands        ProfileHandsInfo       `json:"hands"`
-	OutputSchema json.RawMessage        `json:"output_schema,omitempty"`
-	Runnable     bool                   `json:"runnable"`
-	Problems     []string               `json:"problems,omitempty"`
-	Warnings     []string               `json:"warnings,omitempty"`
+	Name          string                      `json:"name"`
+	Description   string                      `json:"description,omitempty"`
+	Source        string                      `json:"source"`
+	Harness       string                      `json:"harness"`
+	Image         string                      `json:"image"`
+	Skills        []v1alpha1.SkillRef         `json:"skills,omitempty"`
+	PolicyFrom    *v1alpha1.PolicyFromRef     `json:"policy_from,omitempty"`
+	Hands         ProfileHandsInfo            `json:"hands"`
+	Orchestration *v1alpha1.OrchestrationSpec `json:"orchestration,omitempty"`
+	OutputSchema  json.RawMessage             `json:"output_schema,omitempty"`
+	Runnable      bool                        `json:"runnable"`
+	Problems      []string                    `json:"problems,omitempty"`
+	Warnings      []string                    `json:"warnings,omitempty"`
 }
 
 // ProfileHandsInfo summarizes a profile's Hands configuration.
@@ -274,13 +285,35 @@ func (e *Engine) profileProblems(p *v1alpha1.AgentProfile) []string {
 		if strings.TrimSpace(spec.Hands.Warmpool) == "" {
 			problems = append(problems, "hands.warmpool must be set for provider agent-sandbox")
 		}
-	case "none":
-		problems = append(problems, `hands.provider "none" is not supported until Milestone 4 (meta-orchestrator)`)
+	case providerNone:
 	default:
-		problems = append(problems, fmt.Sprintf("hands.provider %q is not supported (only %q)", spec.Hands.Provider, providerAgentSandbox))
+		problems = append(problems, fmt.Sprintf("hands.provider %q is not supported (only %q or %q)", spec.Hands.Provider, providerAgentSandbox, providerNone))
 	}
 	if spec.Orchestration != nil && spec.Orchestration.AllowSpawn {
-		problems = append(problems, "orchestration.allowSpawn is not supported until Milestone 4 (/mcp)")
+		if spec.Hands.Provider != providerNone {
+			problems = append(problems, `orchestration.allowSpawn requires hands.provider "none"`)
+		}
+		if spec.Orchestration.MaxChildren < 0 {
+			problems = append(problems, "orchestration.maxChildren must be >= 0")
+		}
+		if len(spec.Orchestration.AllowedChildProfiles) == 0 {
+			problems = append(problems, "orchestration.allowedChildProfiles must list at least one child profile when allowSpawn is true")
+		}
+		for _, child := range spec.Orchestration.AllowedChildProfiles {
+			if child == "" || child != strings.TrimSpace(child) || len(child) > 253 || !profileNameRE.MatchString(child) {
+				problems = append(problems, fmt.Sprintf("orchestration.allowedChildProfiles entry %q must be a valid Kubernetes object name without whitespace", child))
+				continue
+			}
+			if child == p.Metadata.Name {
+				problems = append(problems, "orchestration.allowedChildProfiles must not include self")
+				continue
+			}
+			if e.profiles != nil {
+				if cp, ok := e.profiles.GetProfile(child); ok && cp.Spec.Orchestration != nil && cp.Spec.Orchestration.AllowSpawn {
+					problems = append(problems, fmt.Sprintf("allowed child profile %q cannot enable allowSpawn (max depth is 1)", child))
+				}
+			}
+		}
 	}
 	if manifest := skillsManifestFor(&spec); manifest != nil {
 		if err := manifest.Validate(); err != nil {
@@ -366,6 +399,16 @@ func (e *Engine) profileWarnings(p *v1alpha1.AgentProfile) []string {
 	if p.Spec.Hands.ReadOnly && slices.ContainsFunc(p.Spec.Hands.AllowedTools, allowsSandboxWrites) {
 		warnings = append(warnings, "hands.readOnly is true but allowedTools permit sandbox writes; Hands will reject them")
 	}
+	if p.Spec.Orchestration != nil && p.Spec.Orchestration.AllowSpawn && e.profiles != nil {
+		for _, child := range p.Spec.Orchestration.AllowedChildProfiles {
+			if child == "" || child != strings.TrimSpace(child) || child == DefaultProfileName {
+				continue
+			}
+			if _, ok := e.profiles.GetProfile(child); !ok {
+				warnings = append(warnings, fmt.Sprintf("allowed child profile %q not found", child))
+			}
+		}
+	}
 	return warnings
 }
 
@@ -410,10 +453,11 @@ func (e *Engine) ListProfiles() []ProfileInfo {
 				ReadOnly:     p.Spec.Hands.ReadOnly,
 				AllowedTools: capabilitiesFor(&p.Spec).AllowedTools,
 			},
-			OutputSchema: p.Spec.OutputSchema,
-			Runnable:     len(problems) == 0,
-			Problems:     problems,
-			Warnings:     e.profileWarnings(p),
+			Orchestration: p.Spec.Orchestration,
+			OutputSchema:  p.Spec.OutputSchema,
+			Runnable:      len(problems) == 0,
+			Problems:      problems,
+			Warnings:      e.profileWarnings(p),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -431,9 +475,14 @@ func (e *Engine) ProfilesSynced() bool {
 func capabilitiesFor(spec *v1alpha1.AgentProfileSpec) contract.Capabilities {
 	allowed := slices.Clone(spec.Hands.AllowedTools)
 	if len(allowed) == 0 {
-		if spec.Hands.ReadOnly {
+		switch {
+		case spec.Orchestration != nil && spec.Orchestration.AllowSpawn:
+			allowed = []string{"mcp(tars/*)"}
+		case spec.Hands.Provider == providerNone:
+			allowed = nil
+		case spec.Hands.ReadOnly:
 			allowed = slices.Clone(readOnlyHandsTools)
-		} else {
+		default:
 			allowed = []string{"mcp(sandbox/*)"}
 		}
 	}

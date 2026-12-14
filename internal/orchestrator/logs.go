@@ -120,7 +120,7 @@ func (e *Engine) FollowLogsSSE(ctx context.Context, taskID string, tailLines *in
 					// Trigger/run single-task reconciliation to check if task is now terminal.
 					e.triggerReconcile()
 					reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 10*time.Second)
-					_ = e.reconcileRunningTask(reconcileCtx, current)
+					_, _ = e.reconcileRunningTask(reconcileCtx, current)
 					cancelReconcile()
 
 					after, afterErr := e.store.GetTask(streamCtx, taskID)

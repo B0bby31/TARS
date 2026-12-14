@@ -44,6 +44,7 @@ func WithProfileLister(l ProfileLister) ServerOption {
 type TaskService interface {
 	SubmitTask(ctx context.Context, req SubmitTaskRequest) (*store.Task, error)
 	GetTask(ctx context.Context, taskID string) (*store.Task, error)
+	GetTaskTree(ctx context.Context, taskID string) (*TaskTreeNode, error)
 	CancelTask(ctx context.Context, taskID string) (*store.Task, error)
 	SnapshotLogs(ctx context.Context, taskID string, tailLines *int64) (string, error)
 	FollowLogsSSE(ctx context.Context, taskID string, tailLines *int64, w http.ResponseWriter) error
@@ -196,6 +197,20 @@ func NewServer(cfg Config, svc TaskService, dbPinger DBPinger, metrics *Metrics,
 		writeJSON(w, http.StatusOK, task)
 	})
 
+	apiMux.HandleFunc("GET /v1/tasks/{task_id}/tree", func(w http.ResponseWriter, r *http.Request) {
+		taskID := r.PathValue("task_id")
+		tree, err := svc.GetTaskTree(r.Context(), taskID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"detail": "task not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, tree)
+	})
+
 	apiMux.HandleFunc("GET /v1/tasks/{task_id}/logs", func(w http.ResponseWriter, r *http.Request) {
 		taskID := r.PathValue("task_id")
 		q := r.URL.Query()
@@ -278,6 +293,10 @@ func NewServer(cfg Config, svc TaskService, dbPinger DBPinger, metrics *Metrics,
 	}
 
 	rootMux.Handle("/v1/", BearerAuthMiddleware(cfg.APIToken, apiMux))
+	if mcpSvc, ok := svc.(MCPService); ok {
+		mcpHandler := mcpserver.NewStatelessHandler(NewOrchestratorMCPServer(mcpSvc))
+		rootMux.Handle("/mcp", MCPAuthMiddleware(cfg.APIToken, mcpSvc, mcpHandler))
+	}
 	return rootMux
 }
 

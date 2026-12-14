@@ -88,7 +88,47 @@ func TestResolveProfileForSubmit(t *testing.T) {
 		Profiles: map[string]*v1alpha1.AgentProfile{
 			"security-reviewer": securityReviewer(),
 			"no-hands":          bad(func(p *v1alpha1.AgentProfile) { p.Spec.Hands.Provider = "none" }),
-			"spawner":           bad(func(p *v1alpha1.AgentProfile) { p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{AllowSpawn: true} }),
+			"spawner-ok": bad(func(p *v1alpha1.AgentProfile) {
+				p.Metadata.Name = "spawner-ok"
+				p.Spec.Hands = v1alpha1.HandsSpec{Provider: "none"}
+				p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{
+					AllowSpawn:           true,
+					MaxChildren:          3,
+					AllowedChildProfiles: []string{"security-reviewer"},
+				}
+			}),
+			"spawner-with-hands": bad(func(p *v1alpha1.AgentProfile) {
+				p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{
+					AllowSpawn:           true,
+					AllowedChildProfiles: []string{"security-reviewer"},
+				}
+			}),
+			"spawner-no-children": bad(func(p *v1alpha1.AgentProfile) {
+				p.Spec.Hands = v1alpha1.HandsSpec{Provider: "none"}
+				p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{AllowSpawn: true}
+			}),
+			"spawner-self-child": bad(func(p *v1alpha1.AgentProfile) {
+				p.Metadata.Name = "spawner-self-child"
+				p.Spec.Hands = v1alpha1.HandsSpec{Provider: "none"}
+				p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{
+					AllowSpawn:           true,
+					AllowedChildProfiles: []string{"spawner-self-child"},
+				}
+			}),
+			"spawner-nested": bad(func(p *v1alpha1.AgentProfile) {
+				p.Spec.Hands = v1alpha1.HandsSpec{Provider: "none"}
+				p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{
+					AllowSpawn:           true,
+					AllowedChildProfiles: []string{"spawner-ok"},
+				}
+			}),
+			"spawner-untrimmed-child": bad(func(p *v1alpha1.AgentProfile) {
+				p.Spec.Hands = v1alpha1.HandsSpec{Provider: "none"}
+				p.Spec.Orchestration = &v1alpha1.OrchestrationSpec{
+					AllowSpawn:           true,
+					AllowedChildProfiles: []string{" security-reviewer"},
+				}
+			}),
 			"policy-from-missing": bad(func(p *v1alpha1.AgentProfile) {
 				p.Spec.Policy = ""
 				p.Spec.PolicyFrom = &v1alpha1.PolicyFromRef{SkillPackRef: "missing-policies", Path: "p.md"}
@@ -114,7 +154,7 @@ func TestResolveProfileForSubmit(t *testing.T) {
 	}
 	e, _ := newProfileEngine(t, src, fake.NewSimpleClientset(), &mockHandsProvider{})
 
-	for _, name := range []string{"", "default", "security-reviewer", "policy-from-ok"} {
+	for _, name := range []string{"", "default", "security-reviewer", "policy-from-ok", "no-hands", "spawner-ok"} {
 		if _, snapshot, _, err := e.resolveProfileForSubmit(name); err != nil || len(snapshot) == 0 {
 			t.Errorf("%q: snapshot=%s err=%v", name, snapshot, err)
 		}
@@ -122,7 +162,7 @@ func TestResolveProfileForSubmit(t *testing.T) {
 	if _, _, _, err := e.resolveProfileForSubmit("nope"); !errors.Is(err, ErrProfileNotFound) {
 		t.Errorf("unknown profile: %v", err)
 	}
-	for _, name := range []string{"no-hands", "spawner", "policy-from-missing", "claude", "bad-schema", "no-prompt", "empty-tool", "no-warm-pool"} {
+	for _, name := range []string{"spawner-with-hands", "spawner-no-children", "spawner-self-child", "spawner-nested", "spawner-untrimmed-child", "policy-from-missing", "claude", "bad-schema", "no-prompt", "empty-tool", "no-warm-pool"} {
 		if _, _, _, err := e.resolveProfileForSubmit(name); !errors.Is(err, ErrProfileNotRunnable) {
 			t.Errorf("%s: want ErrProfileNotRunnable, got %v", name, err)
 		}
@@ -453,7 +493,7 @@ func TestProfilesEndpointAndReadiness(t *testing.T) {
 	}
 	o := byName["orchestrator"]
 	joined := strings.Join(o.Problems, ";")
-	if o.Runnable || !strings.Contains(joined, "Milestone 4") || !strings.Contains(joined, `SkillPack "core-workflows" not found`) {
+	if o.Runnable || !strings.Contains(joined, `SkillPack "core-workflows" not found`) {
 		t.Fatalf("orchestrator = %+v", o)
 	}
 
@@ -548,7 +588,7 @@ func TestStarterProfilesManifest(t *testing.T) {
 	}
 
 	e, _ := newProfileEngine(t, &StaticProfileSource{Profiles: profiles, SkillPacks: skillPacks}, fake.NewSimpleClientset(), &mockHandsProvider{})
-	want := map[string]bool{"k8s-gitops": true, "security-reviewer": true, "tdd-implementer": true, "orchestrator": false}
+	want := map[string]bool{"k8s-gitops": true, "security-reviewer": true, "tdd-implementer": true, "orchestrator": true}
 	if len(profiles) != len(want) {
 		t.Fatalf("profiles in manifest: %d, want %d", len(profiles), len(want))
 	}

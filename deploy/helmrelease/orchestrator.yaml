@@ -32,12 +32,14 @@ spec:
               tag: latest
             env:
               ORCHESTRATOR_NAMESPACE: agent-orchestrator
+              ORCHESTRATOR_URL: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080
               SANDBOX_NAMESPACE: agent-sandboxes
               SANDBOX_WARMPOOL: agy-cluster-dev-pool
               SANDBOX_ROUTER_URL: http://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080 # match Service name in agent-sandbox-system (e.g. sandbox-router-svc or sandbox-router)
               BRAIN_IMAGE: ghcr.io/b0bby31/tars/agy-brain:latest
               OAUTH_SECRET_NAME: agy-oauth-bundle
               MAX_CONCURRENT_TASKS: "4"
+              MAX_CONCURRENT_ORCHESTRATORS: "2"
               LOG_RETENTION_DAYS: "30"
             envFrom:
               - secretRef:
@@ -92,6 +94,11 @@ spec:
             - apiGroups: [""]
               resources: ["configmaps"]
               verbs: ["create", "get", "delete"]
+            # get/list/watch are intentionally omitted so tars-orchestrator can
+            # never read agy-oauth-bundle or tars-orchestrator-secrets.
+            - apiGroups: [""]
+              resources: ["secrets"]
+              verbs: ["create", "delete"]
             - apiGroups: [""]
               resources: ["pods", "pods/log"]
               verbs: ["get", "list", "watch"]

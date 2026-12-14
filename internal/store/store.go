@@ -69,6 +69,7 @@ type TaskStore interface {
 	Ping(ctx context.Context) error
 	CreateTask(ctx context.Context, task *Task) error
 	GetTask(ctx context.Context, taskID string) (*Task, error)
+	// ListActiveTasks and ListChildTasks omit archived LogsText; use GetTask to retrieve logs.
 	ListActiveTasks(ctx context.Context) ([]*Task, error)
 	ListChildTasks(ctx context.Context, parentTaskID string) ([]*Task, error)
 	MarkClaimingHands(ctx context.Context, taskID, claimName, claimNamespace string, startedAt time.Time) (bool, error)

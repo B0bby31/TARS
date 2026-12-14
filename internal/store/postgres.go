@@ -85,6 +85,13 @@ const taskSelectColumns = `
 	running_at, finished_at, result_json, logs_text, profile_spec, skill_packs
 `
 
+const taskSelectColumnsWithoutLogs = `
+	task_id, parent_task_id, depth, profile, status, prompt, branch_prefix,
+	repo_url, branch_name, timeout_seconds, hands_claim_name, hands_namespace,
+	hands_sandbox_id, brain_job_name, error_message, created_at, started_at,
+	running_at, finished_at, result_json, NULL::text AS logs_text, profile_spec, skill_packs
+`
+
 func scanTask(row pgx.Row) (*Task, error) {
 	var t Task
 	var status string
@@ -198,10 +205,11 @@ func (s *PostgresStore) GetTask(ctx context.Context, taskID string) (*Task, erro
 	return scanTask(row)
 }
 
-// ListActiveTasks returns all tasks in non-terminal statuses ordered by created_at ascending.
+// ListActiveTasks returns all tasks in non-terminal statuses ordered by created_at ascending
+// without archived logs_text.
 func (s *PostgresStore) ListActiveTasks(ctx context.Context) ([]*Task, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+taskSelectColumns+`
+		SELECT `+taskSelectColumnsWithoutLogs+`
 		FROM tasks
 		WHERE status IN ($1, $2, $3)
 		ORDER BY created_at ASC
@@ -222,10 +230,11 @@ func (s *PostgresStore) ListActiveTasks(ctx context.Context) ([]*Task, error) {
 	return tasks, rows.Err()
 }
 
-// ListChildTasks returns all tasks whose parent_task_id matches parentTaskID.
+// ListChildTasks returns all tasks whose parent_task_id matches parentTaskID
+// without archived logs_text.
 func (s *PostgresStore) ListChildTasks(ctx context.Context, parentTaskID string) ([]*Task, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+taskSelectColumns+`
+		SELECT `+taskSelectColumnsWithoutLogs+`
 		FROM tasks
 		WHERE parent_task_id = $1
 		ORDER BY created_at ASC
