@@ -269,9 +269,9 @@ Represents a repository or project directory registered with the backend.
 - `kind`: `"git_remote"` or `"local_path"`.
 - `location`: Remote repository URL (for `"git_remote"`) or absolute local path (for `"local_path"`).
 
-### 3.4 `Session`
+### 3.4 `Session` (`GET /v1/sessions/{sessionId}`)
 
-A `Session` maps 1-to-1 to an AG-UI 1.0 `threadId` and hosts zero or more sequential `Run`s.
+A `Session` is an AG-UI 1.0 thread: its `sessionId` **is** the AG-UI `threadId` (the same string, named `sessionId` on this API's own resources and `threadId` inside AG-UI objects). It hosts one or more sequential `Run`s. Also returned in `GET /v1/sessions` (list) and in the `202` response of `POST /v1/sessions`.
 
 ```json
 {
@@ -351,9 +351,9 @@ Three explicit clocks govern session longevity without ambiguity:
 | `closed` | Permanently terminated (`closedAt` set). |
 | `error` | Unrecoverable startup or backend failure (`errorMessage` set). |
 
-### 3.5 `Run`
+### 3.5 `Run` (`GET /v1/sessions/{sessionId}/runs/{runId}`)
 
-Represents a single execution turn inside a `Session` (maps 1-to-1 to AG-UI 1.0 `runId`):
+Represents a single execution turn inside a `Session` (maps 1-to-1 to AG-UI 1.0 `runId`). Also returned in `GET /v1/sessions/{sessionId}/runs` (list) and in the `202` responses of `POST /v1/sessions` and `POST /v1/sessions/{sessionId}/cancel`:
 
 ```json
 {
