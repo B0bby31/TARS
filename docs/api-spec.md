@@ -655,6 +655,41 @@ Strict **AG-UI 1.0 `RunAgentInput`** endpoint that creates a session (if `thread
 }
 ```
 
+#### `GET /v1/sessions/{sessionId}`
+Returns `200 Session` (`404 NOT_FOUND` if unknown).
+
+#### `GET /v1/sessions/{sessionId}/tree`
+Returns `200 SessionTreeNode` rooted at `sessionId`, including any spawned child sessions.
+
+#### `GET /v1/sessions/{sessionId}/messages`
+Returns the canonical persisted AG-UI 1.0 `messages` history for a session (already stripped of `role: "activity"` messages) so a client answering from `/v1/interrupts` or attaching to a child session can construct a valid `RunAgentInput` without replaying the entire event stream:
+
+```json
+{
+  "sessionId": "sess_01JQ8X7K2V9M4B6P",
+  "latestRunId": "run_01JQ8X7M99Z11111",
+  "seq": 88,
+  "messages": [
+    {
+      "id": "msg_1",
+      "role": "user",
+      "content": "Verify the checkout flow on staging."
+    },
+    {
+      "id": "msg_2",
+      "role": "assistant",
+      "content": "I need permission to merge pull request #42."
+    }
+  ]
+}
+```
+
+- `latestRunId`: The last completed run incorporated into this snapshot (`null` if no run has completed yet).
+- `seq`: The event sequence boundary of this snapshot:
+  - When **no run is `running`**: the sequence number of `latestRunId`'s terminal event (`0` if no run has completed yet).
+  - When a run is **`running`**: the snapshot reflects history **immediately before the active run's `RUN_STARTED`**, with `seq` set to `activeRun.startSeq - 1` (`0` if Run #1 is active).
+- Following up immediately with `GET /v1/sessions/{sessionId}/events?afterSeq=<seq>` therefore begins cleanly at the active run's `RUN_STARTED` (satisfying AG-UI 1.0's `RUN_STARTED`-first rule with zero missed message or tool-call start frames), and clients merge `RUN_STARTED.input.messages` by `id`.
+
 #### `GET /v1/sessions/{sessionId}/runs` & `GET /v1/sessions/{sessionId}/runs/{runId}`
 - `GET /runs`: Returns `200 { "items": [Run], "nextCursor": "..." }`.
 - `GET /runs/{runId}`: Returns `200 Run` (including validated `result`, `usage`, and `error`).
