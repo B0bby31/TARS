@@ -1155,9 +1155,9 @@ components:
     # Live views & artifacts
     # ------------------------------------------------------------------
     LiveViewKind:
-      description: Extensible. Known values are `browser_cdp`, `terminal_pty`, and `vnc`.
+      description: Extensible. Known values are `vnc` and `terminal_pty` (see `docs/live-views.md` for wire protocols).
       type: string
-      examples: [browser_cdp, terminal_pty, vnc]
+      examples: [vnc, terminal_pty]
 
     LiveView:
       type: object
@@ -1166,7 +1166,10 @@ components:
         viewId: { type: string }
         sessionId: { $ref: "#/components/schemas/SessionId" }
         kind: { $ref: "#/components/schemas/LiveViewKind" }
-        interactive: { type: boolean }
+        interactive:
+          description: Reserved for a future revision; MUST be `false` (view-only) in v1.
+          type: boolean
+          const: false
         status: { type: string, examples: [active] }
         metadata: { type: object }
 

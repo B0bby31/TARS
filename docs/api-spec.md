@@ -17,7 +17,7 @@ Key design properties:
 - **AG-UI 1.0 Conformance:** To each session, there is an associated `events` endpoint that is conformant to the AG-UI 1.0 specification.
 - **Fleet:** In addition, there is the notion of **fleet** modelling all the concurrent **Sessions**. It has an `events` endpoint following our own spec. 
 - **Reconnect & Multi-Viewer Safety:** Session and fleet SSE streams stamp every event with a monotonic integer `seq` (`id: <seq>`) and honor `Last-Event-ID`, allowing clients to close, refresh, sleep, or open multiple tabs without losing events.
-- **Capability-Gated Extensions:** Optional features such as live media views (browser screencasts, interactive terminals) and downloadable artifacts are advertised via `GET /v1/capabilities` so frontends can enable UI panels dynamically without backend-specific branching.
+- **Capability-Gated Extensions:** Optional features such as live media views (view-only VNC graphical/browser views and terminal streams) and downloadable artifacts are advertised via `GET /v1/capabilities` so frontends can enable UI panels dynamically without backend-specific branching.
 
 ### Client-Facing Interaction Model
 
@@ -56,7 +56,7 @@ flowchart LR
 To stay consistent across the entire REST + SSE surface and match AG-UI 1.0 directly:
 
 - **JSON property names, path parameters, and query parameters** across the entire API — both fleet/control-plane objects and embedded AG-UI 1.0 objects — use **`camelCase`** (e.g., `sessionId`, `runId`, `idleTtlSeconds`, `nextCursor`, `threadId`, `inputTokens`).
-- **Enum string values** use lowercase `snake_case` (e.g., `"awaiting_interrupt"`, `"timed_out"`, `"git_remote"`, `"browser_cdp"`, alongside AG-UI 1.0's `"resolved"`, `"cancelled"`, `"interrupt"`).
+- **Enum string values** use lowercase `snake_case` (e.g., `"awaiting_interrupt"`, `"timed_out"`, `"git_remote"`, `"terminal_pty"`, alongside AG-UI 1.0's `"resolved"`, `"cancelled"`, `"interrupt"`).
 - **Fleet SSE event names** (`GET /v1/events`) use lowercase dot-separated `<resource>.<action>` strings (e.g., `"session.updated"`, `"interrupt.created"`).
 - **Error codes and AG-UI event `type` discriminators** use `SCREAMING_SNAKE_CASE` (e.g., `"PROFILE_NOT_RUNNABLE"`, `"TOOL_CALL_START"`).
 
@@ -163,7 +163,7 @@ Allows a client to discover what a backend supports at connection time without h
     "workspaces": true,
     "artifacts": true,
     "historyEditing": false,
-    "liveViews": ["browser_cdp"]
+    "liveViews": ["vnc", "terminal_pty"]
   }
 }
 ```
@@ -180,7 +180,7 @@ Describes an available agent configuration, embedding standard AG-UI 1.0 `AgentC
 ```json
 {
   "name": "e2e-browser",
-  "description": "Run end-to-end browser verification with live screencast streaming.",
+  "description": "Run end-to-end browser verification with a live VNC view.",
   "runnable": true,
   "problems": [],
   "warnings": [],
@@ -221,7 +221,7 @@ Describes an available agent configuration, embedding standard AG-UI 1.0 `AgentC
       "interrupts": true
     },
     "custom": {
-      "liveViews": ["browser_cdp"],
+      "liveViews": ["vnc"],
       "artifacts": true
     }
   },
@@ -462,11 +462,10 @@ Wraps the exact AG-UI 1.0 `Interrupt` object with its session and run identifier
 {
   "viewId": "vw_01JQ8X7P44Z",
   "sessionId": "sess_01JQ8X7K2V9M4B6P",
-  "kind": "browser_cdp",
+  "kind": "vnc",
   "interactive": false,
   "status": "active",
   "metadata": {
-    "mimeType": "image/jpeg",
     "width": 1280,
     "height": 800
   }
@@ -484,7 +483,8 @@ When the client is ready to connect to the media stream, it calls `POST /v1/sess
 }
 ```
 
-- `kind`: `"browser_cdp" | "terminal_pty" | "vnc"` (extensible).
+- `kind`: `"vnc" | "terminal_pty"` (extensible). See [live-views.md](./live-views.md) for the wire protocol of each view type.
+- `interactive`: Reserved for a future specification revision; **MUST be `false` in v1** (all v1 live views are view-only with no human takeover).
 - `token`: Short-lived credential minted exclusively by `POST /views/{viewId}/token` and **never** emitted inside SSE event streams or `GET` responses.
 - WebSocket authentication: browser clients offer `Sec-WebSocket-Protocol: live-view-v1, bearer.<token>`. The stream server MUST validate the token and reply with **only `Sec-WebSocket-Protocol: live-view-v1`** in its `101 Switching Protocols` response (never echoing `bearer.<token>` back, and always selecting a subprotocol offered by the client so browsers do not abort the handshake). Non-browser clients MAY pass `Authorization: Bearer <token>`. Tokens MUST NOT be placed in URL query strings.
 
@@ -547,7 +547,7 @@ data: {"seq":107,"type":"interrupt.resolved","sessionId":"sess_01JQ8X7K2V9M4B6P"
 
 id: 108
 event: view.updated
-data: {"seq":108,"type":"view.updated","sessionId":"sess_01JQ8X7K2V9M4B6P","viewId":"vw_01JQ8X7P44Z","kind":"browser_cdp","status":"active","timestamp":"2026-12-17T00:11:50Z"}
+data: {"seq":108,"type":"view.updated","sessionId":"sess_01JQ8X7K2V9M4B6P","viewId":"vw_01JQ8X7P44Z","kind":"vnc","status":"active","timestamp":"2026-12-17T00:11:50Z"}
 
 id: 109
 event: artifact.created
@@ -732,7 +732,7 @@ Backends that do not enable these capabilities in `GET /v1/capabilities` return 
 
 | Method & Path | Response | Description |
 | --- | --- | --- |
-| `GET /v1/sessions/{sessionId}/views` | `200 { items: LiveView[] }` | Lists active live views (`browser_cdp`, `terminal_pty`, `vnc`) without minting credentials. |
+| `GET /v1/sessions/{sessionId}/views` | `200 { items: LiveView[] }` | Lists active live views (`vnc`, `terminal_pty`; see [live-views.md](./live-views.md)) without minting credentials. |
 | `POST /v1/sessions/{sessionId}/views/{viewId}/token` | `200 LiveViewToken` (`Cache-Control: no-store`) | Mints a fresh short-lived viewer `token` and `streamUrl` for connecting to the view. |
 | `GET /v1/sessions/{sessionId}/artifacts` | `200 { items: Artifact[], nextCursor? }` | Lists persisted artifacts produced across runs in this session. |
 | `GET /v1/sessions/{sessionId}/artifacts/{artifactId}` | `302`, `200` bytes, or `200` JSON | By default redirects (`302`) or streams bytes for `fetch()` clients. With `Accept: application/json` (or `?redirect=false`), returns `200 { "artifactId": "...", "presignedUrl": "...", "expiresAt": "..." }` (`Cache-Control: no-store`) for browser `<a href>` / `<img>` elements. |
@@ -774,7 +774,7 @@ All persisted events for a session (`seq = 1, 2, ...`) form **one logical AG-UI 
 
 ### 5.4 Live Views & Artifacts in the AG-UI Timeline
 
-- **Live Views:** When an agent opens a live browser or terminal view, the backend emits an AG-UI `ACTIVITY_SNAPSHOT` (`activityType: "live_view"`, `content: { "viewId": "vw_...", "kind": "browser_cdp", "status": "active" }`) with **no credentials inside the event**. The client calls `POST /v1/sessions/{sessionId}/views/{viewId}/token` to obtain the short-lived `streamUrl` + `token`.
+- **Live Views:** When an agent opens a live browser or terminal view, the backend emits an AG-UI `ACTIVITY_SNAPSHOT` (`activityType: "live_view"`, `content: { "viewId": "vw_...", "kind": "vnc", "status": "active" }`) with **no credentials inside the event**. The client calls `POST /v1/sessions/{sessionId}/views/{viewId}/token` to obtain the short-lived `streamUrl` + `token`.
 - **Artifacts:** Produced files (screenshots, traces, reports, diffs) are referenced via `TOOL_CALL_RESULT` `ContentPart` URLs or `ACTIVITY_SNAPSHOT` (`activityType: "artifact"`) pointing to `/v1/sessions/{sessionId}/artifacts/{artifactId}`.
 - Per AG-UI 1.0, clients MUST strip `role: "activity"` messages from `RunAgentInput.messages` before sending subsequent runs.
 
