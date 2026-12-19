@@ -1,6 +1,6 @@
-# Agent Orchestration API Specification (v1 — Draft)
+# Agent Orchestration API Specification (v1)
 
-> **Status:** Draft specification (v1 contract)  
+> **Status:** v1 specification  
 > **Audience:** Frontend / client developers and backend implementers  
 > **Wire Protocols:** HTTP REST + Server-Sent Events (SSE) + [AG-UI 1.0](https://docs.ag-ui.com/spec/1.0/index.md)
 

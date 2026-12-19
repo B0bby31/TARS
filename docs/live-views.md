@@ -1,6 +1,6 @@
 # Live Views Protocol Specification
 
-> **Status:** Draft companion specification (v1)  
+> **Status:** v1 companion specification  
 > **Parent Contract:** [api-spec.md](./api-spec.md) (§3.8, §4.3, §5.4) · [openapi.yaml](./openapi.yaml)  
 > **Supported Kinds:** `vnc`, `terminal_pty`  
 > **Mode (v1):** Strictly view-only (`interactive: false`) — no user input or human takeover.

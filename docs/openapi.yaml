@@ -3,8 +3,8 @@ jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 
 info:
   title: Agent Orchestration API
-  version: 1.0.0-draft
-  summary: Machine-readable contract for docs/api-spec.md (v1 draft).
+  version: 1.0.0
+  summary: Machine-readable contract for docs/api-spec.md (v1).
   description: |
     This document is the machine-readable companion of [api-spec.md](./api-spec.md).
     When the two disagree, api-spec.md is authoritative and this file has a bug.
