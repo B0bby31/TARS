@@ -1,0 +1,1320 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+
+info:
+  title: Agent Orchestration API
+  version: 1.0.0
+  summary: Machine-readable contract for docs/api-spec.md (v1).
+  description: |
+    This document is the machine-readable companion of [api-spec.md](./api-spec.md).
+    When the two disagree, api-spec.md is authoritative and this file has a bug.
+
+    **AG-UI 1.0 types are not redefined here.** They are referenced from the vendored,
+    unmodified AG-UI 1.0 schema at `ag-ui/1.0/schema.json`.
+
+    **What this file covers:** every REST path, parameter, status code, the error
+    envelope, all resource shapes, the `forwardedProps.session` options, and the
+    payload of each fleet event.
+
+    **What it cannot express** (see api-spec.md §5, and test by hand):
+
+    - SSE stream behaviour: event ordering, `seq` monotonicity, replay, `Last-Event-ID`,
+      compaction, and the rule that every opened stream ends with a terminal event.
+      SSE responses are typed as `text/event-stream` strings; the schema of one frame's
+      `data` payload is named in each response description.
+    - State rules: which session status allows which call, idempotent replay by
+      `threadId` + `runId`, and message-history matching.
+
+    **Forward compatibility:** objects defined by this API are open. Clients MUST ignore
+    unrecognized fields, capability flags, and fleet event types. AG-UI objects are closed
+    by the AG-UI schema; per AG-UI 1.0 a receiver strips unrecognized members rather than
+    rejecting them, which a validator cannot express.
+
+servers:
+  - url: /v1
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Discovery
+  - name: Fleet
+  - name: Sessions
+  - name: Runs
+  - name: Views
+  - name: Artifacts
+
+paths:
+  /capabilities:
+    get:
+      tags: [Discovery]
+      operationId: getCapabilities
+      summary: Declare backend capabilities and the AG-UI version.
+      responses:
+        "200":
+          description: Backend capabilities.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CapabilitiesResponse"
+        "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /profiles:
+    get:
+      tags: [Discovery]
+      operationId: listProfiles
+      summary: List agent profiles, ordered by name ascending.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of profiles.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileList"
+        "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /workspaces:
+    get:
+      tags: [Discovery]
+      operationId: listWorkspaces
+      summary: List workspaces, ordered by name ascending.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.workspaces` is `false`.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of workspaces.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceList"
+        "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /interrupts:
+    get:
+      tags: [Fleet]
+      operationId: listInterrupts
+      summary: Fleet-wide inbox of currently pending interrupts, newest first.
+      parameters:
+        - name: sessionId
+          in: query
+          schema: { $ref: "#/components/schemas/SessionId" }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of pending interrupts with the fleet watermark.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PendingInterruptList"
+        "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /events:
+    get:
+      tags: [Fleet]
+      operationId: streamFleetEvents
+      summary: Fleet SSE feed of state-change notifications (not AG-UI).
+      description: |
+        With no cursor the stream starts at the current head (live updates only).
+        To synchronize without a race, read `fleetSeq` from the first page of
+        `GET /sessions` and open this stream with `afterSeq=<fleetSeq>`.
+
+        Each frame has `id: <seq>`, `event: <type>`, and a `data` payload that is one
+        JSON object matching `#/components/schemas/FleetEvent`.
+      parameters:
+        - $ref: "#/components/parameters/LastEventId"
+        - $ref: "#/components/parameters/AfterSeq"
+      responses:
+        "200":
+          description: SSE stream; each `data` payload is one `FleetEvent`.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions:
+    get:
+      tags: [Sessions]
+      operationId: listSessions
+      summary: List sessions, newest first.
+      parameters:
+        - name: status
+          in: query
+          description: Comma-separated list of session statuses.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/SessionStatus" }
+        - name: profile
+          in: query
+          schema: { type: string }
+        - name: parentSessionId
+          in: query
+          schema: { $ref: "#/components/schemas/SessionId" }
+        - name: depth
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - name: workspaceId
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of sessions with the fleet watermark.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionList"
+        "401": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+    post:
+      tags: [Sessions, Runs]
+      operationId: runAgent
+      summary: AG-UI 1.0 agent endpoint; creates the session if needed and starts a run.
+      description: |
+        The AG-UI 1.0 HTTP + SSE binding. The body is exactly one AG-UI 1.0
+        `RunAgentInput`. `threadId` is the `sessionId`:
+
+        - Unknown `threadId`: creates the session and starts its first run. Session
+          options are read from `forwardedProps.session`; anything omitted falls back
+          to backend defaults.
+        - Known `threadId`: starts the next run, or resumes an interrupted one when
+          `resume` is present. Session options are fixed at creation; sending different
+          ones returns `422 INVALID_INPUT`.
+
+        The response is selected by `Accept`: `text/event-stream` returns the run as an
+        AG-UI event stream; anything else returns `202` JSON and the run is observed on
+        `GET /sessions/{sessionId}/events`.
+
+        Re-submitting the same `threadId` + `runId` with an identical body is an
+        idempotent replay.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunAgentRequest"
+            examples:
+              createSession:
+                summary: First run on a new session
+                value:
+                  protocolVersion: "1.0"
+                  threadId: sess_01JQ8X7K2V9M4B6P
+                  runId: run_01JQ8X7M99Z11111
+                  messages:
+                    - id: msg_1
+                      role: user
+                      content: Verify the checkout flow on staging and open a PR if tests fail.
+                  forwardedProps:
+                    session:
+                      profile: e2e-browser
+                      workspace:
+                        workspaceId: ws_checkout_app
+                        ref: main
+                        branchPrefix: feat
+                      lifecycle:
+                        runTimeoutSeconds: 900
+                        idleTtlSeconds: 0
+                        maxLifetimeSeconds: 3600
+                        onIdle: close
+              resume:
+                summary: Resume an interrupted run
+                value:
+                  protocolVersion: "1.0"
+                  threadId: sess_01JQ8X7K2V9M4B6P
+                  runId: run_01JQ8X88Z9999999
+                  messages:
+                    - id: msg_1
+                      role: user
+                      content: Verify the checkout flow on staging and open a PR if tests fail.
+                    - id: msg_2
+                      role: assistant
+                      content: "I need permission to merge pull request #42."
+                  resume:
+                    - interruptId: int_01JQ8X88ABCD
+                      status: resolved
+                      payload:
+                        approved: true
+      responses:
+        "200":
+          description: |
+            `Accept: text/event-stream`. SSE stream of the requested run with LF line
+            endings. Each `data` payload is one AG-UI 1.0 event
+            (`#/components/schemas/AgUiEvent`); each frame also carries `id: <seq>`.
+            The stream begins with `RUN_STARTED` (or `RUN_ERROR`) and the server closes
+            it after the run's terminal event.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "202":
+          description: Any other `Accept`. The run was accepted and runs detached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionAndRun"
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Sessions]
+      operationId: getSession
+      summary: Get one session.
+      responses:
+        "200":
+          description: The session.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/tree:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Sessions]
+      operationId: getSessionTree
+      summary: Get the session and all spawned child sessions as a tree.
+      responses:
+        "200":
+          description: The tree rooted at this session.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionTreeNode"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/messages:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Sessions]
+      operationId: getSessionMessages
+      summary: Canonical AG-UI message history, taken at a run boundary.
+      responses:
+        "200":
+          description: The message snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessagesSnapshot"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/runs:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Runs]
+      operationId: listRuns
+      summary: List the session's runs in chronological order.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of runs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunList"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/runs/{runId}:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+      - name: runId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Runs]
+      operationId: getRun
+      summary: Get one run, including its result, usage, and error.
+      responses:
+        "200":
+          description: The run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    post:
+      tags: [Runs]
+      operationId: cancelRun
+      summary: Request cancellation of the active run without closing the session.
+      description: |
+        Cancellation is asynchronous. The run ends with `RUN_FINISHED` carrying the
+        cancelled outcome; a run that was still `queued` emits `RUN_STARTED` followed
+        immediately by that `RUN_FINISHED`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CancelRequest"
+      responses:
+        "202":
+          description: Cancellation accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionAndRun"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/close:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    post:
+      tags: [Sessions]
+      operationId: closeSession
+      summary: Permanently close the session and tear down its resources.
+      parameters:
+        - name: cascade
+          in: query
+          description: Also close child sessions.
+          schema: { type: boolean, default: true }
+      responses:
+        "200":
+          description: The closed session.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/events:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Sessions]
+      operationId: streamSessionEvents
+      summary: AG-UI 1.0 SSE stream for observing, replaying, and reconnecting.
+      description: |
+        Without a cursor this is a cold attach: the server replays the session from its
+        earliest retained run and then continues live. With `Last-Event-ID` or
+        `afterSeq` it streams only events with a greater `seq`.
+
+        Each frame has `id: <seq>`, `event: message`, and a `data` payload that is one
+        AG-UI 1.0 event (`#/components/schemas/AgUiEvent`). The stream stays open across
+        runs and carries `: keepalive` comments.
+      parameters:
+        - $ref: "#/components/parameters/LastEventId"
+        - $ref: "#/components/parameters/AfterSeq"
+        - name: compact
+          in: query
+          description: Compact completed deltas during a cold attach. Defaults to `true` when `afterSeq` is `0`.
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: SSE stream; each `data` payload is one AG-UI 1.0 event.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-cache }
+            X-Accel-Buffering:
+              schema: { type: string, const: "no" }
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/logs:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Sessions]
+      operationId: getSessionLogs
+      summary: Raw diagnostic process or container logs.
+      description: |
+        `Accept: text/event-stream` or `follow=true` streams SSE log events; otherwise
+        the response is a plain-text snapshot.
+      parameters:
+        - name: tail
+          in: query
+          description: Return only the last N lines.
+          schema: { type: integer, minimum: 0 }
+        - name: follow
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Log snapshot or log stream.
+          content:
+            text/plain:
+              schema: { type: string }
+            text/event-stream:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/views:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Views]
+      operationId: listViews
+      summary: List active live views. Never returns credentials.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.liveViews` is empty.
+      responses:
+        "200":
+          description: The session's live views.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LiveViewList"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/views/{viewId}/token:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+      - name: viewId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Views]
+      operationId: mintViewToken
+      summary: Mint a short-lived viewer token and stream URL for a live view.
+      description: |
+        The token is passed on the WebSocket handshake as
+        `Sec-WebSocket-Protocol: live-view-v1, bearer.<token>` and MUST NOT be placed in
+        a URL query string.
+      responses:
+        "200":
+          description: A fresh viewer token.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LiveViewToken"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/artifacts:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Artifacts]
+      operationId: listArtifacts
+      summary: List artifacts produced across the session's runs, newest first.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.artifacts` is `false`.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of artifacts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactList"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /sessions/{sessionId}/artifacts/{artifactId}:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+      - name: artifactId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Artifacts]
+      operationId: downloadArtifact
+      summary: Download an artifact, or get a short-lived presigned URL for it.
+      description: |
+        By default the response is a `302` redirect or the bytes themselves. With
+        `Accept: application/json` or `redirect=false` it is a JSON object carrying a
+        `presignedUrl` usable in `<a href>` and `<img>` elements.
+      parameters:
+        - name: redirect
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        "200":
+          description: The artifact bytes, or a presigned URL as JSON.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactDownload"
+        "302":
+          description: Redirect to a presigned download URL.
+          headers:
+            Location:
+              required: true
+              schema: { type: string, format: uri-reference }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    SessionIdPath:
+      name: sessionId
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/SessionId" }
+    Limit:
+      name: limit
+      in: query
+      description: Page size. The server may clamp it to a documented maximum.
+      schema: { type: integer, minimum: 1, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from a previous page's `nextCursor`.
+      schema: { type: string }
+    AfterSeq:
+      name: afterSeq
+      in: query
+      description: Stream only events with a greater `seq`. Equivalent to `Last-Event-ID`.
+      schema: { type: integer, minimum: 0 }
+    LastEventId:
+      name: Last-Event-ID
+      in: header
+      description: The `seq` of the last event received.
+      schema: { type: integer, minimum: 0 }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: |
+        Optional. Scoped per principal and endpoint path and retained for at least
+        24 hours. Reuse with a different body returns `409 IDEMPOTENCY_CONFLICT`.
+      schema: { type: string, format: uuid }
+
+  responses:
+    Error:
+      description: Error envelope. See `ErrorCode` for the status each code is returned with.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+
+  schemas:
+    # ------------------------------------------------------------------
+    # AG-UI 1.0 (vendored, unmodified)
+    # ------------------------------------------------------------------
+    AgUiEvent:
+      description: One AG-UI 1.0 event; the `data` payload of one session-stream SSE frame.
+      $ref: "ag-ui/1.0/schema.json#/$defs/Event"
+    AgUiRunAgentInput:
+      $ref: "ag-ui/1.0/schema.json#/$defs/RunAgentInput"
+    AgUiMessage:
+      $ref: "ag-ui/1.0/schema.json#/$defs/Message"
+    AgUiInterrupt:
+      $ref: "ag-ui/1.0/schema.json#/$defs/Interrupt"
+    AgUiRunFinishedOutcome:
+      $ref: "ag-ui/1.0/schema.json#/$defs/RunFinishedOutcome"
+    AgUiTokenUsage:
+      $ref: "ag-ui/1.0/schema.json#/$defs/TokenUsage"
+    AgUiAgentCapabilities:
+      $ref: "ag-ui/1.0/schema.json#/$defs/AgentCapabilities"
+
+    # ------------------------------------------------------------------
+    # Common
+    # ------------------------------------------------------------------
+    SessionId:
+      description: The session ID, which is the AG-UI `threadId`.
+      type: string
+      pattern: "^[A-Za-z0-9._-]{1,128}$"
+
+    Timestamp:
+      description: RFC 3339 UTC timestamp.
+      type: string
+      format: date-time
+
+    ErrorCode:
+      description: |
+        Known error codes and the HTTP status each is returned with. Clients should
+        treat an unrecognized code as a generic error of its HTTP status.
+
+        | Code | Status |
+        | --- | --- |
+        | `INVALID_INPUT` | 400 / 422 |
+        | `UNAUTHENTICATED` | 401 |
+        | `FORBIDDEN` | 403 |
+        | `NOT_FOUND` | 404 |
+        | `SESSION_CLOSED` | 409 |
+        | `RUN_ALREADY_ACTIVE` | 409 |
+        | `RUN_NOT_ACTIVE` | 409 |
+        | `RUN_ID_CONFLICT` | 409 |
+        | `HISTORY_MISMATCH` | 409 |
+        | `IDEMPOTENCY_CONFLICT` | 409 |
+        | `INTERRUPT_EXPIRED` | 410 |
+        | `CURSOR_EXPIRED` | 410 |
+        | `PROFILE_NOT_RUNNABLE` | 422 |
+        | `CONCURRENCY_LIMIT` | 429 |
+        | `INTERNAL_ERROR` | 500 |
+        | `CAPABILITY_UNSUPPORTED` | 501 |
+      type: string
+      examples:
+        - INVALID_INPUT
+        - UNAUTHENTICATED
+        - FORBIDDEN
+        - NOT_FOUND
+        - SESSION_CLOSED
+        - RUN_ALREADY_ACTIVE
+        - RUN_NOT_ACTIVE
+        - RUN_ID_CONFLICT
+        - HISTORY_MISMATCH
+        - IDEMPOTENCY_CONFLICT
+        - INTERRUPT_EXPIRED
+        - CURSOR_EXPIRED
+        - PROFILE_NOT_RUNNABLE
+        - CONCURRENCY_LIMIT
+        - INTERNAL_ERROR
+        - CAPABILITY_UNSUPPORTED
+
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { $ref: "#/components/schemas/ErrorCode" }
+            message: { type: string }
+            details:
+              description: |
+                Code-specific detail. `CURSOR_EXPIRED` carries `prunedThroughSeq`.
+              type: object
+
+    # ------------------------------------------------------------------
+    # Discovery
+    # ------------------------------------------------------------------
+    CapabilitiesResponse:
+      type: object
+      required: [apiVersion, backend, version, eventProtocol, capabilities]
+      properties:
+        apiVersion: { type: string, const: "1" }
+        backend:
+          description: Opaque backend identifier. Gate behaviour on `capabilities`, not on this.
+          type: string
+        version: { type: string }
+        eventProtocol: { type: string, const: ag-ui/1.0 }
+        capabilities:
+          description: Clients MUST ignore flags they do not recognize.
+          type: object
+          required:
+            - sessions
+            - sessionTrees
+            - hibernation
+            - interrupts
+            - workspaces
+            - artifacts
+            - historyEditing
+            - liveViews
+          properties:
+            sessions: { type: boolean }
+            sessionTrees: { type: boolean }
+            hibernation: { type: boolean }
+            interrupts: { type: boolean }
+            workspaces: { type: boolean }
+            artifacts: { type: boolean }
+            historyEditing:
+              description: Reserved; MUST be `false` in v1.
+              type: boolean
+              const: false
+            liveViews:
+              description: Supported live-view kinds; empty when live views are unsupported.
+              type: array
+              items: { $ref: "#/components/schemas/LiveViewKind" }
+
+    Profile:
+      type: object
+      required: [name, runnable, capabilities, limits, orchestration]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        runnable: { type: boolean }
+        problems:
+          type: array
+          items: { type: string }
+        warnings:
+          type: array
+          items: { type: string }
+        capabilities: { $ref: "#/components/schemas/AgUiAgentCapabilities" }
+        outputSchema:
+          description: JSON Schema that `Run.result` is validated against, when defined.
+          type: object
+        limits:
+          type: object
+          required:
+            - defaultRunTimeoutSeconds
+            - maxRunTimeoutSeconds
+            - defaultIdleTtlSeconds
+            - maxIdleTtlSeconds
+            - maxLifetimeSeconds
+          properties:
+            defaultRunTimeoutSeconds: { type: integer, minimum: 1 }
+            maxRunTimeoutSeconds: { type: integer, minimum: 1 }
+            defaultIdleTtlSeconds: { type: integer, minimum: 0 }
+            maxIdleTtlSeconds: { type: integer, minimum: 0 }
+            maxLifetimeSeconds: { type: integer, minimum: 1 }
+        orchestration:
+          type: object
+          required: [allowSpawn, allowedChildProfiles, maxChildren]
+          properties:
+            allowSpawn: { type: boolean }
+            allowedChildProfiles:
+              type: array
+              items: { type: string }
+            maxChildren: { type: integer, minimum: 0 }
+        metadata: { type: object }
+
+    ProfileList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Profile" }
+        nextCursor: { type: string }
+
+    WorkspaceKind:
+      type: string
+      enum: [git_remote, local_path]
+
+    Workspace:
+      type: object
+      required: [workspaceId, name, kind, location]
+      properties:
+        workspaceId: { type: string }
+        name: { type: string }
+        kind: { $ref: "#/components/schemas/WorkspaceKind" }
+        location:
+          description: Remote repository URL for `git_remote`; absolute path for `local_path`.
+          type: string
+        defaultRef: { type: string }
+        metadata: { type: object }
+
+    WorkspaceList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Workspace" }
+        nextCursor: { type: string }
+
+    # ------------------------------------------------------------------
+    # Sessions
+    # ------------------------------------------------------------------
+    SessionStatus:
+      type: string
+      enum:
+        - queued
+        - starting
+        - idle
+        - running
+        - awaiting_interrupt
+        - hibernated
+        - closed
+        - error
+
+    OnIdle:
+      type: string
+      enum: [close, hibernate]
+
+    Lifecycle:
+      type: object
+      required: [runTimeoutSeconds, idleTtlSeconds, maxLifetimeSeconds, onIdle]
+      properties:
+        runTimeoutSeconds: { type: integer, minimum: 1 }
+        idleTtlSeconds: { type: integer, minimum: 0 }
+        maxLifetimeSeconds: { type: integer, minimum: 1 }
+        onIdle: { $ref: "#/components/schemas/OnIdle" }
+
+    SessionWorkspace:
+      type: object
+      required: [workspaceId]
+      properties:
+        workspaceId: { type: string }
+        location: { type: string }
+        ref: { type: string }
+        branchPrefix: { type: string }
+        branchName: { type: string }
+
+    Session:
+      type: object
+      required:
+        - sessionId
+        - depth
+        - profile
+        - status
+        - lifecycle
+        - pendingInterruptCount
+        - createdAt
+      properties:
+        sessionId: { $ref: "#/components/schemas/SessionId" }
+        parentSessionId:
+          anyOf:
+            - { $ref: "#/components/schemas/SessionId" }
+            - { type: "null" }
+        depth: { type: integer, minimum: 0 }
+        profile: { type: string }
+        status: { $ref: "#/components/schemas/SessionStatus" }
+        workspace:
+          description: Omitted for profiles that do not operate on a codebase.
+          $ref: "#/components/schemas/SessionWorkspace"
+        lifecycle: { $ref: "#/components/schemas/Lifecycle" }
+        activeRunId: { type: [string, "null"] }
+        latestRunId: { type: [string, "null"] }
+        pendingInterruptCount: { type: integer, minimum: 0 }
+        usage:
+          type: array
+          items: { $ref: "#/components/schemas/AgUiTokenUsage" }
+        createdBy: { type: string }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        startedAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        lastActivityAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        expiresAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        closedAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        errorMessage: { type: [string, "null"] }
+        runtime:
+          description: Opaque backend-specific diagnostic identifiers.
+          type: object
+
+    SessionList:
+      type: object
+      required: [items, fleetSeq]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Session" }
+        fleetSeq:
+          description: Fleet event watermark at snapshot time. Use the first page's value.
+          type: integer
+          minimum: 0
+        nextCursor: { type: string }
+
+    SessionTreeNode:
+      type: object
+      required: [session, children]
+      properties:
+        session: { $ref: "#/components/schemas/Session" }
+        children:
+          type: array
+          items: { $ref: "#/components/schemas/SessionTreeNode" }
+
+    SessionOptions:
+      description: |
+        Session options carried in `forwardedProps.session`. Read only when the request
+        creates the session. Any member that is omitted or `null` falls back to the
+        backend default.
+      type: [object, "null"]
+      properties:
+        profile: { type: [string, "null"] }
+        workspace:
+          type: [object, "null"]
+          required: [workspaceId]
+          properties:
+            workspaceId: { type: string }
+            ref: { type: string }
+            branchPrefix: { type: string }
+        lifecycle:
+          type: [object, "null"]
+          properties:
+            runTimeoutSeconds: { type: integer, minimum: 1 }
+            idleTtlSeconds: { type: integer, minimum: 0 }
+            maxLifetimeSeconds: { type: integer, minimum: 1 }
+            onIdle: { $ref: "#/components/schemas/OnIdle" }
+
+    RunAgentRequest:
+      description: |
+        An AG-UI 1.0 `RunAgentInput`, with two additional constraints from this API:
+        `threadId` must be a valid session ID, and `forwardedProps.session`, when
+        present, must be valid session options. Every other key in `forwardedProps`
+        is passed through untouched.
+      allOf:
+        - $ref: "#/components/schemas/AgUiRunAgentInput"
+        - type: object
+          properties:
+            threadId: { $ref: "#/components/schemas/SessionId" }
+            forwardedProps:
+              properties:
+                session: { $ref: "#/components/schemas/SessionOptions" }
+
+    MessagesSnapshot:
+      type: object
+      required: [sessionId, latestRunId, seq, messages]
+      properties:
+        sessionId: { $ref: "#/components/schemas/SessionId" }
+        latestRunId:
+          description: The last completed run included in this snapshot.
+          type: [string, "null"]
+        seq:
+          description: Sequence boundary of the snapshot; subscribe with `afterSeq=<seq>`.
+          type: integer
+          minimum: 0
+        messages:
+          description: History with activity messages already stripped.
+          type: array
+          items: { $ref: "#/components/schemas/AgUiMessage" }
+
+    # ------------------------------------------------------------------
+    # Runs
+    # ------------------------------------------------------------------
+    RunStatus:
+      type: string
+      enum:
+        - queued
+        - running
+        - succeeded
+        - interrupted
+        - cancelled
+        - failed
+        - timed_out
+
+    RunError:
+      type: object
+      required: [message]
+      properties:
+        code:
+          description: |
+            Open string. Codes defined by this API: `RUN_TIMEOUT`, `SESSION_EXPIRED`.
+          type: string
+        message: { type: string }
+
+    Run:
+      type: object
+      required: [runId, sessionId, status, createdAt]
+      properties:
+        runId: { type: string }
+        sessionId: { $ref: "#/components/schemas/SessionId" }
+        parentRunId: { type: [string, "null"] }
+        status: { $ref: "#/components/schemas/RunStatus" }
+        startSeq:
+          description: Sequence number of the run's first AG-UI event; `null` while `queued`.
+          type: [integer, "null"]
+          minimum: 1
+        outcome:
+          description: Present when the run ended via `RUN_FINISHED`.
+          anyOf:
+            - { $ref: "#/components/schemas/AgUiRunFinishedOutcome" }
+            - { type: "null" }
+        result:
+          description: Structured result, validated against the profile's `outputSchema` when defined.
+        usage:
+          type: array
+          items: { $ref: "#/components/schemas/AgUiTokenUsage" }
+        error:
+          description: Present when the run ended via `RUN_ERROR`.
+          anyOf:
+            - { $ref: "#/components/schemas/RunError" }
+            - { type: "null" }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        startedAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        finishedAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+
+    RunList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Run" }
+        nextCursor: { type: string }
+
+    SessionAndRun:
+      type: object
+      required: [session, run]
+      properties:
+        session: { $ref: "#/components/schemas/Session" }
+        run: { $ref: "#/components/schemas/Run" }
+
+    CancelRequest:
+      type: object
+      properties:
+        runId:
+          description: Cancel only if this is the currently active run.
+          type: string
+
+    # ------------------------------------------------------------------
+    # Interrupts
+    # ------------------------------------------------------------------
+    PendingInterrupt:
+      type: object
+      required: [sessionId, runId, interrupt]
+      properties:
+        sessionId: { $ref: "#/components/schemas/SessionId" }
+        runId: { type: string }
+        interrupt: { $ref: "#/components/schemas/AgUiInterrupt" }
+
+    PendingInterruptList:
+      type: object
+      required: [items, fleetSeq]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/PendingInterrupt" }
+        fleetSeq: { type: integer, minimum: 0 }
+        nextCursor: { type: string }
+
+    # ------------------------------------------------------------------
+    # Live views & artifacts
+    # ------------------------------------------------------------------
+    LiveViewKind:
+      description: Extensible. Known values are `vnc` and `terminal_pty` (see `docs/live-views.md` for wire protocols).
+      type: string
+      examples: [vnc, terminal_pty]
+
+    LiveView:
+      type: object
+      required: [viewId, sessionId, kind, interactive, status]
+      properties:
+        viewId: { type: string }
+        sessionId: { $ref: "#/components/schemas/SessionId" }
+        kind: { $ref: "#/components/schemas/LiveViewKind" }
+        interactive:
+          description: Reserved for a future revision; MUST be `false` (view-only) in v1.
+          type: boolean
+          const: false
+        status: { type: string, examples: [active] }
+        metadata: { type: object }
+
+    LiveViewList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/LiveView" }
+
+    LiveViewToken:
+      type: object
+      required: [viewId, streamUrl, token, expiresAt]
+      properties:
+        viewId: { type: string }
+        streamUrl: { type: string, format: uri }
+        token: { type: string }
+        expiresAt: { $ref: "#/components/schemas/Timestamp" }
+
+    Artifact:
+      type: object
+      required: [artifactId, sessionId, name, mimeType, sizeBytes, createdAt, downloadUrl]
+      properties:
+        artifactId: { type: string }
+        sessionId: { $ref: "#/components/schemas/SessionId" }
+        runId: { type: string }
+        name: { type: string }
+        mimeType: { type: string }
+        sizeBytes: { type: integer, minimum: 0 }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        downloadUrl:
+          description: API path of the artifact download endpoint (requires the Bearer token).
+          type: string
+          format: uri-reference
+
+    ArtifactList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Artifact" }
+        nextCursor: { type: string }
+
+    ArtifactDownload:
+      type: object
+      required: [artifactId, presignedUrl, expiresAt]
+      properties:
+        artifactId: { type: string }
+        presignedUrl: { type: string, format: uri }
+        expiresAt: { $ref: "#/components/schemas/Timestamp" }
+
+    # ------------------------------------------------------------------
+    # Fleet events (GET /events)
+    # ------------------------------------------------------------------
+    FleetEventBase:
+      type: object
+      required: [seq, type, sessionId, timestamp]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        type: { type: string }
+        sessionId: { $ref: "#/components/schemas/SessionId" }
+        timestamp: { $ref: "#/components/schemas/Timestamp" }
+
+    SessionUpdatedEvent:
+      description: Fires on session creation, every status transition, and close. Partial summary.
+      allOf:
+        - $ref: "#/components/schemas/FleetEventBase"
+        - type: object
+          required: [status]
+          properties:
+            type: { const: session.updated }
+            status: { $ref: "#/components/schemas/SessionStatus" }
+            activeRunId: { type: [string, "null"] }
+            pendingInterruptCount: { type: integer, minimum: 0 }
+
+    RunUpdatedEvent:
+      allOf:
+        - $ref: "#/components/schemas/FleetEventBase"
+        - type: object
+          required: [runId, status]
+          properties:
+            type: { const: run.updated }
+            runId: { type: string }
+            status: { $ref: "#/components/schemas/RunStatus" }
+
+    InterruptCreatedEvent:
+      allOf:
+        - $ref: "#/components/schemas/FleetEventBase"
+        - type: object
+          required: [runId, interruptId, reason]
+          properties:
+            type: { const: interrupt.created }
+            runId: { type: string }
+            interruptId: { type: string }
+            reason: { type: string }
+
+    InterruptResolvedEvent:
+      allOf:
+        - $ref: "#/components/schemas/FleetEventBase"
+        - type: object
+          required: [interruptId, status]
+          properties:
+            type: { const: interrupt.resolved }
+            runId:
+              description: The resuming run, when the interrupt was answered by one.
+              type: string
+            interruptId: { type: string }
+            status:
+              type: string
+              enum: [resolved, cancelled]
+
+    ViewUpdatedEvent:
+      allOf:
+        - $ref: "#/components/schemas/FleetEventBase"
+        - type: object
+          required: [viewId, kind, status]
+          properties:
+            type: { const: view.updated }
+            viewId: { type: string }
+            kind: { $ref: "#/components/schemas/LiveViewKind" }
+            status: { type: string }
+
+    ArtifactCreatedEvent:
+      allOf:
+        - $ref: "#/components/schemas/FleetEventBase"
+        - type: object
+          required: [artifactId, name, mimeType]
+          properties:
+            type: { const: artifact.created }
+            runId: { type: string }
+            artifactId: { type: string }
+            name: { type: string }
+            mimeType: { type: string }
+
+    FleetEvent:
+      description: |
+        The `data` payload of one fleet SSE frame. Clients MUST ignore event types they
+        do not recognize; this union lists the types defined in v1.
+      oneOf:
+        - $ref: "#/components/schemas/SessionUpdatedEvent"
+        - $ref: "#/components/schemas/RunUpdatedEvent"
+        - $ref: "#/components/schemas/InterruptCreatedEvent"
+        - $ref: "#/components/schemas/InterruptResolvedEvent"
+        - $ref: "#/components/schemas/ViewUpdatedEvent"
+        - $ref: "#/components/schemas/ArtifactCreatedEvent"
