@@ -1,0 +1,67 @@
+# The `test` ops fail the build if the production template's layout changes.
+# kind has no Kata runtime class and no sandbox node pool.
+- op: remove
+  path: /spec/podTemplate/spec/runtimeClassName
+- op: remove
+  path: /spec/podTemplate/spec/nodeSelector
+- op: remove
+  path: /spec/podTemplate/spec/tolerations
+- op: test
+  path: /spec/podTemplate/spec/containers/0/name
+  value: brain
+- op: replace
+  path: /spec/podTemplate/spec/containers/0/image
+  value: ghcr.io/b0bby31/tars/session-brain:e2e
+# The fake harness needs no model credential.
+- op: remove
+  path: /spec/podTemplate/spec/containers/0/envFrom
+- op: test
+  path: /spec/podTemplate/spec/containers/1/name
+  value: hands
+- op: replace
+  path: /spec/podTemplate/spec/containers/1/image
+  value: ghcr.io/b0bby31/tars/tars-hands:e2e
+- op: add
+  path: /spec/podTemplate/spec/containers/1/env/-
+  value:
+    name: HANDS_INSECURE_REPOSITORIES
+    value: "true"
+# agent-sandbox's default policy blocks private egress and forces public
+# DNS. A Managed policy restores cluster DNS and opens what a session
+# sandbox needs: the orchestrator's internal port and the git server.
+- op: add
+  path: /spec/networkPolicy
+  value:
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: agent-orchestrator
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: tars-orchestrator
+        ports:
+          - protocol: TCP
+            port: 8081
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: tars-e2e
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: tars-git
+        ports:
+          - protocol: TCP
+            port: 9418

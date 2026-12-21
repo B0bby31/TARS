@@ -2,7 +2,7 @@
 
 The orchestrator drives every harness through the Agent Client Protocol, acting as the ACP client ([ADR 0002](../decisions/0002-acp-harness-protocol.md)). This covers the transport and how ACP maps onto AG-UI runs.
 
-**Today:** the client (`internal/acp`), the translator (`internal/bridge`), the link to the engine (`internal/acplink`), the relay (`internal/relay`, `tars-brain-runner relay`) and the attach listener (`internal/attach`) exist and run as local processes. Not yet built: pod identity, `start` preparing a repository, permissions as interrupts (a request is refused), `session/load`, the result tool, and resuming a relay (frames are acknowledged on receipt, and a relay that loses its connection exits).
+**Today:** the client (`internal/acp`), the translator (`internal/bridge`), the link to the engine (`internal/acplink`), the relay (`internal/relay`, `tars-brain-runner relay`) and the attach listener (`internal/attach`) exist and run as local processes; pod identity, `start` preparing a repository and the result tool are built and tested without a cluster. Not yet built: permissions as interrupts (a request is refused), `session/load`, and resuming a relay (frames are acknowledged on receipt, and a relay that loses its connection exits).
 
 ## Transport
 
@@ -106,6 +106,6 @@ When a profile defines `outputSchema`, the agent hands in its result by calling 
 - The tool is a small MCP server built into the runner (`tars-brain-runner result-tool`). The orchestrator lists it in `session/new` as a **stdio** server, so the harness starts it as a child process and the Brain still listens on nothing.
 - It validates the arguments against the schema. On a mismatch it returns the validation error to the agent, which can correct and call again.
 - A valid result goes to the relay, which sends it to the orchestrator in a `result` frame. The orchestrator validates it once more and stores it as `Run.result`.
-- A run that ends without a result fails with `RUN_ERROR`.
+- A run that ends without a result fails with `RUN_ERROR` (`AGENT_ERROR`). An invalid result that reaches the orchestrator is dropped.
 
 The same mechanism serves workers and Meta-Orchestrators, since it needs no Hands.

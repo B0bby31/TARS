@@ -38,7 +38,7 @@ func main() {
 		setUmask(0o002)
 		home, _ := os.UserHomeDir()
 		prepare = &hands.Preparer{
-			Config: cfg, Home: home, Setenv: os.Setenv,
+			Config: cfg, Home: home, Setenv: os.Setenv, Insecure: os.Getenv("HANDS_INSECURE_REPOSITORIES") == "true",
 			TokenURL: os.Getenv("TARS_WORKSPACE_TOKEN_URL"), TokenFile: os.Getenv("TARS_WORKSPACE_TOKEN_FILE"),
 		}
 		cfg.RepoURL = "" // nothing is cloned before the session is known

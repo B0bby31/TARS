@@ -9,6 +9,7 @@ What the design does not settle, and which [phase](./implementation-plan.md) eac
 | 3 | [Sandbox egress](#3-sandbox-egress) | Hardening |
 | 4 | [User identity](#4-user-identity) | Multi-tenant use |
 | 5 | [Specification gaps](#5-specification-gaps) | Nothing |
+| 6 | [The Kubernetes runtime has not run on a cluster](#6-the-kubernetes-runtime-has-not-run-on-a-cluster) | Phase 4's done-when |
 
 ## 1. Harness verification
 
@@ -41,7 +42,9 @@ Claude (`claude-agent-acp` 0.118.1) on macOS on 2026-12-21, as a local process b
 - It reports usage on the prompt response, per turn. `usage_update` carries only the context size.
 - It sends notifications outside ACP (`auth/status_update`, `quota/status_update`) that name the account. The bridge forwards only `session/update`, so none of it reaches a client.
 
-Still to do, hands-on, per harness: start in the distroless image with a read-only root; confirm the model sees no write or execute tool; plant the symlink; plant hostile project configuration; confirm `session/load` replay; HTTP MCP servers with headers; thought chunks and plans from a real harness; a permission request.
+In the image (`build/session-brain.Dockerfile`, linux/arm64, Docker): with a read-only root, no capabilities and no network, `claude-agent-acp` starts and answers `initialize`. No session was created there, for want of a credential in the container.
+
+Still to do, hands-on, per harness: a model turn in the image; confirm the model sees no write or execute tool with the profile's `sessionMeta`; plant the symlink; plant hostile project configuration; confirm `session/load` replay; HTTP MCP servers with headers; thought chunks and plans from a real harness; a permission request.
 
 ## 2. Workspace changes are not in the API
 
@@ -66,10 +69,25 @@ None blocks a phase. TARS's behaviour is stated for each.
 
 - **Logs after the sandbox is gone.** `GET .../logs` has no stated behaviour once the execution environment is gone, and no `501`. TARS returns an empty snapshot.
 - **Malformed parameters and bodies.** `openapi.yaml` documents `422` for `GET /sessions` and `POST /sessions` only. A bad `limit`, `cursor`, `afterSeq`, `Last-Event-ID`, `compact`, `cascade`, `tail` or `follow`, or a malformed `POST .../cancel` body, has no documented response. TARS answers `422 INVALID_INPUT` everywhere (`400` for unparseable JSON), following [api-spec.md §2.6](../api/api-spec.md).
-- **Unknown profile.** §2.6 lists a missing profile under `404 NOT_FOUND`, but `POST /sessions` documents no `404`. TARS answers `422 INVALID_INPUT`.
+- **Unknown profile or workspace.** §2.6 lists a missing profile under `404 NOT_FOUND`, but `POST /sessions` documents no `404`. TARS answers `422 INVALID_INPUT` for both, and for a workspace on a profile that takes none.
+- **Log stream format.** The SSE form of `GET .../logs` has no schema. TARS sends `event: log` with the line as a JSON string.
+- **Workspace token.** `Workspace` has no field saying whether a repository is private. TARS exposes nothing about its token.
 - **A run with nothing new.** A request whose `messages` only repeats the history, with no `resume`, is not addressed. TARS answers `422 INVALID_INPUT`.
 - **Unknown routes and methods.** The error table has no `405`. TARS answers `404 NOT_FOUND`.
 - **`sessions: false`.** The flag exists, but no session endpoint documents `501`. TARS always reports `true`.
+
+## 6. The Kubernetes runtime has not run on a cluster
+
+Phase 4 was built without a cluster. Tested: the runtime against fake Kubernetes clients, with a real relay and harness process attaching warm, being claimed, preparing a workspace and being released; Hands' clone against a local repository; the manifests against the runtime's constants; both kustomizations render.
+
+Not done, and all of it is in phase 4's "done when" and "verify first":
+
+- Nothing was applied to kind or to a Kata cluster. Two containers sharing a volume and `localhost` under Kata, projected tokens with audiences under Pod Security `restricted`, and the pod name in a token review are assumed from documentation.
+- `agent-sandbox` behaviour is assumed from its API types: that a claim's `status.sandbox.name` names the bound `Sandbox`, that the pod is owned by that `Sandbox`, and that a warm pod keeps running when claimed.
+- The kind end-to-end run, the container-separation and symlink security tests, and conformance against a cluster.
+- The Cilium policies in `deploy/sessions/`. `ingress: [{}]` as a deny-all is from Cilium's documentation.
+- Clone time for a real repository.
+- CI builds no `session-brain` image: workflow files could not be changed in this work.
 
 ## Deferred
 

@@ -2,24 +2,26 @@
 
 The container in a [session sandbox](./session-sandbox.md) where repository code is changed and executed. It holds the repository token and is treated as untrusted.
 
-**Today:** `internal/hands` is a Go MCP server in a hardened image with `git`, `gh`, `kubectl`, `helm`, `jq` and `ripgrep`, run as its own sandbox behind `sandbox-router`. The server and guardrails are reused unchanged.
+**Today:** `internal/hands` is a Go MCP server in a hardened image with `git`, `gh`, `kubectl`, `helm`, `jq` and `ripgrep`, run as its own sandbox behind `sandbox-router`. The server and guardrails are reused unchanged. With `HANDS_PREPARE=true` it starts as described below; the task API still uses the bootstrap clone.
 
 ## The container
 
 - MCP server on port 8000, called by the Brain on `localhost`. Nothing outside the pod reaches it.
 - Workspace mounted read-write at `/workspace`; the Brain mounts the same volume read-only.
 - Starts with an empty workspace and no repository token, so one warm pool serves every workspace.
-- Writes group-readable files, since the Brain reads them as another user.
+- Writes group-readable files (umask `002`, a shared `fsGroup`), since the Brain reads them as another user.
 
 ## Preparing the workspace
 
 **Today** Hands clones one configured repository at bootstrap, with `GH_TOKEN` from a mounted Secret.
 
-Once a sandbox is claimed, the runner calls `prepare_workspace(repository, ref, branch)` on Hands, before the harness starts. Hands then:
+Once a sandbox is claimed, the runner posts `{repository, ref, branch}` to `/prepare` on Hands, before the harness starts. It is plain HTTP on the MCP port, not an MCP tool, so it is never among the tools an agent is offered. Hands then:
 
 1. Fetches the repository token for its session from the orchestrator, authenticating as its pod ([credentials](../security/credentials.md#repository-token)).
-2. Clones the repository, checks out the ref and creates the branch.
-3. Refuses any further call to the tool.
+2. Stores the token in git's credential store in its own home, for the repository's host only, fetches the ref and creates the branch. The workspace root is the repository.
+3. Refuses any other request from then on. The same request again is answered without doing anything, so a restarted runner can repeat it.
+
+The runner posts even when the session has no workspace, with an empty repository, which seals the endpoint all the same. Only `https` repositories are accepted (`HANDS_INSECURE_REPOSITORIES=true` adds `git://` and `http://` for tests, and no token is stored for those).
 
 The runner makes this call, not the agent, so the agent can neither skip nor alter it. The token never passes through the Brain.
 

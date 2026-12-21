@@ -2,7 +2,7 @@
 
 The container in a [session sandbox](./session-sandbox.md) that runs the agent harness, holds the model credentials, and reads the workspace.
 
-**Today:** a separate `Job` that runs one headless `agy -p` turn and has no view of the repository. The image (`distroless/cc`, non-root, no shell) and `seed-home` are kept; the headless `run` path is removed.
+**Today:** the task API still runs a `Job` with one headless `agy -p` turn. The session Brain is `build/session-brain.Dockerfile` (`distroless/cc`, non-root, no shell): the runner as `relay`, plus Claude's two binaries or, for tests, the fake harness. The Claude image starts with a read-only root and no capabilities and answers `initialize`; a model turn in the image is unverified.
 
 ## Constraints
 
@@ -37,12 +37,12 @@ ACP carries everything that belongs to a session: the working directory and MCP 
 
 | Input | Becomes |
 | --- | --- |
-| Tool restrictions | The harness's own settings: read and search tools on, write and execute tools off. |
-| Policy | The harness's instruction file. |
-| Skills | Files copied from skill packs into `$HOME`. |
-| Output schema, if any | Read by the result tool. |
+| Tool restrictions, policy | `spec.brain.sessionMeta` of the profile, sent as `_meta` of `session/new` ([ADR 0012](../decisions/0012-harness-options-in-session-meta.md)). For Claude: `claudeCode.options` with `tools: [Read, Grep, Glob]`, `settingSources: []`, `strictMcpConfig`, and the policy appended to the system prompt. |
+| Model credential | An environment variable of the `brain` container, from a Secret only that container references. |
+| Skills | Files copied from skill packs into `$HOME` by `seed-home`. **Not built for the session image.** |
+| Output schema, if any | Passed to the result tool in its environment, from the session's profile snapshot. |
 
-The profile's template mounts these in a ConfigMap, and `seed-home` writes them where the harness expects. Per-harness knowledge lives only in `seed-home` and the image.
+Per-harness knowledge lives in the profile's `sessionMeta`, the image and `seed-home`; the orchestrator has none.
 
 **Today** `pkg/contract` also defines `mcp_config.json` and the task result format, written per task. Those are removed.
 

@@ -98,6 +98,8 @@ type Sandbox struct {
 	WarmPool string
 	// Hands is false for a profile with no Hands container.
 	Hands bool
+	// SessionMeta is the profile's _meta for ACP session/new.
+	SessionMeta string
 }
 
 var _ attach.Backend = (*Runtime)(nil)
@@ -314,6 +316,9 @@ func (r *Runtime) Setup(ctx context.Context, sessionID string) (attach.Setup, er
 	_ = json.Unmarshal(s.ProfileSnapshot, &profile)
 
 	out := attach.Setup{ACP: acplink.Setup{Cwd: WorkspaceDir, ClientVersion: r.Version}}
+	if sandbox.SessionMeta != "" {
+		out.ACP.Meta = json.RawMessage(sandbox.SessionMeta)
+	}
 	if sandbox.Hands {
 		out.ACP.MCPServers = append(out.ACP.MCPServers, acp.MCPServer{Type: "http", Name: "hands", URL: HandsURL})
 	}

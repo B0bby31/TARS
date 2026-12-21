@@ -1,0 +1,309 @@
+# Session sandboxes: one template and warm pool per profile. A warm sandbox
+# holds nothing of any session: its workspace is empty, and its relay is
+# attached to the orchestrator and waiting.
+#
+# Requires a `kata` RuntimeClass and nodes labelled and tainted for
+# sandboxes; see docs/architecture/components/session-sandbox.md.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: tars-session-worker
+  namespace: agent-sandboxes
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        tars.io/role: session-sandbox
+    spec:
+      # One Kata VM per sandbox, on nodes that hold no control-plane secret.
+      runtimeClassName: kata
+      nodeSelector:
+        tars.io/node-pool: sandboxes
+      tolerations:
+        - key: tars.io/sandbox
+          operator: Exists
+          effect: NoSchedule
+      serviceAccountName: tars-sandbox
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # Hands writes the workspace and the Brain, another user, reads it
+        # through this group.
+        fsGroup: 2000
+        supplementalGroups: [2000]
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: brain
+          image: ghcr.io/b0bby31/tars/session-brain:latest
+          env:
+            - name: TARS_ATTACH_URL
+              value: ws://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/acp/attach
+            - name: TARS_ATTACH_TOKEN_FILE
+              value: /var/run/secrets/tars/attach/token
+            - name: TARS_HANDS_PREPARE_URL
+              value: http://localhost:8000/prepare
+          envFrom:
+            # The model credential, as the harness reads it from its
+            # environment (for Claude: ANTHROPIC_API_KEY or
+            # CLAUDE_CODE_OAUTH_TOKEN). Only this container has it.
+            - secretRef:
+                name: tars-brain-credentials
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+              readOnly: true
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: attach-token
+              mountPath: /var/run/secrets/tars/attach
+              readOnly: true
+        - name: hands
+          image: ghcr.io/b0bby31/tars/tars-hands:latest
+          env:
+            # Start with an empty workspace and wait for the runner's
+            # prepare request; the repository token is fetched then.
+            - name: HANDS_PREPARE
+              value: "true"
+            - name: REPO_DIR
+              value: /workspace
+            - name: HANDS_READ_ONLY
+              value: "false"
+            - name: PROTECTED_PATHS
+              value: ".github/workflows/**"
+            - name: TARS_WORKSPACE_TOKEN_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/workspace-token
+            - name: TARS_WORKSPACE_TOKEN_FILE
+              value: /var/run/secrets/tars/workspace/token
+          ports:
+            - containerPort: 8000
+              name: mcp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: hands-home
+              mountPath: /home/hands
+            - name: hands-tmp
+              mountPath: /tmp
+            - name: workspace-token
+              mountPath: /var/run/secrets/tars/workspace
+              readOnly: true
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: brain-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: brain-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: hands-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: hands-tmp
+          emptyDir:
+            sizeLimit: 512Mi
+        # One pod-bound token per container, each for one audience: the
+        # Brain's attaches the relay, Hands' fetches the repository token.
+        - name: attach-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-attach
+                  expirationSeconds: 3600
+                  path: token
+        - name: workspace-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-workspace-token
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: tars-session-worker
+  namespace: agent-sandboxes
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: tars-session-worker
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: tars-session-readonly
+  namespace: agent-sandboxes
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        tars.io/role: session-sandbox
+    spec:
+      # One Kata VM per sandbox, on nodes that hold no control-plane secret.
+      runtimeClassName: kata
+      nodeSelector:
+        tars.io/node-pool: sandboxes
+      tolerations:
+        - key: tars.io/sandbox
+          operator: Exists
+          effect: NoSchedule
+      serviceAccountName: tars-sandbox
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # Hands writes the workspace and the Brain, another user, reads it
+        # through this group.
+        fsGroup: 2000
+        supplementalGroups: [2000]
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: brain
+          image: ghcr.io/b0bby31/tars/session-brain:latest
+          env:
+            - name: TARS_ATTACH_URL
+              value: ws://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/acp/attach
+            - name: TARS_ATTACH_TOKEN_FILE
+              value: /var/run/secrets/tars/attach/token
+            - name: TARS_HANDS_PREPARE_URL
+              value: http://localhost:8000/prepare
+          envFrom:
+            # The model credential, as the harness reads it from its
+            # environment (for Claude: ANTHROPIC_API_KEY or
+            # CLAUDE_CODE_OAUTH_TOKEN). Only this container has it.
+            - secretRef:
+                name: tars-brain-credentials
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+              readOnly: true
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: attach-token
+              mountPath: /var/run/secrets/tars/attach
+              readOnly: true
+        - name: hands
+          image: ghcr.io/b0bby31/tars/tars-hands:latest
+          env:
+            # Start with an empty workspace and wait for the runner's
+            # prepare request; the repository token is fetched then.
+            - name: HANDS_PREPARE
+              value: "true"
+            - name: REPO_DIR
+              value: /workspace
+            - name: HANDS_READ_ONLY
+              value: "true"
+            - name: PROTECTED_PATHS
+              value: ".github/workflows/**"
+            - name: TARS_WORKSPACE_TOKEN_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/workspace-token
+            - name: TARS_WORKSPACE_TOKEN_FILE
+              value: /var/run/secrets/tars/workspace/token
+          ports:
+            - containerPort: 8000
+              name: mcp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: hands-home
+              mountPath: /home/hands
+            - name: hands-tmp
+              mountPath: /tmp
+            - name: workspace-token
+              mountPath: /var/run/secrets/tars/workspace
+              readOnly: true
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: brain-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: brain-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: hands-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: hands-tmp
+          emptyDir:
+            sizeLimit: 512Mi
+        # One pod-bound token per container, each for one audience: the
+        # Brain's attaches the relay, Hands' fetches the repository token.
+        - name: attach-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-attach
+                  expirationSeconds: 3600
+                  path: token
+        - name: workspace-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-workspace-token
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: tars-session-readonly
+  namespace: agent-sandboxes
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: tars-session-readonly

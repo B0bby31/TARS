@@ -26,8 +26,9 @@ type workspacesFile struct {
 }
 
 // LoadWorkspaces reads the workspaces file: the workspaces, and the token
-// Secret of each that has one.
-func LoadWorkspaces(path string) (*engine.Workspaces, map[string]string, error) {
+// Secret of each that has one. insecure also allows git:// and http://
+// locations, for tests against a git server inside the cluster.
+func LoadWorkspaces(path string, insecure bool) (*engine.Workspaces, map[string]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, err
@@ -46,7 +47,8 @@ func LoadWorkspaces(path string) (*engine.Workspaces, map[string]string, error) 
 			return nil, nil, fmt.Errorf("%s: workspaceId and name are required", at)
 		case seen[w.WorkspaceID]:
 			return nil, nil, fmt.Errorf("%s: workspaceId %q is used twice", at, w.WorkspaceID)
-		case err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil:
+		case err != nil || u.Host == "" || u.User != nil ||
+			(u.Scheme != "https" && !(insecure && (u.Scheme == "git" || u.Scheme == "http"))):
 			return nil, nil, fmt.Errorf("%s: location must be an https URL without credentials", at)
 		}
 		seen[w.WorkspaceID] = true

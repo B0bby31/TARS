@@ -169,3 +169,27 @@ func TestPrepareClonesForReal(t *testing.T) {
 		t.Fatalf("HEAD = %q", head)
 	}
 }
+
+func TestPrepareInsecureRepositories(t *testing.T) {
+	ctx := context.Background()
+	identity := filepath.Join(t.TempDir(), "token")
+	_ = os.WriteFile(identity, []byte("pod"), 0o600)
+	orchestrator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"s3cret"}`))
+	}))
+	defer orchestrator.Close()
+	home := t.TempDir()
+	run := func(context.Context, string, ...string) error { return nil }
+	req := PrepareRequest{Repository: "git://git.test.svc:9418/fixture.git", Ref: "main", Branch: "tars/x"}
+	if err := (&Preparer{Config: Config{RepoDir: t.TempDir()}, Home: home, Run: run}).Prepare(ctx, req); err == nil {
+		t.Fatal("a git:// repository was accepted")
+	}
+	p := &Preparer{Config: Config{RepoDir: t.TempDir()}, Home: home, Run: run, Insecure: true, TokenURL: orchestrator.URL, TokenFile: identity}
+	if err := p.Prepare(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	// A token is never stored for a transport that would send it in clear.
+	if _, err := os.Stat(filepath.Join(home, ".git-credentials")); err == nil {
+		t.Fatal("a token was stored for a plain-text repository")
+	}
+}

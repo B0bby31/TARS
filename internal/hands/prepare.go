@@ -36,6 +36,9 @@ type Preparer struct {
 	// TokenURL is the orchestrator's repository-token endpoint; TokenFile
 	// holds this pod's service account token for it.
 	TokenURL, TokenFile string
+	// Insecure also allows git:// and http:// repositories, for tests
+	// against a git server inside the cluster. No token is sent to them.
+	Insecure bool
 	// Home is where git's configuration and credential store are written.
 	Home   string
 	Run    CommandRunner
@@ -95,7 +98,8 @@ func (p *Preparer) Prepare(ctx context.Context, req PrepareRequest) error {
 
 func (p *Preparer) prepare(ctx context.Context, req PrepareRequest) error {
 	repo, err := url.Parse(req.Repository)
-	if err != nil || repo.Scheme != "https" || repo.Host == "" || repo.User != nil {
+	plain := err == nil && p.Insecure && (repo.Scheme == "git" || repo.Scheme == "http")
+	if err != nil || (repo.Scheme != "https" && !plain) || repo.Host == "" || repo.User != nil {
 		return errors.New("the repository must be an https URL without credentials")
 	}
 	for what, v := range map[string]string{"ref": req.Ref, "branch": req.Branch} {
@@ -111,7 +115,7 @@ func (p *Preparer) prepare(ctx context.Context, req PrepareRequest) error {
 	if run == nil {
 		run = DefaultCommandRunner
 	}
-	if token != "" {
+	if token != "" && !plain {
 		// The token goes to git's credential store in Hands' home, for the
 		// repository's host alone, and never onto a command line.
 		line := "https://x-access-token:" + url.QueryEscape(token) + "@" + repo.Host + "\n"

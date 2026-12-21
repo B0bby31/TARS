@@ -38,7 +38,10 @@ func TestProfiles(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{profileGVR: "AgentProfileList", poolGVR: "SandboxWarmPoolList", claimGVR: "SandboxClaimList"},
 		profile("worker", map[string]any{
-			"description":  "Writes code.",
+			"description": "Writes code.",
+			"brain": map[string]any{"harness": "claude", "image": "brain:1", "sessionMeta": map[string]any{
+				"claudeCode": map[string]any{"options": map[string]any{"tools": []any{"Read"}}},
+			}},
 			"sandbox":      map[string]any{"warmPool": "tars-worker"},
 			"limits":       map[string]any{"maxRunTimeoutSeconds": int64(7200), "defaultIdleTtlSeconds": int64(60)},
 			"outputSchema": map[string]any{"type": "object"},
@@ -82,7 +85,7 @@ func TestProfiles(t *testing.T) {
 		worker.Capabilities.Identity.Type != "claude" || worker.Description != "Writes code." {
 		t.Fatalf("worker = %+v", worker)
 	}
-	if sb, _ := p.Sandbox("worker"); sb != (Sandbox{WarmPool: "tars-worker", Hands: true}) || !p.UsesWorkspace("worker") {
+	if sb, _ := p.Sandbox("worker"); sb != (Sandbox{WarmPool: "tars-worker", Hands: true, SessionMeta: `{"claudeCode":{"options":{"tools":["Read"]}}}`}) || !p.UsesWorkspace("worker") {
 		t.Fatalf("worker sandbox = %+v", sb)
 	}
 	meta, _ := p.Get("meta")

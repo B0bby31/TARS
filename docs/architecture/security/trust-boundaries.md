@@ -47,7 +47,7 @@ The model credential Secret lives in `agent-sandboxes`, and any pod spec there c
 
 ## Network policy
 
-**Today** `deploy/networkpolicies/network-policies.yaml` has separate policies for the orchestrator, worker Brains, Meta-Orchestrator Brains and Hands, and kind does not enforce them. Target:
+**Today** `deploy/networkpolicies/network-policies.yaml` has separate policies for the orchestrator, worker Brains, Meta-Orchestrator Brains and Hands, and kind does not enforce them. `deploy/sessions/network-policies.yaml` adds the default deny and the session sandbox rows below, unenforced so far; the Meta-Orchestrator and stream proxy rows are not written. Target:
 
 | Pods | Ingress | Egress |
 | --- | --- | --- |

@@ -77,6 +77,10 @@ spec:
                       type: string
                     effort:
                       type: string
+                    sessionMeta:
+                      description: Sent to the harness as _meta of ACP session/new, unread by the orchestrator.
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     skills:
                       type: array
                       items:

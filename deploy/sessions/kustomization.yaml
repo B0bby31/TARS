@@ -1,0 +1,26 @@
+# The session API on Kubernetes: session sandboxes, their profiles and
+# policies, and the orchestrator switched to TARS_MODE=sessions.
+#
+# Opt-in until the cutover: applying this replaces the task API of the
+# orchestrator release with the session API.
+#
+# Render with: kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/sessions
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../helmrelease/orchestrator.yaml
+  - sandboxes.yaml
+  - profiles.yaml
+  - workspaces.yaml
+  - rbac.yaml
+  - network-policies.yaml
+patches:
+  - target:
+      group: helm.toolkit.fluxcd.io
+      kind: HelmRelease
+      name: tars-orchestrator
+    path: helmrelease-patch.yaml
+  - target:
+      kind: Role
+      name: tars-orchestrator-sandboxes
+    path: sandbox-role-patch.yaml
