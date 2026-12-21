@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -301,20 +302,33 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	var tail *int64
 	if raw := r.URL.Query().Get("tail"); r.URL.Query().Has("tail") {
-		if n, err := strconv.Atoi(raw); err != nil || n < 0 {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
 			return invalid("tail must be a non-negative integer")
 		}
+		tail = &n
 	}
-	if _, err := s.session(r); err != nil {
+	session, err := s.session(r)
+	if err != nil {
 		return err
 	}
-	if follow || accepts(r, "text/event-stream") {
-		stream.ServeIdle(r.Context(), w, s.Stream)
+	follow = follow || accepts(r, "text/event-stream")
+	// A session without a sandbox has no logs.
+	var logs io.ReadCloser = io.NopCloser(strings.NewReader(""))
+	if s.Logs != nil {
+		if logs, err = s.Logs(r.Context(), session.ID, tail, follow); err != nil {
+			return err
+		}
+	}
+	defer logs.Close()
+	if follow {
+		stream.ServeLines(r.Context(), w, logs, s.Stream)
 		return nil
 	}
-	// A session without a sandbox has no logs.
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, logs)
 	return nil
 }

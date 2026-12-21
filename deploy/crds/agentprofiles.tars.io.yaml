@@ -143,3 +143,32 @@ spec:
                   x-kubernetes-preserve-unknown-fields: true
                 promptTemplate:
                   type: string
+                sandbox:
+                  description: Where the profile's session sandboxes come from.
+                  type: object
+                  required:
+                    - warmPool
+                  properties:
+                    warmPool:
+                      description: The SandboxWarmPool, in the sandbox namespace, that sessions claim from.
+                      type: string
+                      minLength: 1
+                limits:
+                  description: Session lifecycle bounds in seconds. What is left out takes the orchestrator's default.
+                  type: object
+                  properties:
+                    defaultRunTimeoutSeconds:
+                      type: integer
+                      minimum: 1
+                    maxRunTimeoutSeconds:
+                      type: integer
+                      minimum: 1
+                    defaultIdleTtlSeconds:
+                      type: integer
+                      minimum: 0
+                    maxIdleTtlSeconds:
+                      type: integer
+                      minimum: 0
+                    maxLifetimeSeconds:
+                      type: integer
+                      minimum: 1

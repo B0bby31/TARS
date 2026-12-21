@@ -31,6 +31,18 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var prepare http.Handler
+	if cfg.Prepare {
+		// A session sandbox: the workspace starts empty and the Brain,
+		// another user of the same group, has to read what is written.
+		setUmask(0o002)
+		home, _ := os.UserHomeDir()
+		prepare = &hands.Preparer{
+			Config: cfg, Home: home, Setenv: os.Setenv,
+			TokenURL: os.Getenv("TARS_WORKSPACE_TOKEN_URL"), TokenFile: os.Getenv("TARS_WORKSPACE_TOKEN_FILE"),
+		}
+		cfg.RepoURL = "" // nothing is cloned before the session is known
+	}
 	if err := hands.BootstrapWorkspace(ctx, cfg, os.Getenv, nil); err != nil {
 		logger.Error("workspace bootstrap failed", "error", err)
 		os.Exit(1)
@@ -45,7 +57,7 @@ func main() {
 	addr := net.JoinHostPort(cfg.MCPHost, strconv.Itoa(cfg.MCPPort))
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           hands.NewHTTPHandler(cfg, tools),
+		Handler:           hands.NewHTTPHandlerWith(cfg, tools, prepare),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

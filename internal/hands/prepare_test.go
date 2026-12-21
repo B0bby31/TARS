@@ -1,0 +1,171 @@
+package hands
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPrepare(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	identity := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(identity, []byte("pod-identity\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	orchestrator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer pod-identity" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"token":"s3cret/+"}`))
+	}))
+	defer orchestrator.Close()
+
+	var commands [][]string
+	p := &Preparer{
+		Config: Config{RepoDir: filepath.Join(t.TempDir(), "workspace")}, Home: home,
+		TokenURL: orchestrator.URL, TokenFile: identity,
+		Setenv: func(k, v string) error { t.Setenv(k, v); return nil },
+		Run: func(_ context.Context, name string, args ...string) error {
+			commands = append(commands, append([]string{name}, args...))
+			return nil
+		},
+	}
+	// Nothing unusable reaches git, and a refused request does not seal.
+	for _, bad := range []PrepareRequest{
+		{Repository: "git@github.com:acme/app.git"},
+		{Repository: "https://user:pw@github.com/acme/app.git"},
+		{Repository: "file:///etc"},
+		{Repository: "https://github.com/acme/app.git", Ref: "--upload-pack=evil"},
+		{Repository: "https://github.com/acme/app.git", Branch: "a b"},
+	} {
+		q := &Preparer{Config: p.Config, Home: home, Run: p.Run}
+		if err := q.Prepare(ctx, bad); err == nil {
+			t.Errorf("%+v was accepted", bad)
+		}
+	}
+	if len(commands) != 0 {
+		t.Fatalf("git ran for a refused request: %v", commands)
+	}
+
+	req := PrepareRequest{Repository: "https://github.com/acme/app.git", Ref: "main", Branch: "tars/s1-abcd"}
+	if err := p.Prepare(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	dir := p.Config.RepoDir
+	want := [][]string{
+		{"git", "config", "--global", "credential.helper", "store"},
+		{"git", "-C", dir, "init", "--quiet", "--shared=group"},
+		{"git", "-C", dir, "remote", "add", "origin", "https://github.com/acme/app.git"},
+		{"git", "-C", dir, "fetch", "--quiet", "origin", "main"},
+		{"git", "-C", dir, "checkout", "--quiet", "-b", "tars/s1-abcd", "FETCH_HEAD"},
+	}
+	if len(commands) != len(want) {
+		t.Fatalf("commands: %v", commands)
+	}
+	for i := range want {
+		if strings.Join(commands[i], " ") != strings.Join(want[i], " ") {
+			t.Errorf("command %d: %v, want %v", i, commands[i], want[i])
+		}
+		if strings.Contains(strings.Join(commands[i], " "), "s3cret") {
+			t.Errorf("the token is on a command line: %v", commands[i])
+		}
+	}
+	creds, err := os.ReadFile(filepath.Join(home, ".git-credentials"))
+	if err != nil || string(creds) != "https://x-access-token:s3cret%2F%2B@github.com\n" {
+		t.Fatalf("credential store: %q %v", creds, err)
+	}
+	if info, _ := os.Stat(filepath.Join(home, ".git-credentials")); info.Mode().Perm() != 0o600 {
+		t.Fatalf("credential store mode %v", info.Mode())
+	}
+	if os.Getenv("GH_TOKEN") != "s3cret/+" {
+		t.Fatal("GH_TOKEN is not set for gh")
+	}
+
+	// The same request again is a no-op; another is refused. Neither
+	// fetches the token again.
+	if err := p.Prepare(ctx, req); err != nil {
+		t.Fatalf("repeating the request: %v", err)
+	}
+	other := req
+	other.Repository = "https://github.com/acme/other.git"
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, PreparePath, strings.NewReader(`{"repository":"https://github.com/acme/other.git"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("a different request: %d", rec.Code)
+	}
+	if asked != 1 || len(commands) != len(want) {
+		t.Fatalf("token asked %d times, %d commands", asked, len(commands))
+	}
+}
+
+func TestPrepareWithoutWorkspaceSeals(t *testing.T) {
+	ctx := context.Background()
+	ran := false
+	p := &Preparer{Config: Config{RepoDir: t.TempDir()}, Home: t.TempDir(), TokenURL: "http://127.0.0.1:1",
+		Run: func(context.Context, string, ...string) error { ran = true; return nil }}
+	if err := p.Prepare(ctx, PrepareRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Prepare(ctx, PrepareRequest{Repository: "https://github.com/acme/app.git"}); err == nil || ran {
+		t.Fatal("a sealed sandbox was prepared afterwards")
+	}
+}
+
+func TestPrepareClonesForReal(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// The steps are run against a local repository, past the https check.
+	origin := t.TempDir()
+	git := func(dir string, args ...string) {
+		t.Helper()
+		if err := DefaultCommandRunner(ctx, "git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(origin, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(origin, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(origin, "add", ".")
+	git(origin, "commit", "--quiet", "-m", "first")
+
+	dir := filepath.Join(t.TempDir(), "workspace")
+	p := &Preparer{Config: Config{RepoDir: dir}, Home: os.Getenv("HOME"),
+		Run: func(ctx context.Context, name string, args ...string) error {
+			for i, a := range args {
+				if a == "https://example.com/acme/app.git" {
+					args[i] = origin
+				}
+			}
+			return DefaultCommandRunner(ctx, name, args...)
+		}}
+	if err := p.Prepare(ctx, PrepareRequest{Repository: "https://example.com/acme/app.git", Ref: "main", Branch: "tars/x-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "README.md")); err != nil || string(raw) != "hello\n" {
+		t.Fatalf("the workspace has no checkout: %q %v", raw, err)
+	}
+	head, _ := os.ReadFile(filepath.Join(dir, ".git", "HEAD"))
+	if strings.TrimSpace(string(head)) != "ref: refs/heads/tars/x-1" {
+		t.Fatalf("HEAD = %q", head)
+	}
+}

@@ -78,6 +78,26 @@ type AgentProfileSpec struct {
 	Orchestration  *OrchestrationSpec `json:"orchestration,omitempty"`
 	OutputSchema   json.RawMessage    `json:"outputSchema,omitempty"`
 	PromptTemplate string             `json:"promptTemplate,omitempty"`
+	Sandbox        *SandboxSpec       `json:"sandbox,omitempty"`
+	Limits         *LimitsSpec        `json:"limits,omitempty"`
+}
+
+// SandboxSpec names where the profile's session sandboxes come from.
+type SandboxSpec struct {
+	// WarmPool is the SandboxWarmPool, in the sandbox namespace, that the
+	// profile's sessions claim from. The operator creates it and its
+	// template.
+	WarmPool string `json:"warmPool"`
+}
+
+// LimitsSpec bounds the lifecycle of the profile's sessions, in seconds.
+// What is left out takes the orchestrator's default.
+type LimitsSpec struct {
+	DefaultRunTimeoutSeconds int64 `json:"defaultRunTimeoutSeconds,omitempty"`
+	MaxRunTimeoutSeconds     int64 `json:"maxRunTimeoutSeconds,omitempty"`
+	DefaultIdleTTLSeconds    int64 `json:"defaultIdleTtlSeconds,omitempty"`
+	MaxIdleTTLSeconds        int64 `json:"maxIdleTtlSeconds,omitempty"`
+	MaxLifetimeSeconds       int64 `json:"maxLifetimeSeconds,omitempty"`
 }
 
 // BrainSpec configures the Brain container image, harness, credentials, and skills.

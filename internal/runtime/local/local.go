@@ -211,8 +211,9 @@ func (r *Runtime) Close() {
 	}
 }
 
-// Authenticate implements attach.Backend.
-func (r *Runtime) Authenticate(req *http.Request) (string, error) {
+// Authenticate implements attach.Backend. A local relay's credential names
+// its session, so that is its identity.
+func (r *Runtime) Authenticate(req *http.Request) (attach.Identity, error) {
 	token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
 	if !ok || token == "" {
 		return "", errors.New("no credential")
@@ -224,7 +225,12 @@ func (r *Runtime) Authenticate(req *http.Request) (string, error) {
 	if !ok {
 		return "", errors.New("unknown credential")
 	}
-	return id, nil
+	return attach.Identity(id), nil
+}
+
+// Session implements attach.Backend.
+func (r *Runtime) Session(_ context.Context, who attach.Identity) (string, error) {
+	return string(who), nil
 }
 
 // Setup implements attach.Backend.

@@ -120,6 +120,30 @@ func (e *Engine) admit(ctx context.Context) {
 	}
 }
 
+// Annotate merges keys into a session's runtime map, the diagnostic
+// identifiers a runtime wants recorded. A nil value removes a key.
+func (e *Engine) Annotate(ctx context.Context, sessionID string, runtime map[string]any) error {
+	return e.update(ctx, sessionID, func(t *txn) error {
+		if t.s == nil {
+			return NotFound("session", sessionID)
+		}
+		merged := make(map[string]any, len(t.s.Runtime)+len(runtime))
+		for k, v := range t.s.Runtime {
+			merged[k] = v
+		}
+		for k, v := range runtime {
+			if v == nil {
+				delete(merged, k)
+			} else {
+				merged[k] = v
+			}
+		}
+		t.s.Runtime = merged
+		t.touch()
+		return nil
+	})
+}
+
 // StartupFailed tells the engine that a session's agent could not be
 // started, for a runtime that finds out after Provision returned.
 func (e *Engine) StartupFailed(sessionID string, cause error) { e.failStartup(sessionID, cause) }
