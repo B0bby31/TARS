@@ -2,7 +2,7 @@
 
 The container in a [session sandbox](./session-sandbox.md) that runs the agent harness, holds the model credentials, and reads the workspace.
 
-**Today:** `build/session-brain.Dockerfile` (`distroless/cc`, non-root, no shell): the runner as `relay`, plus Claude's two binaries or, for tests, the fake harness. The Claude image starts with a read-only root and no capabilities and answers `initialize`; a model turn in the image is unverified. `build/agy-brain.Dockerfile` still builds `agy` with the runner but no session runs it until the [second harness](../implementation-plan.md) phase.
+**Today:** `build/session-brain.Dockerfile` (`distroless/cc`, non-root, no shell): the runner as `relay`, plus Claude's two binaries or, for tests, the fake harness. The Claude image starts with a read-only root and no capabilities and answers `initialize`; a model turn in the image is unverified. `build/agy-brain.Dockerfile` is the same for `agy`, which also needs its home seeded ([ADR 0017](../decisions/0017-agy-session-harness.md)); it starts and answers `initialize` under the same restrictions, and has not run with a login.
 
 ## Constraints
 
@@ -16,7 +16,7 @@ From [ADR 0007](../decisions/0007-distroless-brain.md):
 
 | Subcommand | Status | Purpose |
 | --- | --- | --- |
-| `seed-home` | Exists | Build `$HOME` from the OAuth bundle and the profile configuration. |
+| `seed-home` | Exists | For `agy`: build `$HOME` from the OAuth bundle and the profile's files, in an init container. Refuses `agy` older than 1.5.30. |
 | `auth` | Exists | Operator bootstrap of the OAuth Secret. |
 | `relay` | New | The long-lived ACP relay. |
 | `result-tool` | New | A stdio MCP server offering `submit_result`, started by the harness ([structured results](../protocols/acp-bridge.md#structured-results)). |
@@ -37,14 +37,12 @@ ACP carries everything that belongs to a session: the working directory and MCP 
 
 | Input | Becomes |
 | --- | --- |
-| Tool restrictions, policy | `spec.brain.sessionMeta` of the profile, sent as `_meta` of `session/new` ([ADR 0012](../decisions/0012-harness-options-in-session-meta.md)). For Claude: `claudeCode.options` with `tools: [Read, Grep, Glob]`, `settingSources: []`, `strictMcpConfig`, and the policy appended to the system prompt. |
-| Model credential | An environment variable of the `brain` container, from a Secret only that container references. |
-| Skills | Files copied from skill packs into `$HOME` by `seed-home`. **Not built for the session image.** |
+| Tool restrictions, policy | For Claude: `spec.brain.sessionMeta` of the profile, sent as `_meta` of `session/new` ([ADR 0012](../decisions/0012-harness-options-in-session-meta.md)): `claudeCode.options` with `tools: [Read, Grep, Glob]`, `settingSources: []`, `strictMcpConfig`, and the policy appended to the system prompt. For `agy`: `capabilities.json` and `POLICY.md` in a ConfigMap, rendered into its home by `seed-home`. |
+| Model credential | Claude: an environment variable of the `brain` container, from a Secret only that container references. `agy`: an OAuth bundle only the `seed-home` init container mounts. |
+| Skills | `agy` only: files copied from skill packs into `$HOME` by `seed-home`, as `skills.json` names them. No pool mounts a skill pack yet. |
 | Output schema, if any | Passed to the result tool in its environment, from the session's profile snapshot. |
 
 Per-harness knowledge lives in the profile's `sessionMeta`, the image and `seed-home`; the orchestrator has none.
-
-**Today** `pkg/contract` and `seed-home` still carry `mcp_config.json` from the task API. They go when `agy` becomes a session harness.
 
 ## What runs where
 
@@ -68,7 +66,7 @@ Rules in the Brain:
 
 | Harness | ACP entry point | Fit, from documentation and source |
 | --- | --- | --- |
-| `agy` (current) | `agy acp`, 1.5.30 or later | Good, with two gaps to test: workspace configuration, symlinks. |
+| `agy` | `agy --settings <file> acp`, 1.5.30 or later | Good, with two gaps to test: workspace configuration, symlinks. |
 | Claude | `claude-agent-acp` plus `claude` | Fits as designed. |
 
 Details and the remaining hands-on tests are in [open question 1](../open-questions.md#1-harness-verification). CI uses a scripted fake ([testing](../operations/testing.md#fake-harness)).

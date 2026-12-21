@@ -370,6 +370,44 @@ func TestWorkspaceToken(t *testing.T) {
 	}
 }
 
+// TestWorkspaceTokensOfSeveralRepositories: each session's Hands gets the
+// token of the repository that session works in, and a public repository
+// none.
+func TestWorkspaceTokensOfSeveralRepositories(t *testing.T) {
+	ctx := context.Background()
+	at := func(ws string) *api.SessionWorkspace { return &api.SessionWorkspace{WorkspaceID: ws} }
+	ss := sessions{
+		"s-app": {ID: "s-app", Profile: "worker", Status: api.SessionStatusStarting, Workspace: at("ws_app")},
+		"s-lib": {ID: "s-lib", Profile: "worker", Status: api.SessionStatusStarting, Workspace: at("ws_lib")},
+		"s-pub": {ID: "s-pub", Profile: "worker", Status: api.SessionStatusStarting, Workspace: at("ws_public")},
+	}
+	tk, objects := tokens{}, []runtime.Object{
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "repo-token-app", Namespace: "agent-orchestrator"}, Data: map[string][]byte{"token": []byte("token-of-app")}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "repo-token-lib", Namespace: "agent-orchestrator"}, Data: map[string][]byte{"token": []byte("token-of-lib")}},
+	}
+	for id := range ss {
+		tk["hands-"+id] = podToken("pod-"+id, AudienceWorkspace)
+		objects = append(objects, sandboxPod("pod-"+id, "sb-"+id))
+	}
+	r := newRuntime(t, ss, tk, objects...)
+	r.WorkspaceSecrets = map[string]string{"ws_app": "repo-token-app", "ws_lib": "repo-token-lib"}
+	for id := range ss {
+		if err := r.Provision(ctx, ss[id]); err != nil {
+			t.Fatal(err)
+		}
+		bind(t, r, id, "sb-"+id)
+	}
+	for id, want := range map[string]string{"s-app": `{"token":"token-of-app"}`, "s-lib": `{"token":"token-of-lib"}`, "s-pub": `{"token":""}`} {
+		req := httptest.NewRequest(http.MethodPost, WorkspaceTokenPath, nil)
+		req.Header.Set("Authorization", "Bearer hands-"+id)
+		rec := httptest.NewRecorder()
+		r.WorkspaceToken(rec, req)
+		if got := strings.TrimSpace(rec.Body.String()); rec.Code != 200 || got != want {
+			t.Errorf("%s: %d %s, want %s", id, rec.Code, got, want)
+		}
+	}
+}
+
 // TestWorkspaceTokenAfterResume: the pod a suspended sandbox comes back as
 // gets the token once more; no pod gets it while the one that has it lives.
 func TestWorkspaceTokenAfterResume(t *testing.T) {

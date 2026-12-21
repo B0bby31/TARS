@@ -89,10 +89,7 @@ func TestSeedHomeFromTarball(t *testing.T) {
 		{name: ".gemini/antigravity-cli/settings.json", typeflag: tar.TypeReg, body: `{"agentMode":"auto"}`},
 	})
 
-	if err := os.WriteFile(filepath.Join(taskCfgDir, "mcp_config.json"), []byte(`{"mcpServers":{"sandbox":{}}}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(taskCfgDir, "GEMINI.md"), []byte("# Strict MCP Policy"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(taskCfgDir, "POLICY.md"), []byte("# Strict MCP Policy"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(settingsSrc, []byte(`{"permissions":{"deny":["command(*)"]}}`), 0o444); err != nil {
@@ -100,17 +97,20 @@ func TestSeedHomeFromTarball(t *testing.T) {
 	}
 
 	err := seedHome(seedConfig{
-		HomeDir:      homeDir,
-		OAuthSeedDir: oauthDir,
-		TaskCfgDir:   taskCfgDir,
-		SettingsFile: settingsSrc,
+		HomeDir:       homeDir,
+		OAuthSeedDir:  oauthDir,
+		ProfileCfgDir: taskCfgDir,
+		SettingsFile:  settingsSrc,
 	})
 	if err != nil {
 		t.Fatalf("seedHome failed: %v", err)
 	}
 
 	assertFileContent(t, filepath.Join(homeDir, ".gemini/oauth_creds.json"), `{"token":"secret"}`)
-	assertFileContent(t, filepath.Join(homeDir, ".gemini/config/mcp_config.json"), `{"mcpServers":{"sandbox":{}}}`)
+	// MCP servers come in session/new alone, never from somebody's home.
+	if _, err := os.Stat(filepath.Join(homeDir, ".gemini/config/mcp_config.json")); !os.IsNotExist(err) {
+		t.Fatalf("the bundle's mcp_config.json was kept: %v", err)
+	}
 	assertFileContent(t, filepath.Join(homeDir, ".gemini/GEMINI.md"), "# Strict MCP Policy")
 	assertJSONFileEqual(t, filepath.Join(homeDir, ".gemini/antigravity-cli/settings.json"), `{"permissions":{"deny":["command(*)"]}}`)
 
@@ -148,10 +148,7 @@ func TestSeedHomeFromPlainK8sSecretDir(t *testing.T) {
 	if err := os.MkdirAll(taskCfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(taskCfgDir, "mcp_config.json"), []byte(`{}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(taskCfgDir, "GEMINI.md"), []byte("policy"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(taskCfgDir, "POLICY.md"), []byte("policy"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(settingsSrc, []byte(`{}`), 0o444); err != nil {
@@ -159,10 +156,10 @@ func TestSeedHomeFromPlainK8sSecretDir(t *testing.T) {
 	}
 
 	if err := seedHome(seedConfig{
-		HomeDir:      homeDir,
-		OAuthSeedDir: oauthDir,
-		TaskCfgDir:   taskCfgDir,
-		SettingsFile: settingsSrc,
+		HomeDir:       homeDir,
+		OAuthSeedDir:  oauthDir,
+		ProfileCfgDir: taskCfgDir,
+		SettingsFile:  settingsSrc,
 	}); err != nil {
 		t.Fatalf("seedHome failed: %v", err)
 	}
@@ -213,14 +210,32 @@ func TestExtractTarGzRejectsTraversalAndEscapingSymlinks(t *testing.T) {
 	}
 }
 
-func TestSeedHomeFailsWhenTaskCfgMissing(t *testing.T) {
+// TestSeedHomeWithoutProfileConfig: a profile may bring nothing. The home
+// then has the image's settings, and no policy, not even a bundled one.
+func TestSeedHomeWithoutProfileConfig(t *testing.T) {
 	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	oauth := filepath.Join(tmp, "oauth")
+	if err := os.MkdirAll(filepath.Join(oauth, ".gemini"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oauth, ".gemini", "GEMINI.md"), []byte("somebody's own rules"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(tmp, "settings.json")
+	if err := os.WriteFile(base, []byte(`{"permissions":{"deny":["command(*)"]}}`), 0o444); err != nil {
+		t.Fatal(err)
+	}
 	err := seedHome(seedConfig{
-		HomeDir:    filepath.Join(tmp, "home"),
-		TaskCfgDir: filepath.Join(tmp, "missing-task-cfg"),
+		HomeDir: home, OAuthSeedDir: oauth, SettingsFile: base,
+		ProfileCfgDir: filepath.Join(tmp, "missing-profile-cfg"),
 	})
-	if err == nil {
-		t.Fatal("expected error when task-cfg files are missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONFileEqual(t, seededSettingsPath(home), `{"permissions":{"deny":["command(*)"]}}`)
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "GEMINI.md")); !os.IsNotExist(err) {
+		t.Fatalf("a policy from the OAuth bundle was kept: %v", err)
 	}
 }
 
@@ -511,5 +526,41 @@ func assertFileContent(t *testing.T, path, want string) {
 	}
 	if string(data) != want {
 		t.Fatalf("%s content = %q, want %q", path, string(data), want)
+	}
+}
+
+func TestCheckAgyVersion(t *testing.T) {
+	for _, ok := range []string{"1.5.30", "1.6.1\n", "agy v2.0.0", "1.5.31-rc1", "1.10.0"} {
+		if err := checkAgyVersion(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "1.5.29", "1.4.99", "0.9.0", "latest", "1.5", "1.x.3"} {
+		if err := checkAgyVersion(bad); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
+// TestSeedHomeRefusesAnOldAgy: no home, and so no login, for a harness
+// that would not keep to its deny rules.
+func TestSeedHomeRefusesAnOldAgy(t *testing.T) {
+	tmp := t.TempDir()
+	old := filepath.Join(tmp, "agy")
+	if err := os.WriteFile(old, []byte("#!/bin/sh\necho 1.5.29\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tmp, "home")
+	if err := seedHome(seedConfig{HomeDir: home, AgyBin: old}); err == nil {
+		t.Fatal("an old agy was seeded a home")
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("a home was made all the same: %v", err)
+	}
+	if err := os.WriteFile(old, []byte("#!/bin/sh\necho 1.6.1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedHome(seedConfig{HomeDir: home, AgyBin: old}); err != nil {
+		t.Fatal(err)
 	}
 }

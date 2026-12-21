@@ -9,13 +9,14 @@
   "showFeedbackSurvey": false,
   "permissions": {
     "allow": [
-      "mcp(sandbox/*)"
+      "read_file(*)",
+      "mcp(hands/*)",
+      "mcp(tars/*)",
+      "mcp(tars-result/*)"
     ],
     "deny": [
       "command(*)",
-      "read_file(*)",
       "write_file(*)",
-      "read_url(*)",
       "execute_url(*)",
       "download_url(*)"
     ]

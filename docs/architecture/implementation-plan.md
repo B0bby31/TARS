@@ -212,6 +212,8 @@ The harness-state volume is mounted on the session subdirectory only, so credent
 
 **Build:** the image for whichever of `agy` and Claude phase 3 did not target, passing [harness verification](./open-questions.md#1-harness-verification). Multiple repositories.
 
+**Status:** the `agy` image is built; harness verification is **not passed**, because every remaining check needs a login and none was used. Done: `build/agy-brain.Dockerfile` is a session Brain (`agy` 1.6.1 behind the relay), `seed-home` and `pkg/contract` are cut down to what a session needs, and `deploy/agy/` has its pool and profile ([ADR 0017](./decisions/0017-agy-session-harness.md)). Run in the image with a read-only root, no capabilities and no network: `seed-home`, then `agy acp` on the seeded settings, which answers `initialize` and refuses `session/new` with "Authentication required"; TARS's ACP link gets the same from the binary. Multiple repositories needed no new code: a session works in one repository out of many, each with its own token Secret, which is now tested.
+
 ## What is reused
 
 | Existing code | Disposition |
@@ -220,7 +222,7 @@ The harness-state volume is mounted on the session subdirectory only, so credent
 | `pkg/apis/tars/v1alpha1`, `deploy/crds` | Keep; add `spec.limits`. |
 | `internal/skillpack`, `cmd/tars-skillpack`, `skills/` | Keep. |
 | `internal/mcpserver` | Keep. |
-| `pkg/contract` | Kept as it was. Shrinking it to tool restrictions, policy, skills and output schema waits for the `agy` harness, the only user of `seed-home`. |
+| `pkg/contract` | Cut down to tool restrictions, policy and skills, read by `seed-home` for the `agy` harness. The output schema reaches the result tool from the profile snapshot instead. |
 | `cmd/tars-brain-runner` | `seed-home`, `auth`, `relay` and `result-tool`. `run` is removed. |
 | `internal/orchestrator`, `internal/taskstore` | Removed; replaced by `internal/engine`, `internal/httpapi`, `internal/store`, `internal/runtime/kube` and `internal/controlmcp`. |
 | `internal/fakeagy`, `cmd/fake-agy` | Removed; replaced by `internal/fakeharness`. |

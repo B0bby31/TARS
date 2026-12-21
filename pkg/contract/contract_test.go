@@ -29,34 +29,6 @@ func TestContractJSONRoundTrip(t *testing.T) {
 		t.Fatalf("Capabilities mismatch: got %+v, want %+v", gotCaps, caps)
 	}
 
-	mcpCfg := MCPConfig{
-		MCPServers: map[string]MCPServer{
-			"sandbox": {
-				ServerURL: "http://sandbox-router.agent-sandbox-system.svc.cluster.local:8080/mcp",
-				Headers: map[string]string{
-					"X-Sandbox-ID":        "sandbox-123",
-					"X-Sandbox-Namespace": "agent-sandboxes",
-					"X-Sandbox-Port":      "8000",
-				},
-			},
-		},
-	}
-	if err := mcpCfg.Validate(); err != nil {
-		t.Fatalf("MCPConfig.Validate failed: %v", err)
-	}
-
-	rawMCP, err := json.Marshal(mcpCfg)
-	if err != nil {
-		t.Fatalf("marshal MCPConfig: %v", err)
-	}
-	var gotMCP MCPConfig
-	if err := json.Unmarshal(rawMCP, &gotMCP); err != nil {
-		t.Fatalf("unmarshal MCPConfig: %v", err)
-	}
-	if !reflect.DeepEqual(gotMCP, mcpCfg) {
-		t.Fatalf("MCPConfig mismatch: got %+v, want %+v", gotMCP, mcpCfg)
-	}
-
 	skills := SkillsManifest{
 		PolicyFrom: &MountedPolicy{
 			SkillPack:  "local-policies",
@@ -112,21 +84,6 @@ func TestContractJSONRoundTrip(t *testing.T) {
 func TestContractValidationErrors(t *testing.T) {
 	if err := (Capabilities{AllowedTools: []string{" "}}).Validate(); err == nil {
 		t.Fatal("expected error for blank allowedTools entry")
-	}
-
-	if err := (MCPConfig{}).Validate(); err == nil {
-		t.Fatal("expected error for nil mcpServers")
-	}
-	if err := (MCPConfig{MCPServers: map[string]MCPServer{}}).Validate(); err != nil {
-		t.Fatalf("empty non-nil mcpServers should validate for hands-free profiles: %v", err)
-	}
-
-	if err := (MCPConfig{
-		MCPServers: map[string]MCPServer{
-			"sandbox": {ServerURL: ""},
-		},
-	}).Validate(); err == nil {
-		t.Fatal("expected error for empty serverUrl")
 	}
 
 	for name, m := range map[string]SkillsManifest{

@@ -35,21 +35,15 @@ func loadSkillsManifest(taskCfgDir string) (*contract.SkillsManifest, error) {
 	return &manifest, nil
 }
 
-// resolvePolicySource picks POLICY.md, legacy GEMINI.md, or (when omitted from
-// /task-cfg) the file declared by skills.json policyFrom inside SkillPacksDir.
+// resolvePolicySource picks the profile's POLICY.md or, without one, the
+// file its skills.json names with policyFrom inside SkillPacksDir. A
+// profile need not have a policy: the source is then empty.
 func resolvePolicySource(cfg seedConfig, manifest *contract.SkillsManifest) (string, string, error) {
-	policyPath := filepath.Join(cfg.TaskCfgDir, contract.PolicyFile)
+	policyPath := filepath.Join(cfg.ProfileCfgDir, contract.PolicyFile)
 	if _, err := os.Stat(policyPath); err == nil {
 		return policyPath, contract.PolicyFile, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", "", fmt.Errorf("stat %s: %w", policyPath, err)
-	}
-
-	legacyPath := filepath.Join(cfg.TaskCfgDir, "GEMINI.md")
-	if _, err := os.Stat(legacyPath); err == nil {
-		return legacyPath, "GEMINI.md", nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", "", fmt.Errorf("stat %s: %w", legacyPath, err)
 	}
 
 	if manifest != nil && manifest.PolicyFrom != nil {
@@ -72,7 +66,7 @@ func resolvePolicySource(cfg seedConfig, manifest *contract.SkillsManifest) (str
 		return resolved, manifest.PolicyFrom.SkillPack + "/" + manifest.PolicyFrom.SourcePath, nil
 	}
 
-	return "", "", fmt.Errorf("no %s, GEMINI.md, or policyFrom found", contract.PolicyFile)
+	return "", "", nil
 }
 
 func seedSkills(skillPacksDir, geminiConfigDir string, manifest *contract.SkillsManifest) error {
