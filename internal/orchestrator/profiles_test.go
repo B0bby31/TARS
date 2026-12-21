@@ -24,7 +24,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/b0bby31/tars/internal/store"
+	store "github.com/b0bby31/tars/internal/taskstore"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 	"github.com/b0bby31/tars/pkg/contract"
 )
