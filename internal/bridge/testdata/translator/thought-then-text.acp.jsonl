@@ -1,0 +1,5 @@
+{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Let me "}}
+{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"think."}}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done thinking."}}
+{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"More."}}
+{"end":"end_turn"}

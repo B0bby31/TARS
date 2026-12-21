@@ -1,0 +1,5 @@
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":", "}}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":""}}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world."}}
+{"end":"end_turn"}

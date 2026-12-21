@@ -14,3 +14,4 @@ Why the design is shaped the way it is. Each record is short: context, decision,
 | [0008](./0008-brain-reads-natively.md) | The Brain reads the workspace natively; edits and execution go through Hands. |
 | [0009](./0009-no-hibernation-while-awaiting-interrupt.md) | A session awaiting an interrupt is not hibernated. |
 | [0010](./0010-contract-first-rebuild.md) | Rebuild against the contract instead of evolving the task API. |
+| [0011](./0011-claude-first-harness.md) | Claude is the first harness. |

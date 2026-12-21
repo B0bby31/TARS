@@ -1,0 +1,4 @@
+{"type":"ACTIVITY_SNAPSHOT","messageId":"plan","content":{"entries":[{"content":"Read the code","priority":"high","status":"in_progress"},{"content":"Fix it","priority":"medium","status":"pending"}]},"activityType":"plan"}
+{"usage":[{"model":"m-1","inputTokens":10,"outputTokens":20,"totalTokens":30}]}
+{"type":"ACTIVITY_SNAPSHOT","messageId":"plan","content":{"entries":[]},"activityType":"plan"}
+{"end":"end_turn"}

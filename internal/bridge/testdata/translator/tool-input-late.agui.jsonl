@@ -1,0 +1,5 @@
+{"type":"TOOL_CALL_START","toolCallId":"toolu_1","toolCallName":"Grep"}
+{"type":"TOOL_CALL_ARGS","delta":"{\"pattern\":\"TODO\"}","toolCallId":"toolu_1"}
+{"type":"TOOL_CALL_END","toolCallId":"toolu_1"}
+{"type":"TOOL_CALL_RESULT","messageId":"result-toolu_1","toolCallId":"toolu_1","content":"no matches"}
+{"end":"end_turn"}

@@ -12,7 +12,7 @@ What the design does not settle, and which [phase](./implementation-plan.md) eac
 
 ## 1. Harness verification
 
-TARS supports two harnesses for now: `agy` and Claude. Checked on 2026-12-21 against their documentation and source. **Nothing was run**, so every "yes" still needs a hands-on test in phase 3.
+TARS supports two harnesses for now: `agy` and Claude. The table was checked on 2026-12-21 against their documentation and source. Claude is the first harness ([ADR 0011](./decisions/0011-claude-first-harness.md)) and has been [run locally](#run-locally); `agy` has not been run.
 
 | Check | `agy` 1.5.30 | Claude (`claude-agent-acp` 0.118.1) |
 | --- | --- | --- |
@@ -32,7 +32,16 @@ What this means:
 
 OpenCode and Codex were also checked and set aside: OpenCode does not resolve symlinks, and Codex has no native file reading and needs Node.
 
-Still to do, hands-on, per harness: start in the distroless image with a read-only root; confirm the model sees no write or execute tool; plant the symlink; plant hostile project configuration; confirm `session/load` replay.
+### Run locally
+
+Claude (`claude-agent-acp` 0.118.1) on macOS on 2026-12-21, as a local process behind `tars-brain-runner relay`, with the developer's own login and default settings:
+
+- A four-turn conversation completed: text, a native `Read` of a workspace file, a cancelled turn (`stopReason: cancelled` within a second of `session/cancel`), and a turn after the cancel that still had the context.
+- `initialize` with no `fs` and no `terminal` is accepted. `session/new` takes an empty `mcpServers`.
+- It reports usage on the prompt response, per turn. `usage_update` carries only the context size.
+- It sends notifications outside ACP (`auth/status_update`, `quota/status_update`) that name the account. The bridge forwards only `session/update`, so none of it reaches a client.
+
+Still to do, hands-on, per harness: start in the distroless image with a read-only root; confirm the model sees no write or execute tool; plant the symlink; plant hostile project configuration; confirm `session/load` replay; HTTP MCP servers with headers; thought chunks and plans from a real harness; a permission request.
 
 ## 2. Workspace changes are not in the API
 

@@ -1,0 +1,9 @@
+{"sessionUpdate":"plan","entries":[{"content":"Read the code","priority":"high","status":"in_progress"},{"content":"Fix it","priority":"medium","status":"pending"}]}
+{"sessionUpdate":"available_commands_update","availableCommands":[]}
+{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"a replayed prompt"}}
+{"sessionUpdate":"current_mode_update","currentModeId":"default"}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"image","data":"AAAA","mimeType":"image/png"}}
+{"sessionUpdate":"usage_update","used":30,"size":1000,"cumulativeUsage":{"totalTokens":30,"inputTokens":10,"outputTokens":20,"models":[{"model":"m-1","usage":{"totalTokens":30,"inputTokens":10,"outputTokens":20}}]}}
+{"sessionUpdate":"usage_update","used":30,"size":1000}
+{"sessionUpdate":"plan","entries":[]}
+{"end":"end_turn"}

@@ -2,7 +2,7 @@
 
 The control plane: a stateless Go service with two or more replicas. It serves the public API, owns every session's state machine, and is the only component that speaks both AG-UI and ACP.
 
-**Today:** serves `/v1/tasks`, `/v1/profiles` and `/mcp` from `internal/orchestrator`. With `TARS_MODE=sessions` the same binary serves the session API of the rebuild instead, as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. See [what is reused](../implementation-plan.md#what-is-reused).
+**Today:** serves `/v1/tasks`, `/v1/profiles` and `/mcp` from `internal/orchestrator`. With `TARS_MODE=sessions` the same binary serves the session API of the rebuild instead, as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. Agents are fake harnesses inside the process unless `TARS_HARNESS_COMMAND` names an ACP harness; then each session gets a `tars-brain-runner relay` and that harness as local processes, with no isolation, attached through `TARS_INTERNAL_ADDR` (default `127.0.0.1:8081`). See [what is reused](../implementation-plan.md#what-is-reused).
 
 ## Structure
 

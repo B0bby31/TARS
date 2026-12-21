@@ -1,0 +1,7 @@
+{"sessionUpdate":"agent_message_chunk","messageId":"h-1","content":{"type":"text","text":"one"}}
+{"sessionUpdate":"agent_message_chunk","messageId":"h-1","content":{"type":"text","text":" more"}}
+{"sessionUpdate":"agent_message_chunk","messageId":"h-2","content":{"type":"text","text":"two"}}
+{"sessionUpdate":"agent_thought_chunk","messageId":"t-1","content":{"type":"text","text":"hm"}}
+{"sessionUpdate":"agent_message_chunk","messageId":"h-1","content":{"type":"text","text":"one again"}}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unnamed"}}
+{"end":"end_turn"}

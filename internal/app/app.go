@@ -6,9 +6,12 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/b0bby31/tars/internal/attach"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/httpapi"
+	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/runtime/inprocess"
+	"github.com/b0bby31/tars/internal/runtime/local"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/internal/store/memory"
 	"github.com/b0bby31/tars/internal/stream"
@@ -28,16 +31,22 @@ type Config struct {
 	// Profiles are the agent profiles; nil means DevProfiles.
 	Profiles engine.Profiles
 	Engine   engine.Config
-	Stream   stream.Options
-	Logger   *slog.Logger
+	// Local, when set, runs agents as local processes.
+	Local  *LocalAgents
+	Stream stream.Options
+	Logger *slog.Logger
 }
 
 // App is a running replica.
 type App struct {
 	Engine  *engine.Engine
 	Handler http.Handler
-	// Runtime is the in-process runtime, for tests that steer it.
+	// Internal is served on the internal port: the relays' attach endpoint.
+	Internal http.Handler
+	// Runtime is the in-process runtime, for tests that steer it; nil when
+	// agents are local processes.
 	Runtime *inprocess.Runtime
+	local   *local.Runtime
 	store   store.Store
 }
 
@@ -69,7 +78,24 @@ func DevProfiles() engine.StaticProfiles {
 	}
 }
 
-// New builds a replica whose agents run in process.
+// LocalAgents runs each session's agent as a relay and a harness process on
+// this machine, attached through the internal listener.
+type LocalAgents struct {
+	// Runner is the relay command, such as ["tars-brain-runner", "relay"].
+	Runner []string
+	// Harness is the ACP harness command.
+	Harness []string
+	// AttachURL is where the relays reach App.Internal, as ws://host:port
+	// followed by relay.AttachPath.
+	AttachURL string
+	// Root holds the sessions' workspaces.
+	Root string
+	// Env is added to the relays' environment.
+	Env []string
+}
+
+// New builds a replica. Its agents are fake harnesses inside the process
+// unless cfg.Local says otherwise.
 func New(cfg Config) *App {
 	st := cfg.Store
 	if st == nil {
@@ -82,11 +108,31 @@ func New(cfg Config) *App {
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}
-	rt := &inprocess.Runtime{}
-	eng := engine.New(st, profiles, rt, cfg.Engine)
-	rt.Attach = eng.Attach
-	api := &httpapi.Server{Engine: eng, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
-	return &App{Engine: eng, Handler: api.Handler(), Runtime: rt, store: st}
+	a := &App{store: st}
+	internal := http.NewServeMux()
+	var rt engine.Runtime
+	if l := cfg.Local; l != nil {
+		a.local = &local.Runtime{
+			Runner: l.Runner, Harness: l.Harness, AttachURL: l.AttachURL, Root: l.Root, Env: l.Env,
+			Version: Version, Logger: cfg.Logger,
+		}
+		rt = a.local
+	} else {
+		a.Runtime = &inprocess.Runtime{}
+		rt = a.Runtime
+	}
+	a.Engine = engine.New(st, profiles, rt, cfg.Engine)
+	if a.local != nil {
+		a.local.Failed = a.Engine.StartupFailed
+		internal.Handle("GET "+relay.AttachPath, &attach.Server{
+			Backend: a.local, Attach: a.Engine.Attach, Failed: a.Engine.StartupFailed, Logger: cfg.Logger,
+		})
+	} else {
+		a.Runtime.Attach = a.Engine.Attach
+	}
+	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
+	a.Handler, a.Internal = api.Handler(), internal
+	return a
 }
 
 // Start runs the engine's loops.
@@ -95,5 +141,8 @@ func (a *App) Start() { a.Engine.Start() }
 // Close stops the engine and closes the store.
 func (a *App) Close() {
 	a.Engine.Stop()
+	if a.local != nil {
+		a.local.Close()
+	}
 	a.store.Close()
 }
