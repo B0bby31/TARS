@@ -148,6 +148,29 @@ func marshalParams(params any) (json.RawMessage, error) {
 // Go sends a request. done is called exactly once, from the reading
 // goroutine, with the result or the error; unless Go itself fails.
 func (c *Conn) Go(method string, params any, done func(result json.RawMessage, err error)) error {
+	c.mu.Lock()
+	c.nextID++
+	id := strconv.FormatInt(c.nextID, 10)
+	c.mu.Unlock()
+	return c.goWith(id, method, params, done)
+}
+
+// GoAs is Go with an id of the caller's choosing, a string. A request
+// repeated under its id is one request to a peer that remembers ids, which
+// is how a request survives being sent by two writers.
+func (c *Conn) GoAs(id, method string, params any, done func(result json.RawMessage, err error)) error {
+	return c.goWith(strconv.Quote(id), method, params, done)
+}
+
+// Expect registers done for the answer to a request sent under id by an
+// earlier connection to the same peer.
+func (c *Conn) Expect(id string, done func(result json.RawMessage, err error)) {
+	c.mu.Lock()
+	c.pending[strconv.Quote(id)] = done
+	c.mu.Unlock()
+}
+
+func (c *Conn) goWith(id, method string, params any, done func(result json.RawMessage, err error)) error {
 	raw, err := marshalParams(params)
 	if err != nil {
 		return err
@@ -157,8 +180,6 @@ func (c *Conn) Go(method string, params any, done func(result json.RawMessage, e
 		c.mu.Unlock()
 		return c.closed
 	}
-	c.nextID++
-	id := strconv.FormatInt(c.nextID, 10)
 	c.pending[id] = done
 	c.mu.Unlock()
 	if err := c.send(message{ID: json.RawMessage(id), Method: method, Params: raw}); err != nil {
@@ -173,12 +194,24 @@ func (c *Conn) Go(method string, params any, done func(result json.RawMessage, e
 // Call sends a request and waits for its result, which is decoded into
 // result unless that is nil. It must not be called from a Handler.
 func (c *Conn) Call(ctx context.Context, method string, params, result any) error {
+	return c.CallAs(ctx, "", method, params, result)
+}
+
+// CallAs is Call with an id of the caller's choosing; see GoAs.
+func (c *Conn) CallAs(ctx context.Context, id, method string, params, result any) error {
 	type outcome struct {
 		raw json.RawMessage
 		err error
 	}
 	ch := make(chan outcome, 1)
-	if err := c.Go(method, params, func(raw json.RawMessage, err error) { ch <- outcome{raw, err} }); err != nil {
+	done := func(raw json.RawMessage, err error) { ch <- outcome{raw, err} }
+	var err error
+	if id == "" {
+		err = c.Go(method, params, done)
+	} else {
+		err = c.GoAs(id, method, params, done)
+	}
+	if err != nil {
 		return err
 	}
 	select {

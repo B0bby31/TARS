@@ -211,6 +211,9 @@ func (t *txn) enforce() error {
 			return t.failSession(RunErrorStartupFailed, "The session did not start in time.")
 		}
 	}
+	if s.LinkLostAt != nil && s.Status != api.SessionStatusError && !s.LinkLostAt.Add(cfg.RelayGrace).After(t.now) {
+		return t.failSession(RunErrorAgentLost, "The agent's connection was lost and it did not come back.")
+	}
 	run, err := t.activeRun()
 	if err != nil || run == nil {
 		return err

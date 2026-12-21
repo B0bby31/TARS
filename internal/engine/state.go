@@ -92,6 +92,9 @@ func (e *Engine) nextDeadline(s *store.Session, active *store.Run) *time.Time {
 	if active != nil && active.Status == api.RunStatusQueued && s.Status == api.SessionStatusRunning {
 		consider(active.CreatedAt.Add(e.pickupTimeout()))
 	}
+	if s.LinkLostAt != nil && s.Status != api.SessionStatusError {
+		consider(s.LinkLostAt.Add(e.cfg.RelayGrace))
+	}
 	if active != nil && active.Status == api.RunStatusRunning {
 		if active.DeadlineAt != nil {
 			consider(active.DeadlineAt.Add(backstopMargin))
@@ -325,16 +328,19 @@ func (t *txn) endRun(run *store.Run, end ending) error {
 			return err
 		}
 	}
-	var open bridge.Open
-	if len(t.s.TranslatorState) > 0 {
-		if err := json.Unmarshal(t.s.TranslatorState, &open); err != nil {
-			return err
-		}
+	// Whoever ends the run closes what its events left open, from what the
+	// session's worker stored; the rest of that belongs to the worker.
+	state, err := loadCarry(t.s)
+	if err != nil {
+		return err
 	}
-	for _, c := range open.CloseAll(t.now.UnixMilli()) {
+	for _, c := range state.Open.CloseAll(t.now.UnixMilli()) {
 		t.tx.AppendEvent(run.ID, c.Type, c.Payload)
 	}
-	t.s.TranslatorState = nil
+	state.Open = bridge.Open{}
+	if err := saveCarry(t.s, state); err != nil {
+		return err
+	}
 
 	var seq int64
 	if end.err != nil {
@@ -449,6 +455,7 @@ func (t *txn) failSession(code, message string) error {
 // its compute once the change has committed.
 func (t *txn) detach() error {
 	t.s.AttachGeneration++
+	t.s.LinkLostAt = nil
 	id := t.s.ID
 	t.later(func() { t.e.release(id) })
 	return t.dropCommands("")

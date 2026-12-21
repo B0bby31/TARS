@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -55,8 +56,13 @@ type Server struct {
 	Backend Backend
 	// Attach is engine.Engine.Attach.
 	Attach func(ctx context.Context, sessionID string, link engine.Link) error
+	// Resume returns the checkpoint of the session's last link; its State
+	// is empty when there was none. It is engine.Engine.Checkpoint.
+	Resume func(ctx context.Context, sessionID string) (engine.Checkpoint, error)
 	// Failed is told when a session's harness could not be set up.
 	Failed func(sessionID string, err error)
+	// Lost is told when a session's harness turns out to be gone.
+	Lost func(sessionID string, err error)
 	// SetupTimeout bounds workspace preparation, harness start and the ACP
 	// handshake together. Zero means two minutes.
 	SetupTimeout time.Duration
@@ -90,26 +96,37 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serve(who Identity, ws *websocket.Conn) {
 	t := newTransport(ws)
-	refuse := func(err error) {
-		s.log().Warn("relay attach failed", "relay", string(who), "error", err)
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, truncate(err.Error(), 100)), time.Now().Add(time.Second))
+	closeWith := func(code int, err error) {
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncate(err.Error(), 100)), time.Now().Add(time.Second))
 		_ = ws.Close()
 	}
-	// The relay says where it is; a fresh one is at zero. Resuming a relay
-	// that has already run is not supported yet, so anything else is refused.
+	// refuse turns the relay away for good; later sends it to try again,
+	// here or on another replica.
+	refuse := func(err error) {
+		s.log().Warn("relay attach failed", "relay", string(who), "error", err)
+		closeWith(relay.CloseRefused, err)
+	}
+	later := func(err error) {
+		s.log().Warn("relay attach put off", "relay", string(who), "error", err)
+		closeWith(relay.CloseRetry, err)
+	}
 	hello, err := t.read()
 	if err != nil {
 		refuse(fmt.Errorf("read attach frame: %w", err))
 		return
 	}
-	if hello.LastAckedSeq == nil || *hello.LastAckedSeq != 0 {
-		refuse(errors.New("the relay did not open with lastAckedSeq 0"))
+	if hello.LastAckedSeq == nil || hello.V > relay.Version {
+		refuse(errors.New("the relay did not open with a hello this orchestrator understands"))
 		return
 	}
 	zero := int64(0)
-	if err := t.write(relay.Frame{LastAckedSeq: &zero}); err != nil {
-		refuse(err)
-		return
+	if !hello.Started {
+		// A fresh relay has nothing to resume and may wait long for a
+		// session; it is told so at once.
+		if err := t.write(relay.Frame{LastAckedSeq: &zero}); err != nil {
+			refuse(err)
+			return
+		}
 	}
 
 	// A warm sandbox waits here, for as long as it stays connected. Nothing
@@ -123,7 +140,7 @@ func (s *Server) serve(who Identity, ws *websocket.Conn) {
 			case <-waiting.Done():
 				return
 			case <-tick.C:
-				if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(relay.WriteWait)); err != nil {
+				if err := t.ping(); err != nil {
 					stopWaiting()
 					return
 				}
@@ -153,33 +170,85 @@ func (s *Server) serve(who Identity, ws *websocket.Conn) {
 			s.Failed(sessionID, err)
 		}
 	}
-	setup, err := s.Backend.Setup(ctx, sessionID)
-	if err != nil {
-		fail(err)
-		return
+
+	// Where the session's last link got to, if it had one.
+	var at engine.Checkpoint
+	if s.Resume != nil {
+		if at, err = s.Resume(ctx, sessionID); err != nil {
+			later(err) // the store cannot be read now; nothing is lost
+			return
+		}
 	}
-	if s.Servers != nil {
-		more, err := s.Servers(ctx, sessionID)
+	var link *acplink.Link
+	switch {
+	case hello.Started && len(at.State) > 0:
+		// The relay comes back with its harness running: go on from what
+		// is stored, and have the relay send the rest again.
+		t.seq.Store(at.Seq)
+		if err := t.write(relay.Frame{LastAckedSeq: &at.Seq}); err != nil {
+			later(err)
+			return
+		}
+		t.alive()
+		go t.keepalive()
+		if link, err = acplink.Resume(t, at); err != nil {
+			fail(err)
+			return
+		}
+	case len(at.State) > 0:
+		// A new relay for a session that had a harness: that one is gone,
+		// and its conversation with it. The engine fails the session.
+		if s.Lost != nil {
+			s.Lost(sessionID, errors.New("the harness was restarted"))
+		}
+		refuse(errors.New("the session's harness was restarted"))
+		return
+	default:
+		// The harness is set up from the start. A relay that was started
+		// by a replica that did not get to store the outcome has kept the
+		// answers; the same requests fetch them again.
+		if hello.Started {
+			if err := t.write(relay.Frame{LastAckedSeq: &zero}); err != nil {
+				later(err)
+				return
+			}
+		}
+		setup, err := s.Backend.Setup(ctx, sessionID)
 		if err != nil {
 			fail(err)
 			return
 		}
-		setup.ACP.MCPServers = append(setup.ACP.MCPServers, more...)
-	}
-	if err := t.write(relay.Frame{Start: &setup.Start}); err != nil {
-		fail(err)
-		return
-	}
-	t.alive()
-	go t.keepalive()
-	link, err := acplink.Open(ctx, t, setup.ACP)
-	if err != nil {
-		fail(err)
-		return
+		if s.Servers != nil {
+			more, err := s.Servers(ctx, sessionID)
+			if err != nil {
+				fail(err)
+				return
+			}
+			setup.ACP.MCPServers = append(setup.ACP.MCPServers, more...)
+		}
+		if err := t.write(relay.Frame{Start: &setup.Start}); err != nil {
+			fail(err)
+			return
+		}
+		t.alive()
+		go t.keepalive()
+		if link, err = acplink.Open(ctx, t, setup.ACP); err != nil {
+			if t.Dropped(err) || ctx.Err() == nil && errors.Is(err, acp.ErrClosed) {
+				later(err)
+				return
+			}
+			fail(err)
+			return
+		}
 	}
 	if err := s.Attach(ctx, sessionID, link); err != nil {
 		s.log().Warn("relay attach refused", "session", sessionID, "error", err)
-		link.Close()
+		var ee *engine.Error
+		if errors.As(err, &ee) {
+			link.Close() // the session is over
+		} else {
+			link.Detach() // the store, most likely: come back
+		}
 	}
 }
 
@@ -191,21 +260,23 @@ func truncate(s string, n int) string {
 }
 
 // transport is the orchestrator's end of a relay connection, as an ACP
-// transport.
+// transport that can be resumed.
 type transport struct {
 	ws *websocket.Conn
 
 	wm sync.Mutex // one writer at a time
 
-	// The rest belongs to the reader.
+	// onResult belongs to the reader.
 	onResult func(json.RawMessage)
-	seq      int64 // highest Seq received
-	acked    int64
-	ackedAt  time.Time
+	// seq is the highest Seq taken from the relay. Frames up to it are
+	// skipped: on a resumed connection they are the ones already stored.
+	seq atomic.Int64
 
 	done chan struct{}
 	once sync.Once
 }
+
+var _ acplink.Resumable = (*transport)(nil)
 
 func newTransport(ws *websocket.Conn) *transport {
 	ws.SetReadLimit(relay.MaxFrame)
@@ -229,6 +300,12 @@ func (t *transport) write(f relay.Frame) error {
 	return t.ws.WriteMessage(websocket.TextMessage, raw)
 }
 
+func (t *transport) ping() error {
+	t.wm.Lock()
+	defer t.wm.Unlock()
+	return t.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(relay.WriteWait))
+}
+
 func (t *transport) read() (relay.Frame, error) {
 	var f relay.Frame
 	_, raw, err := t.ws.ReadMessage()
@@ -249,7 +326,7 @@ func (t *transport) keepalive() {
 		case <-t.done:
 			return
 		case <-tick.C:
-			if err := t.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(relay.WriteWait)); err != nil {
+			if err := t.ping(); err != nil {
 				return
 			}
 		}
@@ -270,18 +347,10 @@ func (t *transport) Recv() (json.RawMessage, error) {
 			return nil, err
 		}
 		if f.Seq > 0 {
-			if f.Seq <= t.seq {
+			if f.Seq <= t.seq.Load() {
 				continue // already taken
 			}
-			t.seq = f.Seq
-			// Acknowledge now and then rather than once a frame.
-			if t.seq-t.acked >= 32 || time.Since(t.ackedAt) > 250*time.Millisecond {
-				t.acked, t.ackedAt = t.seq, time.Now()
-				seq := t.seq
-				if err := t.write(relay.Frame{Ack: &seq}); err != nil {
-					return nil, err
-				}
-			}
+			t.seq.Store(f.Seq)
 		}
 		switch {
 		case f.Result != nil:
@@ -294,9 +363,36 @@ func (t *transport) Recv() (json.RawMessage, error) {
 	}
 }
 
-// Close implements acp.Transport.
-func (t *transport) Close() error {
+// Seq implements acplink.Resumable.
+func (t *transport) Seq() int64 { return t.seq.Load() }
+
+// Ack implements acplink.Resumable. A failed write is the reader's to
+// notice; the relay keeps what was not acknowledged.
+func (t *transport) Ack(seq int64) { _ = t.write(relay.Frame{Ack: &seq}) }
+
+// Dropped implements acplink.Resumable: the relay comes back unless it said
+// that its harness is gone.
+func (t *transport) Dropped(err error) bool {
+	var ce *websocket.CloseError
+	return !errors.As(err, &ce) || ce.Code != websocket.CloseGoingAway
+}
+
+func (t *transport) close(code int) error {
 	t.once.Do(func() { close(t.done) })
-	_ = t.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	t.wm.Lock()
+	_ = t.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+	t.wm.Unlock()
 	return t.ws.Close()
 }
+
+// Close implements acp.Transport: the session is over, and so is the relay.
+func (t *transport) Close() error { return t.close(relay.CloseEnded) }
+
+// Abort drops the connection with no closing frame.
+func (t *transport) Abort() {
+	t.once.Do(func() { close(t.done) })
+	_ = t.ws.Close()
+}
+
+// Detach implements acplink.Resumable.
+func (t *transport) Detach() { _ = t.close(relay.CloseRetry) }
