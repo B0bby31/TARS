@@ -370,6 +370,58 @@ func TestWorkspaceToken(t *testing.T) {
 	}
 }
 
+// TestWorkspaceTokenAfterResume: the pod a suspended sandbox comes back as
+// gets the token once more; no pod gets it while the one that has it lives.
+func TestWorkspaceTokenAfterResume(t *testing.T) {
+	ctx := context.Background()
+	ss := sessions{"s1": {ID: "s1", Profile: "worker", Status: api.SessionStatusStarting, Workspace: &api.SessionWorkspace{WorkspaceID: "ws_app"}}}
+	tk := tokens{"hands-a": podToken("pod-a", AudienceWorkspace), "hands-b": podToken("pod-b", AudienceWorkspace)}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "repo-token-app", Namespace: "agent-orchestrator"}, Data: map[string][]byte{"token": []byte("ghp_secret")}}
+	first, other := sandboxPod("pod-a", "sb-a"), sandboxPod("pod-b", "sb-a")
+	first.UID, other.UID = "uid-1", "uid-other"
+	r := newRuntime(t, ss, tk, secret, first, other)
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sb-a")
+	get := func(token string) int {
+		req := httptest.NewRequest(http.MethodPost, WorkspaceTokenPath, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		r.WorkspaceToken(rec, req)
+		return rec.Code
+	}
+	if code := get("hands-a"); code != 200 {
+		t.Fatalf("the first pod: %d", code)
+	}
+	// Not twice, and not to a second pod of the sandbox beside the first.
+	if a, b := get("hands-a"), get("hands-b"); a != 403 || b != 403 {
+		t.Fatalf("while the first pod lives: %d %d", a, b)
+	}
+	// Suspended and resumed: the sandbox's pod is a new one of that name.
+	pods := r.Client.CoreV1().Pods(ns)
+	if err := pods.Delete(ctx, "pod-a", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if code := get("hands-a"); code != 403 {
+		t.Fatalf("a pod that is gone: %d", code)
+	}
+	second := sandboxPod("pod-a", "sb-a")
+	second.UID = "uid-2"
+	if _, err := pods.Create(ctx, second, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if code := get("hands-a"); code != 200 {
+		t.Fatalf("the pod the sandbox came back as: %d", code)
+	}
+	if code := get("hands-a"); code != 403 {
+		t.Fatalf("the same pod again: %d", code)
+	}
+	if got := ss["s1"].Runtime["workspaceTokenIssuedToUID"]; got != "uid-2" {
+		t.Fatalf("issued to %v", got)
+	}
+}
+
 func TestReconcile(t *testing.T) {
 	ctx := context.Background()
 	ss := sessions{

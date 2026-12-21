@@ -403,7 +403,9 @@ func (r *Runtime) Caller(ctx context.Context, req *http.Request) (string, error)
 }
 
 // WorkspaceToken serves the repository token of the calling pod's session,
-// to Hands and only once. It belongs on the internal port.
+// to Hands and only once for each pod the session's sandbox runs in: a
+// sandbox that was suspended comes back as a new pod with an empty home.
+// It belongs on the internal port.
 func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
 	defer cancel()
@@ -430,9 +432,17 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 		refuse(http.StatusForbidden, "the session is over", nil)
 		return
 	}
-	if s.Runtime["workspaceTokenIssuedTo"] != nil {
-		refuse(http.StatusForbidden, "the token was already issued", nil)
+	uid, err := r.podUID(ctx, pod)
+	if err != nil {
+		refuse(http.StatusForbidden, "the pod is gone", err)
 		return
+	}
+	if was := s.Runtime["workspaceTokenIssuedTo"]; was != nil {
+		again, err := r.successor(ctx, pod, uid, was, s.Runtime["workspaceTokenIssuedToUID"])
+		if err != nil || !again {
+			refuse(http.StatusForbidden, "the token was already issued", err)
+			return
+		}
 	}
 	token := ""
 	if name := r.WorkspaceSecrets[s.Workspace.WorkspaceID]; name != "" {
@@ -445,13 +455,41 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 	}
 	// Recorded before it is sent: a token issued twice is worse than one
 	// lost with a failed response.
-	if err := r.Sessions.Annotate(ctx, sessionID, map[string]any{"workspaceTokenIssuedTo": pod}); err != nil {
+	if err := r.Sessions.Annotate(ctx, sessionID, map[string]any{"workspaceTokenIssuedTo": pod, "workspaceTokenIssuedToUID": uid}); err != nil {
 		refuse(http.StatusInternalServerError, "could not record the issue", err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
+}
+
+func (r *Runtime) podUID(ctx context.Context, name string) (string, error) {
+	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	return string(pod.UID), nil
+}
+
+// successor reports whether a pod may have the token that went to another
+// before: it is a different pod, and the one that had the token is gone.
+// Without both pods' UIDs nothing tells them apart, and the answer is no.
+func (r *Runtime) successor(ctx context.Context, pod, uid string, wasPod, wasUID any) (bool, error) {
+	before, _ := wasUID.(string)
+	if before == "" || uid == "" || before == uid {
+		return false, nil
+	}
+	if name, _ := wasPod.(string); name != pod {
+		_, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			return false, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // Logs returns the logs of a session's sandbox pod, its containers one
