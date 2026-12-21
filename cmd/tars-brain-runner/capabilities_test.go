@@ -160,29 +160,6 @@ func TestSeedHomeRendersCapabilities(t *testing.T) {
 	}}`)
 }
 
-func TestBuildAgyArgsWithOutputSchema(t *testing.T) {
-	got, err := buildAgyArgs("/usr/local/bin/agy", "/home/agy/settings.json", "/task-cfg/output_schema.json", func(k string) string {
-		return map[string]string{
-			"TASK_PROMPT":       "review",
-			"AGY_OUTPUT_FORMAT": "text", // ignored: the schema requires JSON
-			"AGY_MODEL":         "m",
-		}[k]
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{
-		"/usr/local/bin/agy", "-p", "review",
-		"--settings", "/home/agy/settings.json",
-		"--disable-slash-commands",
-		"--model", "m",
-		"--output-format", "json", "--json-schema", "/task-cfg/output_schema.json",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("args = %q\nwant   %q", got, want)
-	}
-}
-
 func toStrings(v any) []string {
 	items, _ := v.([]any)
 	out := make([]string, 0, len(items))

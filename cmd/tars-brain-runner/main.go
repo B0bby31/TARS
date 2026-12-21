@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -26,7 +25,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <seed-home|run|auth|relay|result-tool>")
+		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <seed-home|auth|relay|result-tool>")
 		os.Exit(2)
 	}
 
@@ -34,8 +33,6 @@ func main() {
 	switch os.Args[1] {
 	case "seed-home":
 		err = runSeedHome()
-	case "run":
-		err = runAgyHeadless()
 	case "auth":
 		err = runAgyAuth()
 	case "relay":
@@ -43,7 +40,7 @@ func main() {
 	case "result-tool":
 		err = resulttool.Main(context.Background())
 	default:
-		err = fmt.Errorf("unknown subcommand %q (expected seed-home, run, auth, relay or result-tool)", os.Args[1])
+		err = fmt.Errorf("unknown subcommand %q (expected seed-home, auth, relay or result-tool)", os.Args[1])
 	}
 
 	if err != nil {
@@ -68,84 +65,6 @@ func runSeedHome() error {
 		SkillPacksDir: envOrDefault("SKILL_PACKS_DIR", contract.SkillPacksDir),
 		SettingsFile:  envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile),
 	})
-}
-
-// buildAgyArgs builds the agy argv. When outputSchemaPath is set (the task's
-// profile declares an outputSchema), agy is asked for schema-conforming JSON
-// output and AGY_OUTPUT_FORMAT is ignored.
-func buildAgyArgs(agyBin, settingsFile, outputSchemaPath string, getenv func(string) string) ([]string, error) {
-	prompt := getenv("TASK_PROMPT")
-	if strings.TrimSpace(prompt) == "" {
-		return nil, errors.New("TASK_PROMPT must be set and non-empty")
-	}
-
-	args := []string{
-		agyBin,
-		"-p", prompt,
-		"--settings", settingsFile,
-		"--disable-slash-commands",
-	}
-
-	optionalFlags := []struct {
-		envKey string
-		flag   string
-	}{
-		{"AGY_MODEL", "--model"},
-		{"AGY_EFFORT", "--effort"},
-		{"AGY_OUTPUT_FORMAT", "--output-format"},
-		{"AGY_PRINT_TIMEOUT", "--print-timeout"},
-		{"AGY_LOG_FILE", "--log-file"},
-	}
-
-	for _, opt := range optionalFlags {
-		if outputSchemaPath != "" && opt.flag == "--output-format" {
-			continue
-		}
-		if val := strings.TrimSpace(getenv(opt.envKey)); val != "" {
-			args = append(args, opt.flag, val)
-		}
-	}
-	if outputSchemaPath != "" {
-		args = append(args, "--output-format", "json", "--json-schema", outputSchemaPath)
-	}
-
-	return args, nil
-}
-
-func runAgyHeadless() error {
-	agyBin := envOrDefault("BRAIN_AGY_BIN", defaultAgyBin)
-	homeDir := envOrDefault("HOME", defaultHomeDir)
-	taskCfgDir := envOrDefault("TASK_CFG_DIR", defaultTaskCfgDir)
-
-	// Prefer the settings seed-home rendered from capabilities.json; fall back to
-	// the image's base settings when seed-home did not run.
-	settingsFile := seededSettingsPath(homeDir)
-	if _, err := os.Stat(settingsFile); errors.Is(err, os.ErrNotExist) {
-		settingsFile = envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile)
-	} else if err != nil {
-		// Fail closed: never fall back to the looser base settings because the
-		// task's rendered settings could not be read.
-		return fmt.Errorf("stat %s: %w", settingsFile, err)
-	}
-
-	outputSchemaPath := filepath.Join(taskCfgDir, contract.OutputSchemaFile)
-	if _, err := os.Stat(outputSchemaPath); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat %s: %w", outputSchemaPath, err)
-		}
-		outputSchemaPath = ""
-	}
-
-	argv, err := buildAgyArgs(agyBin, settingsFile, outputSchemaPath, os.Getenv)
-	if err != nil {
-		return err
-	}
-
-	if err := redirectStdinToDevNull(); err != nil {
-		return err
-	}
-
-	return execBinary(agyBin, argv, os.Environ())
 }
 
 func runAgyAuth() error {

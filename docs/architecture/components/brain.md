@@ -2,7 +2,7 @@
 
 The container in a [session sandbox](./session-sandbox.md) that runs the agent harness, holds the model credentials, and reads the workspace.
 
-**Today:** the task API still runs a `Job` with one headless `agy -p` turn. The session Brain is `build/session-brain.Dockerfile` (`distroless/cc`, non-root, no shell): the runner as `relay`, plus Claude's two binaries or, for tests, the fake harness. The Claude image starts with a read-only root and no capabilities and answers `initialize`; a model turn in the image is unverified.
+**Today:** `build/session-brain.Dockerfile` (`distroless/cc`, non-root, no shell): the runner as `relay`, plus Claude's two binaries or, for tests, the fake harness. The Claude image starts with a read-only root and no capabilities and answers `initialize`; a model turn in the image is unverified. `build/agy-brain.Dockerfile` still builds `agy` with the runner but no session runs it until the [second harness](../implementation-plan.md) phase.
 
 ## Constraints
 
@@ -44,7 +44,7 @@ ACP carries everything that belongs to a session: the working directory and MCP 
 
 Per-harness knowledge lives in the profile's `sessionMeta`, the image and `seed-home`; the orchestrator has none.
 
-**Today** `pkg/contract` also defines `mcp_config.json` and the task result format, written per task. Those are removed.
+**Today** `pkg/contract` and `seed-home` still carry `mcp_config.json` from the task API. They go when `agy` becomes a session harness.
 
 ## What runs where
 

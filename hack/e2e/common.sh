@@ -30,13 +30,13 @@ IMAGE_REGISTRY="ghcr.io/b0bby31/tars"
 IMAGE_TAG="e2e"
 ORCHESTRATOR_IMAGE="${IMAGE_REGISTRY}/tars-orchestrator:${IMAGE_TAG}"
 HANDS_IMAGE="${IMAGE_REGISTRY}/tars-hands:${IMAGE_TAG}"
-BRAIN_IMAGE="${IMAGE_REGISTRY}/agy-brain:${IMAGE_TAG}"
+BRAIN_IMAGE="${IMAGE_REGISTRY}/session-brain:${IMAGE_TAG}"
 
 ORCH_NS="agent-orchestrator"
 SANDBOX_NS="agent-sandboxes"
 SANDBOX_SYSTEM_NS="agent-sandbox-system"
 E2E_NS="tars-e2e"
-WARMPOOL="agy-cluster-dev-pool"
+WARMPOOL="tars-session-worker"
 
 mkdir -p "${E2E_DIR}"
 

@@ -2,7 +2,7 @@
 
 A Meta-Orchestrator is an agent that splits work and delegates it. It has no Hands; its tools are the control plane, exposed as an MCP server at `/mcp`. It runs in `agent-sandboxes` like every other sandbox, with one extra network rule for the public port.
 
-**Today:** built in `internal/controlmcp` and served by the session API (`TARS_MODE=sessions`), tested with scripted agents in process, as local processes and across two replicas. A real harness has not called it, and it has not run on a cluster. The task API still serves its own task-based `/mcp`.
+**Today:** built in `internal/controlmcp`, tested with scripted agents in process, as local processes and across two replicas. A real harness has not called it, and it has not run on a cluster.
 
 ## Tools
 

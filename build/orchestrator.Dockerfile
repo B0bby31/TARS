@@ -16,22 +16,14 @@ RUN --mount=type=cache,id=go-build-orchestrator-${TARGETARCH},target=/root/.cach
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/tars-orchestrator ./cmd/tars-orchestrator
 
-COPY skills/local/policies/default.md /out/app/policies/default.md
-RUN chmod 0755 /out/app /out/app/policies \
-    && chmod 0444 /out/app/policies/default.md
 
 
 FROM gcr.io/distroless/static-debian13:nonroot
 
-ENV POLICY_FILE="/app/policies/default.md"
-
-WORKDIR /app
-
 COPY --from=builder --chown=65532:65532 --chmod=0555 /out/tars-orchestrator /usr/local/bin/tars-orchestrator
-COPY --from=builder --chown=65532:65532 /out/app /app
 
 USER 65532:65532
 
-EXPOSE 8080
+EXPOSE 8080 8081
 
 ENTRYPOINT ["/usr/local/bin/tars-orchestrator"]

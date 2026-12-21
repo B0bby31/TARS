@@ -224,50 +224,6 @@ func TestSeedHomeFailsWhenTaskCfgMissing(t *testing.T) {
 	}
 }
 
-func TestBuildAgyArgs(t *testing.T) {
-	envMap := map[string]string{
-		"TASK_PROMPT":       "Update ingress manifest",
-		"AGY_MODEL":         "gemini-4-neon-high",
-		"AGY_EFFORT":        "high",
-		"AGY_OUTPUT_FORMAT": "json",
-		"AGY_PRINT_TIMEOUT": "900s",
-		"AGY_LOG_FILE":      "/home/agy/agy.log",
-	}
-	got, err := buildAgyArgs("/usr/local/bin/agy", "/app/settings.json", "", func(k string) string {
-		return envMap[k]
-	})
-	if err != nil {
-		t.Fatalf("buildAgyArgs returned error: %v", err)
-	}
-
-	want := []string{
-		"/usr/local/bin/agy",
-		"-p", "Update ingress manifest",
-		"--settings", "/app/settings.json",
-		"--disable-slash-commands",
-		"--model", "gemini-4-neon-high",
-		"--effort", "high",
-		"--output-format", "json",
-		"--print-timeout", "900s",
-		"--log-file", "/home/agy/agy.log",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-
-func TestBuildAgyArgsRejectsEmptyPrompt(t *testing.T) {
-	_, err := buildAgyArgs("/usr/local/bin/agy", "/app/settings.json", "", func(k string) string {
-		if k == "TASK_PROMPT" {
-			return "   "
-		}
-		return ""
-	})
-	if err == nil || !strings.Contains(err.Error(), "TASK_PROMPT") {
-		t.Fatalf("expected TASK_PROMPT validation error, got %v", err)
-	}
-}
-
 func TestPackOAuthTarGzAndRoundTrip(t *testing.T) {
 	homeDir := t.TempDir()
 	files := map[string]string{

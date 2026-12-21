@@ -1,6 +1,6 @@
 # Deployment
 
-**Today** the task API's manifests in `deploy/` are applied by Flux. The session API's are in `deploy/sessions/`, a kustomization that includes the orchestrator release and switches it to `TARS_MODE=sessions`; it is opt-in until cutover and **has not been applied to a cluster**. `deploy/e2e/sessions/` is its kind overlay.
+**Today** `deploy/` holds the session API's manifests, applied by Flux; they **have not been applied to a cluster**. `deploy/e2e/app/` is the kind overlay: the fake harness, no Kata, no Cilium policies.
 
 ## Namespaces
 
@@ -12,23 +12,27 @@
 
 Both TARS namespaces enforce Pod Security `restricted`. Sandboxes run under the Kata runtime class on their own node pool, so a compromised sandbox node holds no control-plane secret.
 
-## Manifest changes
+## Manifests
 
-| Path | Change |
+| Path | Contents |
 | --- | --- |
-| `deploy/crds/` | `spec.limits`, `spec.sandbox.warmPool` and `spec.brain.sessionMeta` on `AgentProfile`. Done. |
-| `deploy/networkpolicies/` | See [trust boundaries](../security/trust-boundaries.md#network-policy). The default deny and the session sandbox rules are in `deploy/sessions/`; reviewed by hand, not enforced on any cluster yet. |
-| `deploy/limits/` | Review for two containers plus VM overhead; storage quota for hibernating profiles. |
-| `deploy/helmrelease/` | `replicas >= 2`, internal port, new configuration. A release for the stream proxy. |
-| `deploy/profiles/` | Task profiles, removed at cutover. Session profiles are in `deploy/sessions/profiles.yaml`. |
-| `deploy/sandboxes/` | Task sandboxes, removed at cutover. `deploy/sessions/sandboxes.yaml` has one template and pool per profile: `brain` and `hands` containers, Kata runtime class, shared group, node pool selector and toleration, one projected token per container. A test keeps it in step with the runtime. |
+| `deploy/crds/` | `AgentProfile` and `SkillPack`. |
+| `deploy/helmrelease/` | The orchestrator: two replicas, API and internal ports, its Roles. To add: a release for the stream proxy. |
+| `deploy/rbac/` | Token reviews (a `ClusterRole`); the sandbox pods' service account. |
+| `deploy/workspaces/` | The repositories sessions may work in. |
+| `deploy/profiles/` | `default`, `readonly` and `lead`. |
+| `deploy/sandboxes/` | One template and pool per profile: `brain` and `hands` containers, Kata runtime class, shared group, node pool selector and toleration, one projected token per container. A test keeps it in step with the runtime. |
+| `deploy/networkpolicies/` | See [trust boundaries](../security/trust-boundaries.md#network-policy). |
+| `deploy/limits/` | To review for two containers plus VM overhead; storage quota for hibernating profiles. |
 
 ## Orchestrator configuration
 
-Existing environment variables are kept, with task names renamed to sessions; Brain `Job` settings are dropped. Added:
-
 | Setting | Purpose |
 | --- | --- |
+| `TARS_API_TOKEN`, `DATABASE_URL` | The API's bearer token; PostgreSQL. From the `tars-orchestrator-secrets` Secret. |
+| `TARS_LISTEN_ADDR`, `TARS_LOG_LEVEL` | The API's address (`:8080`); `DEBUG`, `INFO`, `WARN` or `ERROR`. |
+| `TARS_NAMESPACE`, `TARS_SANDBOX_NAMESPACE` | Where profiles and the lease live; where sandboxes run. |
+| `TARS_MAX_ACTIVE_SESSIONS`, `TARS_MAX_QUEUED_SESSIONS` | Admission. |
 | `TARS_INTERNAL_ADDR` | Relay attach, repository tokens and probes (`:8081`). |
 | `TARS_RUNTIME=kubernetes`, `TARS_WORKSPACES_FILE` | Session sandboxes; the list of repositories. |
 | Direct database URL | For `LISTEN`; must bypass a transaction-mode pooler. |

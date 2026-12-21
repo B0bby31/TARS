@@ -15,10 +15,10 @@ import (
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 )
 
-// documents reads a multi-document manifest of deploy/sessions.
+// documents reads a multi-document manifest under deploy.
 func documents(t *testing.T, name string) []map[string]any {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "sessions", name))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", filepath.FromSlash(name)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,11 +53,11 @@ func named(list any, name string) map[string]any {
 	return nil
 }
 
-// TestSessionManifests keeps deploy/sessions in step with what the runtime
+// TestSessionManifests keeps deploy in step with what the runtime
 // assumes about a sandbox pod.
 func TestSessionManifests(t *testing.T) {
 	templates, pools := map[string]map[string]any{}, map[string]string{}
-	for _, obj := range documents(t, "sandboxes.yaml") {
+	for _, obj := range documents(t, "sandboxes/sandboxes.yaml") {
 		name, _ := dig(obj, "metadata", "name").(string)
 		switch obj["kind"] {
 		case "SandboxTemplate":
@@ -152,7 +152,7 @@ func TestSessionManifests(t *testing.T) {
 		}
 	}
 
-	profiles := documents(t, "profiles.yaml")
+	profiles := documents(t, "profiles/profiles.yaml")
 	if len(profiles) == 0 {
 		t.Fatal("no profiles")
 	}
@@ -215,7 +215,7 @@ func TestSessionManifests(t *testing.T) {
 // TestReleaseRunsReplicas keeps the release in step with what more than one
 // replica needs: the lease they contend for, and a name for each.
 func TestReleaseRunsReplicas(t *testing.T) {
-	release := documents(t, "helmrelease-patch.yaml")[0]
+	release := documents(t, "helmrelease/orchestrator.yaml")[0]
 	controller := dig(release, "spec", "values", "controllers", "orchestrator")
 	if n, _ := dig(controller, "replicas").(float64); n < 2 {
 		t.Errorf("replicas = %v", dig(controller, "replicas"))

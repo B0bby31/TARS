@@ -2,7 +2,7 @@
 
 The contract is the definition of done, so "does TARS implement the spec" is answered by a machine.
 
-**Today:** unit tests, and a kind-based end-to-end suite ([`e2e-plan.md`](../../e2e-plan.md)) that deploys the shipped manifests through Flux with a scripted fake harness. That environment is kept.
+**Today:** unit tests, the conformance suite, chaos tests, and a kind environment ([`e2e-plan.md`](../../e2e-plan.md)) that deploys the shipped manifests through Flux with the fake harness. Since cutover that environment and its smoke test have been rewritten for sessions and **not run**.
 
 ## Layers
 
@@ -28,7 +28,7 @@ A black-box Go suite that takes a base URL and a token and knows nothing about T
 
 ## Fake harness
 
-A scripted ACP program, strict about its input and able to misbehave on purpose. It replaces today's `fake-agy`.
+A scripted ACP program, strict about its input and able to misbehave on purpose. `internal/fakeharness`.
 
 | It can | To test |
 | --- | --- |

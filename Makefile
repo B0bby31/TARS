@@ -24,7 +24,7 @@ stock-client: ## Run an unmodified @ag-ui/client against a local in-memory backe
 e2e-up: ## Create/reuse the kind cluster and deploy the full stack (E2E_SKIP_BUILD=1 to reuse images)
 	hack/e2e/up.sh
 
-e2e-smoke: ## Run one fake-agy task end to end against the e2e cluster
+e2e-smoke: ## Run one scripted session end to end against the e2e cluster
 	hack/e2e/smoke.sh
 
 e2e-diagnostics: ## Dump cluster state and logs to .e2e/diagnostics

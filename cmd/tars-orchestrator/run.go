@@ -26,17 +26,16 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// runSessions serves the session API of the rebuild. Until the cutover it is
-// selected with TARS_MODE=sessions and runs beside the task API.
-func runSessions() int {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseSlogLevel(os.Getenv("LOG_LEVEL"))}))
+// run serves the API until the process is told to stop.
+func run() int {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseSlogLevel(os.Getenv("TARS_LOG_LEVEL"))}))
 	slog.SetDefault(logger)
 	token := os.Getenv("TARS_API_TOKEN")
 	if token == "" {
 		logger.Error("TARS_API_TOKEN must be set")
 		return 1
 	}
-	addr := os.Getenv("LISTEN_ADDR")
+	addr := os.Getenv("TARS_LISTEN_ADDR")
 	if addr == "" {
 		addr = ":8080"
 	}
@@ -129,7 +128,7 @@ func runSessions() int {
 		}
 		cfg.Kube, cfg.Profiles, agent = k, profiles, "kubernetes"
 		// One replica at a time reaps, prunes and reconciles claims.
-		leading = leader.Elect(ctx, k.Client, env("ORCHESTRATOR_NAMESPACE", "agent-orchestrator"), identity(), logger)
+		leading = leader.Elect(ctx, k.Client, env("TARS_NAMESPACE", "agent-orchestrator"), identity(), logger)
 		cfg.Engine.Leader = leading
 		if cfg.Workspaces != nil {
 			cfg.Workspaces.Unused = func(p api.Profile) bool { return !profiles.UsesWorkspace(p.Name) }
@@ -167,7 +166,7 @@ func runSessions() int {
 		}()
 	}
 	go func() {
-		logger.Info("tars-orchestrator serving the session API", "addr", addr, "store", storeName, "agent", agent)
+		logger.Info("tars-orchestrator serving", "addr", addr, "store", storeName, "agent", agent)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			failed <- err
 		}
@@ -226,8 +225,8 @@ func kubeRuntime(ctx context.Context, logger *slog.Logger, workspaceSecrets map[
 	if err != nil {
 		return nil, nil, err
 	}
-	own := env("ORCHESTRATOR_NAMESPACE", "agent-orchestrator")
-	sandboxes := env("SANDBOX_NAMESPACE", "agent-sandboxes")
+	own := env("TARS_NAMESPACE", "agent-orchestrator")
+	sandboxes := env("TARS_SANDBOX_NAMESPACE", "agent-sandboxes")
 	profiles := kube.NewProfiles(dyn, own, sandboxes, 10*time.Minute)
 	if err := profiles.Start(ctx, time.Minute); err != nil {
 		return nil, nil, err

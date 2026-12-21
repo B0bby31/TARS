@@ -87,9 +87,10 @@ Not done, and all of it is in phase 4's "done when" and "verify first":
 - Nothing was applied to kind or to a Kata cluster. Two containers sharing a volume and `localhost` under Kata, projected tokens with audiences under Pod Security `restricted`, and the pod name in a token review are assumed from documentation.
 - `agent-sandbox` behaviour is assumed from its API types: that a claim's `status.sandbox.name` names the bound `Sandbox`, that the pod is owned by that `Sandbox`, and that a warm pod keeps running when claimed.
 - The kind end-to-end run, the container-separation and symlink security tests, and conformance against a cluster.
-- The Cilium policies in `deploy/sessions/`. `ingress: [{}]` as a deny-all is from Cilium's documentation.
+- The Cilium policies in `deploy/networkpolicies/`. `ingress: [{}]` as a deny-all is from Cilium's documentation.
 - Clone time for a real repository.
-- CI builds no `session-brain` image: workflow files could not be changed in this work.
+- CI builds no `session-brain` image and still builds `agy-brain`: workflow files could not be changed in this work.
+- Since cutover the kind environment (`hack/e2e/`, `deploy/e2e/app/`) and its smoke test are rewritten for sessions and have not been run.
 - Two replicas (phase 7): the rolling update, relays re-attaching through the Service, the `Lease` against a real API server, and the chart values for `strategy`, `terminationGracePeriodSeconds` and `POD_NAME`. A real harness has not been sent string JSON-RPC ids.
 - The `lead` sandbox (phase 6): a Brain-only pod reaching `/mcp` on the API's port, and a real harness accepting an HTTP MCP server with an `Authorization` header from `session/new`.
 

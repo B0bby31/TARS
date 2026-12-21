@@ -66,7 +66,7 @@ build_and_load_images() {
 	log "Building images (tag ${IMAGE_TAG})"
 	"${DOCKER}" build -f "${REPO_ROOT}/build/orchestrator.Dockerfile" -t "${ORCHESTRATOR_IMAGE}" "${REPO_ROOT}"
 	"${DOCKER}" build -f "${REPO_ROOT}/build/tars-hands.Dockerfile" -t "${HANDS_IMAGE}" "${REPO_ROOT}"
-	"${DOCKER}" build -f "${REPO_ROOT}/build/agy-brain.Dockerfile" --target e2e -t "${BRAIN_IMAGE}" "${REPO_ROOT}"
+	"${DOCKER}" build -f "${REPO_ROOT}/build/session-brain.Dockerfile" --target e2e -t "${BRAIN_IMAGE}" "${REPO_ROOT}"
 
 	log "Loading images into kind"
 	"${KIND}" load docker-image --name "${E2E_CLUSTER}" "${ORCHESTRATOR_IMAGE}" "${HANDS_IMAGE}" "${BRAIN_IMAGE}"
@@ -130,15 +130,15 @@ deploy_tars() {
 
 	create_orchestrator_secret
 
-	log "Applying TARS (HelmRelease, sandbox templates, profiles)"
+	log "Applying TARS (HelmRelease, sandbox templates, profiles, workspaces)"
 	kustomize_apply deploy/e2e/app
 
 	if [[ "${RESTART_ORCHESTRATOR}" == "1" ]]; then
 		# Warm-pool Sandboxes are long-lived and keep their pod spec when the image
 		# or template changes; delete them so the pool recreates them from the
-		# current template with the freshly loaded tars-hands image. This also
-		# ends any in-flight task's Hands, which a rebuild invalidates anyway.
-		log "Recycling warm-pool Hands sandboxes"
+		# current template with the freshly loaded images. This also ends every
+		# session's sandbox, which a rebuild invalidates anyway.
+		log "Recycling warm-pool session sandboxes"
 		k -n "${SANDBOX_NS}" delete sandboxes --all --ignore-not-found --wait=true --timeout=120s
 	fi
 
@@ -154,7 +154,7 @@ deploy_tars() {
 	fi
 	k -n "${ORCH_NS}" rollout status deployment -l app.kubernetes.io/instance=tars-orchestrator --timeout=180s
 
-	log "Waiting for a ready Hands sandbox in warm pool ${WARMPOOL}"
+	log "Waiting for a ready session sandbox in warm pool ${WARMPOOL}"
 	if ! wait_for "warm pool ${WARMPOOL} readyReplicas >= 1" 300 warmpool_ready; then
 		k -n "${SANDBOX_NS}" get sandboxwarmpools,sandboxes,pods -o wide || true
 		die "warm pool ${WARMPOOL} has no ready sandbox"
@@ -194,9 +194,10 @@ check_readyz() {
 	svc="$(k -n "${ORCH_NS}" get svc -l app.kubernetes.io/instance=tars-orchestrator -o jsonpath='{.items[0].metadata.name}')"
 	[[ -n "${svc}" ]] || die "orchestrator Service not found"
 	echo "${svc}" >"${E2E_DIR}/orchestrator-service"
+	# Probes are served on the internal port, beside the relay endpoint.
 	log "Checking /readyz through the API server proxy (service ${svc})"
 	wait_for "orchestrator /readyz" 120 \
-		k get --raw "/api/v1/namespaces/${ORCH_NS}/services/${svc}:http/proxy/readyz"
+		k get --raw "/api/v1/namespaces/${ORCH_NS}/services/${svc}:internal/proxy/readyz"
 }
 
 main() {

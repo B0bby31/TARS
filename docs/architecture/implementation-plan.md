@@ -141,7 +141,7 @@ Sizes are relative. Phases 5 to 7 are independent of each other, as are 9 to 12.
 
 If pod identity fails, fall back to a cold start with a per-session Secret.
 
-**Status:** built and tested without a cluster; `workspaces` is on when a workspaces file is configured. None of "done when" or "verify first" has been run: see [open question 6](./open-questions.md#6-the-kubernetes-runtime-has-not-run-on-a-cluster). Session manifests are in `deploy/sessions/`, opt-in until cutover.
+**Status:** built and tested without a cluster; `workspaces` is on when a workspaces file is configured. None of "done when" or "verify first" has been run: see [open question 6](./open-questions.md#6-the-kubernetes-runtime-has-not-run-on-a-cluster). The manifests are in `deploy/`.
 
 ## Phase 5: Interrupts
 
@@ -182,6 +182,8 @@ If pod identity fails, fall back to a cold start with a per-session Secret.
 
 Remove the task handlers, engine, store, migrations and `fake-agy`. Rename configuration. Regenerate the root `README.md`.
 
+**Status:** done. `internal/orchestrator`, `internal/taskstore`, `internal/fakeagy`, `cmd/fake-agy` and the runner's `run` are gone, `TARS_MODE` with them. The session manifests are the only ones in `deploy/`. Configuration is `TARS_`-prefixed ([deployment](./operations/deployment.md#orchestrator-configuration)). The kind scripts and smoke test are rewritten and not run. `.github/workflows/containers.yml` could not be changed in this work: it still builds `agy-brain` and no `session-brain` image.
+
 ## Phase 9: Artifacts
 
 **Build:** object storage, artifact endpoints, [presigned uploads from Hands](./components/hands.md#artifacts), presigned downloads, `artifact.created`.
@@ -212,13 +214,10 @@ The harness-state volume is mounted on the session subdirectory only, so credent
 | `pkg/apis/tars/v1alpha1`, `deploy/crds` | Keep; add `spec.limits`. |
 | `internal/skillpack`, `cmd/tars-skillpack`, `skills/` | Keep. |
 | `internal/mcpserver` | Keep. |
-| `pkg/contract` | Shrink to per-profile tool restrictions, policy, skills and output schema. |
-| `cmd/tars-brain-runner` | Keep `seed-home` and `auth`; add `relay` and `result-tool`; remove `run` at cutover. |
-| `internal/orchestrator`: profiles, auth, metrics, config, `mcp.go`, `reconciler.go` | Adapt to sessions. |
-| `internal/orchestrator`: `manifests.go`, `hands_provider.go` | Adapt into the sandbox runtime. |
-| `internal/orchestrator`: `engine.go`, `server.go`, `logs.go` | Replace. |
-| `internal/store` | Replace; keep `pgx` and `goose`. |
-| `internal/fakeagy`, `cmd/fake-agy` | Replace at cutover. |
+| `pkg/contract` | Kept as it was. Shrinking it to tool restrictions, policy, skills and output schema waits for the `agy` harness, the only user of `seed-home`. |
+| `cmd/tars-brain-runner` | `seed-home`, `auth`, `relay` and `result-tool`. `run` is removed. |
+| `internal/orchestrator`, `internal/taskstore` | Removed; replaced by `internal/engine`, `internal/httpapi`, `internal/store`, `internal/runtime/kube` and `internal/controlmcp`. |
+| `internal/fakeagy`, `cmd/fake-agy` | Removed; replaced by `internal/fakeharness`. |
 | `deploy/`, `hack/e2e/`, `test/e2e/`, `build/` | Keep; extend. |
 
 ## Target code layout
