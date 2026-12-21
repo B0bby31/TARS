@@ -176,6 +176,8 @@ If pod identity fails, fall back to a cold start with a per-session Secret.
 
 **Done when** the [chaos tests](./operations/testing.md#chaos-tests) pass repeatedly with two replicas.
 
+**Status:** done as Go tests with scripted agents: two replicas on PostgreSQL, relays as local processes, a fake Kubernetes API. Not run on a cluster; the release's two replicas and rolling update are rendered, not applied.
+
 ## Phase 8: Cutover
 
 Remove the task handlers, engine, store, migrations and `fake-agy`. Rename configuration. Regenerate the root `README.md`.

@@ -90,6 +90,7 @@ Not done, and all of it is in phase 4's "done when" and "verify first":
 - The Cilium policies in `deploy/sessions/`. `ingress: [{}]` as a deny-all is from Cilium's documentation.
 - Clone time for a real repository.
 - CI builds no `session-brain` image: workflow files could not be changed in this work.
+- Two replicas (phase 7): the rolling update, relays re-attaching through the Service, the `Lease` against a real API server, and the chart values for `strategy`, `terminationGracePeriodSeconds` and `POD_NAME`. A real harness has not been sent string JSON-RPC ids.
 - The `lead` sandbox (phase 6): a Brain-only pod reaching `/mcp` on the API's port, and a real harness accepting an HTTP MCP server with an `Authorization` header from `session/new`.
 
 ## Deferred

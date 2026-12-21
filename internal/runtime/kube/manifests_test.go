@@ -10,6 +10,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/b0bby31/tars/internal/hands"
+	"github.com/b0bby31/tars/internal/leader"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 )
@@ -208,5 +209,30 @@ func TestSessionManifests(t *testing.T) {
 		if !workers[child] {
 			t.Errorf("profile %s may spawn %q, which is not a profile that can be a child", parent, child)
 		}
+	}
+}
+
+// TestReleaseRunsReplicas keeps the release in step with what more than one
+// replica needs: the lease they contend for, and a name for each.
+func TestReleaseRunsReplicas(t *testing.T) {
+	release := documents(t, "helmrelease-patch.yaml")[0]
+	controller := dig(release, "spec", "values", "controllers", "orchestrator")
+	if n, _ := dig(controller, "replicas").(float64); n < 2 {
+		t.Errorf("replicas = %v", dig(controller, "replicas"))
+	}
+	if dig(controller, "containers", "app", "env", "POD_NAME", "valueFrom", "fieldRef", "fieldPath") != "metadata.name" {
+		t.Error("replicas need POD_NAME to tell each other apart")
+	}
+	rules, _ := dig(release, "spec", "values", "rbac", "roles", "orchestrator", "rules").([]any)
+	granted := false
+	for _, rule := range rules {
+		names, _ := dig(rule, "resourceNames").([]any)
+		verbs, _ := dig(rule, "verbs").([]any)
+		if len(names) == 1 && names[0] == leader.LeaseName && len(verbs) == 2 {
+			granted = true
+		}
+	}
+	if !granted {
+		t.Errorf("the role does not let a replica hold the lease %s", leader.LeaseName)
 	}
 }

@@ -9,10 +9,27 @@ spec:
   values:
     controllers:
       orchestrator:
-        replicas: 1 # more than one needs the multi-replica hardening phase
+        # Any replica serves any request. A relay whose replica goes away
+        # attaches to another and the session carries on.
+        replicas: 2
+        strategy: RollingUpdate
+        rollingUpdate:
+          unavailable: 0
+          surge: 1
+        pod:
+          # Longer than a shutdown takes: every worker stores what it has
+          # and lets its relay go.
+          terminationGracePeriodSeconds: 30
         containers:
           app:
             env:
+              # Names this replica in the leader election.
+              POD_NAME:
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              # How long a session waits for a relay that lost its replica.
+              TARS_RELAY_GRACE_SECONDS: "60"
               TARS_MODE: sessions
               TARS_RUNTIME: kubernetes
               # Relays attach and Hands fetches its repository token here.
@@ -67,3 +84,12 @@ spec:
               resources: ["secrets"]
               resourceNames: ["tars-repo-token"]
               verbs: ["get"]
+            # The lease one replica holds to reap, prune and reconcile.
+            # Create cannot be limited to a name.
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              verbs: ["create"]
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              resourceNames: ["tars-orchestrator-leader"]
+              verbs: ["get", "update"]

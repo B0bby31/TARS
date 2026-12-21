@@ -36,7 +36,8 @@ Existing environment variables are kept, with task names renamed to sessions; Br
 | Object storage endpoint, bucket, credentials | Artifacts. |
 | Retention windows, grace periods, `TARS_INTERRUPT_TTL_SECONDS` | Pruning, engine deadlines, interrupt expiry. |
 | `TARS_CONTROL_URL` | Where agents that delegate reach `/mcp`: the API's Service. Unset in a cluster, no session can spawn. |
-| Lease name and timings | Leader election. |
+| `POD_NAME` | This replica's identity for the `tars-orchestrator-leader` Lease (15 s lease, 10 s renew). |
+| `TARS_RELAY_GRACE_SECONDS` | How long a session waits for a relay whose connection dropped (60). |
 
 ## RBAC
 

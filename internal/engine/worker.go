@@ -61,6 +61,8 @@ type worker struct {
 	seq       int64
 	acked     int64
 	linkState json.RawMessage
+	// written is set once a transaction has the buffered events in it.
+	written bool
 	// next, when set, is the state the transaction in progress leaves the
 	// worker in, where that differs from the state it starts from.
 	next *carry
@@ -326,8 +328,11 @@ func (w *worker) unlink() {
 		if t.s == nil || t.s.AttachGeneration != w.gen {
 			return errFenced
 		}
-		if err := w.write(t); err != nil {
-			return err
+		w.written = false
+		if t.s.ActiveRunID == w.runID {
+			if err := w.write(t); err != nil {
+				return err
+			}
 		}
 		if err := w.save(t, w.state()); err != nil {
 			return err
@@ -358,13 +363,21 @@ func (w *worker) nextTimer() time.Duration {
 }
 
 // update is Engine.update with the ownership check every worker write
-// needs, and with the worker's state stored beside whatever fn writes. Once
-// that is committed the agent's side is told how far it reaches.
+// needs, and with the worker's state stored beside whatever fn writes. The
+// events gathered so far are written first: what is stored of the worker
+// never runs ahead of the events it comes from. Once that is committed the
+// agent's side is told how far it reaches.
 func (w *worker) update(fn func(t *txn) error) error {
 	seq := w.seq
 	err := w.e.update(w.e.ctx, w.id, func(t *txn) error {
 		if t.s == nil || t.s.AttachGeneration != w.gen {
 			return errFenced
+		}
+		w.next, w.written = nil, false
+		if t.s.ActiveRunID == w.runID {
+			if err := w.write(t); err != nil {
+				return err
+			}
 		}
 		if err := fn(t); err != nil {
 			return err
@@ -378,6 +391,10 @@ func (w *worker) update(fn func(t *txn) error) error {
 		return w.save(t, w.state())
 	})
 	w.next = nil
+	if err == nil && w.written {
+		w.buf = nil
+	}
+	w.written = false
 	if err == nil && seq > w.acked {
 		w.acked = seq
 		w.link.Ack(seq)
@@ -667,7 +684,7 @@ func (w *worker) soon() {
 
 // write appends the buffered events inside a transaction.
 func (w *worker) write(t *txn) error {
-	if w.runID == "" || len(w.buf) == 0 {
+	if w.runID == "" || len(w.buf) == 0 || w.written {
 		return nil
 	}
 	if w.next != nil {
@@ -688,6 +705,7 @@ func (w *worker) write(t *txn) error {
 			return err
 		}
 	}
+	w.written = true
 	t.s.LastActivityAt = &t.now
 	t.touch()
 	// What is open now is what whoever ends the run has to close.
