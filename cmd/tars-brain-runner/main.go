@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	defaultHomeDir      = "/home/agy"
+	defaultHomeDir      = "/home/brain"
 	defaultOAuthSeedDir = "/oauth-seed"
-	defaultTaskCfgDir   = "/task-cfg"
 	defaultSettingsFile = "/app/settings.json"
 	defaultAgyBin       = "/usr/local/bin/agy"
 )
@@ -60,10 +59,10 @@ func runSeedHome() error {
 	return seedHome(seedConfig{
 		HomeDir:       envOrDefault("HOME", defaultHomeDir),
 		OAuthSeedDir:  envOrDefault("OAUTH_SEED_DIR", defaultOAuthSeedDir),
-		TaskCfgDir:    envOrDefault("TASK_CFG_DIR", defaultTaskCfgDir),
-		TaskSecretDir: envOrDefault("TASK_SECRET_DIR", contract.TaskSecretDir),
+		ProfileCfgDir: envOrDefault("PROFILE_CFG_DIR", contract.ProfileCfgDir),
 		SkillPacksDir: envOrDefault("SKILL_PACKS_DIR", contract.SkillPacksDir),
 		SettingsFile:  envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile),
+		AgyBin:        envOrDefault("BRAIN_AGY_BIN", defaultAgyBin),
 	})
 }
 

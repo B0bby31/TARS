@@ -19,6 +19,7 @@ Both TARS namespaces enforce Pod Security `restricted`. Sandboxes run under the 
 | `deploy/crds/` | `AgentProfile` and `SkillPack`. |
 | `deploy/helmrelease/` | The orchestrator: two replicas, API and internal ports, its Roles. |
 | `deploy/views/` | Opt-in live views: the stream proxy and its policy, the view-port rule for sandboxes, a desktop sandbox and the `browser` profile. Needs the ConfigMap and Secret its header names. |
+| `deploy/agy/` | Opt-in `agy` harness: its profile configuration, a pool whose Brain home is seeded by an init container, and the `agy` profile. Needs the Secret `agy-oauth-bundle`. |
 | `deploy/hibernation/` | Opt-in hibernation: a pool whose sandboxes keep the workspace and harness state on volume claims, and the `resumable` profile. Needs a default StorageClass. |
 | `deploy/rbac/` | Token reviews (a `ClusterRole`); the sandbox pods' service account. |
 | `deploy/workspaces/` | The repositories sessions may work in. |

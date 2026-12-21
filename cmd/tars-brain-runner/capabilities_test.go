@@ -145,13 +145,12 @@ func TestSeedHomeRendersCapabilities(t *testing.T) {
 	if err := os.MkdirAll(taskCfg, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
-	writeTestFile(t, taskCfg, "GEMINI.md", "# policy")
+	writeTestFile(t, taskCfg, "POLICY.md", "# policy")
 	writeTestFile(t, taskCfg, "capabilities.json", `{"disableWebTools": true, "allowedTools": ["mcp(sandbox/read_file)"]}`)
 	base := writeTestFile(t, root, "settings.json", `{"permissions": {"allow": ["mcp(sandbox/*)"]}}`)
 	home := filepath.Join(root, "home")
 
-	if err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SettingsFile: base}); err != nil {
+	if err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SettingsFile: base}); err != nil {
 		t.Fatal(err)
 	}
 	assertJSONFileEqual(t, seededSettingsPath(home), `{"permissions": {

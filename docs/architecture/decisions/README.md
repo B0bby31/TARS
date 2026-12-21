@@ -20,3 +20,4 @@ Why the design is shaped the way it is. Each record is short: context, decision,
 | [0014](./0014-control-plane-token.md) | The control-plane token names its session. |
 | [0015](./0015-live-views.md) | Live views are declared by the profile, and the terminal is a record. |
 | [0016](./0016-hibernation.md) | Hibernation is a profile's property, and suspension is ordered by the admission lock. |
+| [0017](./0017-agy-session-harness.md) | `agy` gets its configuration from a seeded home. |

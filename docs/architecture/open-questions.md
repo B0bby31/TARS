@@ -13,12 +13,12 @@ What the design does not settle, and which [phase](./implementation-plan.md) eac
 
 ## 1. Harness verification
 
-TARS supports two harnesses for now: `agy` and Claude. The table was checked on 2026-12-21 against their documentation and source. Claude is the first harness ([ADR 0011](./decisions/0011-claude-first-harness.md)) and has been [run locally](#run-locally); `agy` has not been run.
+TARS supports two harnesses for now: `agy` and Claude. The table was checked on 2026-12-21 against their documentation and source. Claude is the first harness ([ADR 0011](./decisions/0011-claude-first-harness.md)) and has been [run locally](#run-locally); `agy` has been started, never with a login.
 
 | Check | `agy` 1.5.30 | Claude (`claude-agent-acp` 0.118.1) |
 | --- | --- | --- |
 | ACP: prompt, cancel, permissions, `session/load` | Yes | Yes |
-| Runs without shell or runtime | Single binary; startup needs untested | Yes: two glibc binaries, no Node |
+| Runs without shell or runtime | Yes: one binary; starts in the image (1.6.1) | Yes: two glibc binaries, no Node |
 | Read on, write and execute off | Yes, by deny rules | Yes: `tools: [Read, Grep, Glob]` |
 | Ignores project configuration | **No documented switch** | Yes: `settingSources: []`, `strictMcpConfig` |
 | Refuses symlinks out of the workspace | Undocumented for the workspace check | Yes: `blockReadsOutsideWorkingDirectories` checks the resolved path |
@@ -43,6 +43,13 @@ Claude (`claude-agent-acp` 0.118.1) on macOS on 2026-12-21, as a local process b
 - It sends notifications outside ACP (`auth/status_update`, `quota/status_update`) that name the account. The bridge forwards only `session/update`, so none of it reaches a client.
 
 In the image (`build/session-brain.Dockerfile`, linux/arm64, Docker): with a read-only root, no capabilities and no network, `claude-agent-acp` starts and answers `initialize`. No session was created there, for want of a credential in the container.
+
+`agy` 1.6.1 in its image (`build/agy-brain.Dockerfile`, linux/arm64, Docker), under the same restrictions and without a login:
+
+- `seed-home` builds the home, and `agy --settings <seeded file> acp --disable-telemetry` accepts those settings and answers `initialize`. Without the seeded file it exits.
+- It advertises `loadSession`, HTTP MCP servers, and `_meta.antigravity.systemPrompt.append`; it offers Google OAuth, a Gemini API key and Agent Platform as ways to log in.
+- `session/new`, sent under the string id TARS uses, is answered `-32000 Authentication required`. TARS's ACP link reports exactly that as the reason a session cannot start.
+- Not known: whether a seeded OAuth login is enough or `authenticate` must be called (TARS never calls it), whether `--settings` and the deny rules hold under ACP, and what `_meta` of `session/new` accepts.
 
 Still to do, hands-on, per harness: a model turn in the image; confirm the model sees no write or execute tool with the profile's `sessionMeta`; plant the symlink; plant hostile project configuration; confirm `session/load` replay; HTTP MCP servers with headers; thought chunks and plans from a real harness; a permission request.
 
@@ -90,7 +97,7 @@ Not done, and all of it is in phase 4's "done when" and "verify first":
 - The kind end-to-end run, the container-separation and symlink security tests, and conformance against a cluster.
 - The Cilium policies in `deploy/networkpolicies/`. `ingress: [{}]` as a deny-all is from Cilium's documentation.
 - Clone time for a real repository.
-- CI builds no `session-brain` image and still builds `agy-brain`: workflow files could not be changed in this work.
+- CI builds `agy-brain`, which is now the `agy` session image, and no `session-brain`: workflow files could not be changed in this work.
 - Since cutover the kind environment (`hack/e2e/`, `deploy/e2e/app/`) and its smoke test are rewritten for sessions and have not been run.
 - Two replicas (phase 7): the rolling update, relays re-attaching through the Service, the `Lease` against a real API server, and the chart values for `strategy`, `terminationGracePeriodSeconds` and `POD_NAME`. A real harness has not been sent string JSON-RPC ids.
 - Artifacts (phase 9): the upload from a sandbox through the network policy, the optional `tars-artifact-store` Secret in the release, and any store other than SeaweedFS. Objects are never deleted by TARS: pruning a session removes its rows, and the bucket needs a lifecycle rule. An upload that is begun and never confirmed stays pending and counts towards the session's 200.

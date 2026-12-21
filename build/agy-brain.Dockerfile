@@ -1,11 +1,17 @@
 # syntax=docker/dockerfile:1
+#
+# The Brain of a session sandbox with the agy harness: tars-brain-runner as
+# an ACP relay in front of "agy acp". An init container of the same image
+# runs "seed-home" first, which builds $HOME from the OAuth bundle and the
+# profile's configuration; without it agy finds no settings and does not
+# start. See docs/architecture/components/brain.md.
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS runner-builder
 
 WORKDIR /src
 COPY go.mod go.su[m] ./
 COPY cmd/tars-brain-runner/ ./cmd/tars-brain-runner/
-# The runner implements the Brain Contract types (stdlib-only package).
+# What a profile configures through files (stdlib-only package).
 COPY pkg/contract/ ./pkg/contract/
 # The relay: the envelope, and reading the harness's ACP lines.
 COPY internal/acp/ ./internal/acp/
@@ -78,19 +84,25 @@ RUN set -eu; \
 
 FROM gcr.io/distroless/cc-debian13:nonroot
 
-ENV HOME="/home/agy" \
+# HOME and /tmp are emptyDir volumes in the sandbox; the root is read-only.
+ENV HOME="/home/brain" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
+    TARS_WORKSPACE_DIR="/workspace" \
+    TARS_RESULT_SOCKET="/tmp/tars-result.sock" \
     AGY_CLI_DISABLE_AUTO_UPDATE="true" \
     BRAIN_SETTINGS_FILE="/app/settings.json" \
     BRAIN_AGY_BIN="/usr/local/bin/agy"
 
-WORKDIR /home/agy
+WORKDIR /home/brain
 
 COPY --from=runner-builder --chown=65532:65532 --chmod=0555 /out/tars-brain-runner /usr/local/bin/tars-brain-runner
 COPY --from=runner-builder --chown=65532:65532 /out/app /app
+COPY --from=agy-fetcher --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
 
 USER 65532:65532
 
 ENTRYPOINT ["/usr/local/bin/tars-brain-runner"]
 
-COPY --from=agy-fetcher --chown=65532:65532 --chmod=0555 /out/agy /usr/local/bin/agy
+# The settings are the ones seed-home rendered: the image's, tightened by
+# the profile. "--settings" puts them above anything else agy would read.
+CMD ["relay", "/usr/local/bin/agy", "--settings", "/home/brain/.gemini/antigravity-cli/settings.json", "acp", "--disable-telemetry"]

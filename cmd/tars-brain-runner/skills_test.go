@@ -1,13 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/b0bby31/tars/pkg/contract"
 )
 
 func writeSkillFile(t *testing.T, dir, rel, content string) string {
@@ -29,7 +26,6 @@ func TestSeedHomeSelectiveOCISkillsRulesAndPolicyFrom(t *testing.T) {
 	packsDir := filepath.Join(root, "skill-packs")
 
 	// task-cfg omits POLICY.md/GEMINI.md so policyFrom is used.
-	writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
 	writeSkillFile(t, taskCfg, "skills.json", `{
   "policyFrom": {"skillPack": "local-policies", "sourcePath": "policies/security-reviewer.md"},
   "skills": [
@@ -58,7 +54,7 @@ func TestSeedHomeSelectiveOCISkillsRulesAndPolicyFrom(t *testing.T) {
 
 	if err := seedHome(seedConfig{
 		HomeDir:       home,
-		TaskCfgDir:    taskCfg,
+		ProfileCfgDir: taskCfg,
 		SkillPacksDir: packsDir,
 		SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
 	}); err != nil {
@@ -92,14 +88,13 @@ func TestSeedHomeConfigMapFlattenedSkill(t *testing.T) {
 	taskCfg := filepath.Join(root, "task-cfg")
 	packsDir := filepath.Join(root, "skill-packs")
 
-	writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
 	writeSkillFile(t, taskCfg, "POLICY.md", "# Inline Policy\n")
 	writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/tdd-workflow"}]}`)
 	writeSkillFile(t, filepath.Join(packsDir, "core-workflows"), "skills--tdd-workflow--SKILL.md", "# TDD Workflow\n")
 
 	if err := seedHome(seedConfig{
 		HomeDir:       home,
-		TaskCfgDir:    taskCfg,
+		ProfileCfgDir: taskCfg,
 		SkillPacksDir: packsDir,
 		SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
 	}); err != nil {
@@ -118,7 +113,6 @@ func TestSeedHomeSkillMDFilePaths(t *testing.T) {
 	taskCfg := filepath.Join(root, "task-cfg")
 	packsDir := filepath.Join(root, "skill-packs")
 
-	writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
 	writeSkillFile(t, taskCfg, "POLICY.md", "# Inline Policy\n")
 	writeSkillFile(t, taskCfg, "skills.json", `{
   "skills": [
@@ -131,7 +125,7 @@ func TestSeedHomeSkillMDFilePaths(t *testing.T) {
 
 	if err := seedHome(seedConfig{
 		HomeDir:       home,
-		TaskCfgDir:    taskCfg,
+		ProfileCfgDir: taskCfg,
 		SkillPacksDir: packsDir,
 		SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
 	}); err != nil {
@@ -153,7 +147,6 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 		home := filepath.Join(root, "home")
 		taskCfg := filepath.Join(root, "task-cfg")
 		packsDir := filepath.Join(root, "skill-packs")
-		writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
 		writeSkillFile(t, taskCfg, "POLICY.md", "# Policy\n")
 		base := writeSkillFile(t, root, "base.json", baseSettings)
 		return root, home, taskCfg, packsDir + "|" + base
@@ -170,7 +163,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/review"}]}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "outside skill pack root") {
 			t.Fatalf("expected symlink escape error, got %v", err)
 		}
@@ -187,7 +180,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/review"}]}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "outside declared skill directory") {
 			t.Fatalf("expected declared skill escape error, got %v", err)
 		}
@@ -204,7 +197,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/review"}]}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "outside declared skill directory") {
 			t.Fatalf("expected declared skill file leak error, got %v", err)
 		}
@@ -220,7 +213,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/review"}]}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "directory symlink") {
 			t.Fatalf("expected directory symlink error, got %v", err)
 		}
@@ -242,7 +235,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 				packsDir, base := parts[0], parts[1]
 				writeSkillFile(t, filepath.Join(packsDir, "core-workflows"), tc.fileRel, "# Not a skill\n")
 				writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"`+tc.sourcePath+`"}]}`)
-				err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+				err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 				if err == nil {
 					t.Fatalf("expected error for non-SKILL.md file %q", tc.sourcePath)
 				}
@@ -264,7 +257,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeSkillFile(t, taskCfg, "skills.json", `{"policyFrom":{"skillPack":"local-policies","sourcePath":"policies/p.md"}}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "outside skill pack root") {
 			t.Fatalf("expected policy symlink escape error, got %v", err)
 		}
@@ -276,7 +269,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 		packsDir, base := parts[0], parts[1]
 		writeSkillFile(t, filepath.Join(packsDir, "core-workflows", "skills", "empty-skill"), "notes.txt", "hi")
 		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/empty-skill"}]}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "SKILL.md") {
 			t.Fatalf("expected missing SKILL.md error, got %v", err)
 		}
@@ -287,7 +280,7 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 		parts := strings.Split(rest, "|")
 		packsDir, base := parts[0], parts[1]
 		writeSkillFile(t, taskCfg, "skills.json", `{"unknown": true}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil {
 			t.Fatal("expected unknown field error")
 		}
@@ -302,88 +295,9 @@ func TestSeedHomeRejectsSkillPackEscapeAndBadManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeSkillFile(t, taskCfg, "skills.json", `{"skills":[{"skillPack":"core-workflows","sourcePath":"skills/huge"}]}`)
-		err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
+		err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SkillPacksDir: packsDir, SettingsFile: base})
 		if err == nil || !strings.Contains(err.Error(), "max size") {
 			t.Fatalf("expected byte limit error, got %v", err)
-		}
-	})
-}
-
-func TestSeedHomeInjectsMCPTokenFromSecret(t *testing.T) {
-	t.Run("injects bearer token into tars server", func(t *testing.T) {
-		root := t.TempDir()
-		home := filepath.Join(root, "home")
-		taskCfg := filepath.Join(root, "task-cfg")
-		taskSecret := filepath.Join(root, "task-secret")
-
-		writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"tars":{"serverUrl":"http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080/mcp"}}}`)
-		writeSkillFile(t, taskCfg, "POLICY.md", "# Meta Policy\n")
-		writeSkillFile(t, taskSecret, "token", "tars_pt1.parent01.deadbeef\n")
-
-		if err := seedHome(seedConfig{
-			HomeDir:       home,
-			TaskCfgDir:    taskCfg,
-			TaskSecretDir: taskSecret,
-			SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
-		}); err != nil {
-			t.Fatalf("seedHome failed: %v", err)
-		}
-
-		dst := filepath.Join(home, ".gemini", "config", "mcp_config.json")
-		raw, err := os.ReadFile(dst)
-		if err != nil {
-			t.Fatalf("read seeded mcp_config.json: %v", err)
-		}
-		var cfg contract.MCPConfig
-		if err := json.Unmarshal(raw, &cfg); err != nil {
-			t.Fatalf("unmarshal seeded mcp_config.json: %v", err)
-		}
-		if got := cfg.MCPServers["tars"].Headers["Authorization"]; got != "Bearer tars_pt1.parent01.deadbeef" {
-			t.Fatalf("Authorization = %q, want Bearer tars_pt1.parent01.deadbeef", got)
-		}
-		info, err := os.Stat(dst)
-		if err != nil || info.Mode().Perm() != 0o600 {
-			t.Fatalf("seeded mcp_config mode = %v, want 0600 (err=%v)", info.Mode().Perm(), err)
-		}
-	})
-
-	t.Run("rejects empty token file", func(t *testing.T) {
-		root := t.TempDir()
-		home := filepath.Join(root, "home")
-		taskCfg := filepath.Join(root, "task-cfg")
-		taskSecret := filepath.Join(root, "task-secret")
-		writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"tars":{"serverUrl":"http://tars-orchestrator/mcp"}}}`)
-		writeSkillFile(t, taskCfg, "POLICY.md", "# Policy\n")
-		writeSkillFile(t, taskSecret, "token", "   \n")
-
-		err := seedHome(seedConfig{
-			HomeDir:       home,
-			TaskCfgDir:    taskCfg,
-			TaskSecretDir: taskSecret,
-			SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
-		})
-		if err == nil || !strings.Contains(err.Error(), "empty") {
-			t.Fatalf("expected empty token error, got %v", err)
-		}
-	})
-
-	t.Run("rejects missing tars server when token present", func(t *testing.T) {
-		root := t.TempDir()
-		home := filepath.Join(root, "home")
-		taskCfg := filepath.Join(root, "task-cfg")
-		taskSecret := filepath.Join(root, "task-secret")
-		writeSkillFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
-		writeSkillFile(t, taskCfg, "POLICY.md", "# Policy\n")
-		writeSkillFile(t, taskSecret, "token", "tars_pt1.abc.def")
-
-		err := seedHome(seedConfig{
-			HomeDir:       home,
-			TaskCfgDir:    taskCfg,
-			TaskSecretDir: taskSecret,
-			SettingsFile:  writeSkillFile(t, root, "base.json", baseSettings),
-		})
-		if err == nil || !strings.Contains(err.Error(), `missing "tars"`) {
-			t.Fatalf("expected missing tars server error, got %v", err)
 		}
 	})
 }

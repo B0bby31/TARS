@@ -5,16 +5,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"sigs.k8s.io/yaml"
 
 	"github.com/b0bby31/tars/internal/artifacts"
+	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/hands"
 	"github.com/b0bby31/tars/internal/leader"
 	"github.com/b0bby31/tars/internal/relay"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
+	"github.com/b0bby31/tars/pkg/contract"
 )
 
 // documents reads a multi-document manifest under deploy.
@@ -394,5 +398,115 @@ func TestHibernationManifests(t *testing.T) {
 	}
 	if !allowed {
 		t.Error("the orchestrator may not patch sandboxes")
+	}
+}
+
+// TestAgyManifests: the agy pool seeds the Brain's home in an init
+// container that alone mounts the login, the profile's configuration is
+// one the runner accepts, and the image's settings name the MCP servers a
+// session is given.
+func TestAgyManifests(t *testing.T) {
+	docs := documents(t, "agy/agy.yaml")
+	kinds := map[string]map[string]any{}
+	for _, doc := range docs {
+		kinds[doc["kind"].(string)+"/"+dig(doc, "metadata", "name").(string)] = doc
+	}
+	profile := kinds["AgentProfile/agy"]
+	pool, _ := dig(profile, "spec", "sandbox", "warmPool").(string)
+	template, _ := dig(kinds["SandboxWarmPool/"+pool], "spec", "sandboxTemplateRef", "name").(string)
+	pod := dig(kinds["SandboxTemplate/"+template], "spec", "podTemplate", "spec")
+	if dig(profile, "spec", "brain", "harness") != "agy" || pod == nil {
+		t.Fatalf("profile %v, pool %q, template %q", dig(profile, "spec"), pool, template)
+	}
+	mounts := func(c map[string]any) map[string]string {
+		out := map[string]string{}
+		for _, m := range c["volumeMounts"].([]any) {
+			out[m.(map[string]any)["name"].(string)] = m.(map[string]any)["mountPath"].(string)
+		}
+		return out
+	}
+	seed := named(dig(pod, "initContainers"), "seed-home")
+	brain := named(dig(pod, "containers"), "brain")
+	handsC := named(dig(pod, "containers"), "hands")
+	if seed == nil || brain == nil || handsC == nil {
+		t.Fatalf("containers: %v", pod)
+	}
+	if seed["image"] != brain["image"] || seed["image"] != dig(profile, "spec", "brain", "image") || fmt.Sprint(seed["args"]) != "[seed-home]" {
+		t.Errorf("seed-home runs %v %v, the brain %v", seed["image"], seed["args"], brain["image"])
+	}
+	// The runner's defaults: its home, the bundle and the profile's files.
+	if m := mounts(seed); m["brain-home"] != "/home/brain" || m["oauth-seed"] != "/oauth-seed" || m["profile-cfg"] != contract.ProfileCfgDir {
+		t.Errorf("seed-home mounts %v", m)
+	}
+	if m := mounts(brain); m["brain-home"] != "/home/brain" || m["oauth-seed"] != "" || brain["envFrom"] != nil {
+		t.Errorf("the brain mounts %v and reads its environment from %v", m, brain["envFrom"])
+	}
+	if m := mounts(handsC); m["brain-home"] != "" || m["oauth-seed"] != "" || m["profile-cfg"] != "" {
+		t.Errorf("Hands mounts %v", m)
+	}
+	for _, c := range []map[string]any{seed, brain} {
+		sc := c["securityContext"].(map[string]any)
+		if sc["readOnlyRootFilesystem"] != true || sc["allowPrivilegeEscalation"] != false || sc["runAsUser"] != float64(65532) {
+			t.Errorf("%v: security context %v", c["name"], sc)
+		}
+	}
+
+	files, _ := dig(kinds["ConfigMap/tars-agy-profile"], "data").(map[string]any)
+	var caps contract.Capabilities
+	raw, _ := files[contract.CapabilitiesFile].(string)
+	if err := contract.DecodeObject([]byte(raw), &caps, true); err != nil {
+		t.Fatalf("%s: %v", contract.CapabilitiesFile, err)
+	}
+	if err := caps.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if policy, _ := files[contract.PolicyFile].(string); strings.TrimSpace(policy) == "" {
+		t.Errorf("no %s", contract.PolicyFile)
+	}
+	for name := range files {
+		if name != contract.CapabilitiesFile && name != contract.PolicyFile && name != contract.SkillsFile {
+			t.Errorf("the runner reads no %s", name)
+		}
+	}
+
+	// The image: what it allows without asking is reading and the MCP
+	// servers a session gets; running and writing are denied outright.
+	rawSettings, err := os.ReadFile(filepath.Join("..", "..", "..", "build", "agy-brain", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings struct {
+		AllowNonWorkspaceAccess *bool `json:"allowNonWorkspaceAccess"`
+		Permissions             struct {
+			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(rawSettings, &settings); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"read_file(*)", "mcp(hands/*)", "mcp(" + controlmcp.ServerName + "/*)", "mcp(" + resulttool.ServerName + "/*)"}
+	if fmt.Sprint(settings.Permissions.Allow) != fmt.Sprint(want) {
+		t.Errorf("the image allows %v, a session's servers are %v", settings.Permissions.Allow, want)
+	}
+	for _, rule := range []string{"command(*)", "write_file(*)"} {
+		if !slices.Contains(settings.Permissions.Deny, rule) {
+			t.Errorf("the image does not deny %s", rule)
+		}
+	}
+	if settings.AllowNonWorkspaceAccess == nil || *settings.AllowNonWorkspaceAccess {
+		t.Error("the image lets the harness out of the workspace")
+	}
+	dockerfile, err := os.ReadFile(filepath.Join("..", "..", "..", "build", "agy-brain.Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		`HOME="/home/brain"`,
+		`CMD ["relay", "/usr/local/bin/agy", "--settings", "/home/brain/.gemini/antigravity-cli/settings.json", "acp", "--disable-telemetry"]`,
+	} {
+		if !strings.Contains(string(dockerfile), line) {
+			t.Errorf("the image has no %s", line)
+		}
 	}
 }
