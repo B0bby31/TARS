@@ -294,6 +294,19 @@ func (t *Translator) End(cancelled bool) []agui.Event {
 	return out
 }
 
+// Suspend closes what the turn has open without ending it, for a run that
+// stops while its turn waits for an answer. Tool calls are remembered, so
+// their results still find them when the turn goes on.
+func (t *Translator) Suspend() []agui.Event {
+	var out []agui.Event
+	t.closeText(&out)
+	t.closeReasoning(&out)
+	for _, id := range t.unsealed() {
+		t.seal(id, t.tools[id], &out)
+	}
+	return out
+}
+
 // unsealed lists the tool calls whose arguments were never sent, in a
 // stable order.
 func (t *Translator) unsealed() []string {

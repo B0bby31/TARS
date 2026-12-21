@@ -70,6 +70,7 @@ None blocks a phase. TARS's behaviour is stated for each.
 - **Logs after the sandbox is gone.** `GET .../logs` has no stated behaviour once the execution environment is gone, and no `501`. TARS returns an empty snapshot.
 - **Malformed parameters and bodies.** `openapi.yaml` documents `422` for `GET /sessions` and `POST /sessions` only. A bad `limit`, `cursor`, `afterSeq`, `Last-Event-ID`, `compact`, `cascade`, `tail` or `follow`, or a malformed `POST .../cancel` body, has no documented response. TARS answers `422 INVALID_INPUT` everywhere (`400` for unparseable JSON), following [api-spec.md §2.6](../api/api-spec.md).
 - **Unknown profile or workspace.** §2.6 lists a missing profile under `404 NOT_FOUND`, but `POST /sessions` documents no `404`. TARS answers `422 INVALID_INPUT` for both, and for a workspace on a profile that takes none.
+- **Resume.** An unknown `interruptId` has no documented `404` on `POST /sessions`; TARS answers `422`. A resuming run that also adds messages is not addressed; TARS answers `422`, since the agent's turn is waiting and takes no prompt. A resume `payload` that does not match `responseSchema` is `422` as well.
 - **Log stream format.** The SSE form of `GET .../logs` has no schema. TARS sends `event: log` with the line as a JSON string.
 - **Workspace token.** `Workspace` has no field saying whether a repository is private. TARS exposes nothing about its token.
 - **A run with nothing new.** A request whose `messages` only repeats the history, with no `resume`, is not addressed. TARS answers `422 INVALID_INPUT`.

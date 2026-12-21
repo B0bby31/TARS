@@ -510,7 +510,10 @@ func (l *stubLink) StartTurn(_ context.Context, turn engine.Turn) error {
 	}
 	return nil
 }
-func (l *stubLink) Cancel(context.Context) error  { return nil }
+func (l *stubLink) Cancel(context.Context) error { return nil }
+func (l *stubLink) Answer(context.Context, string, engine.Answer) error {
+	return nil
+}
 func (l *stubLink) Signals() <-chan engine.Signal { return l.signals }
 func (l *stubLink) Close()                        { l.once.Do(func() { close(l.closed) }) }
 

@@ -15,6 +15,8 @@ type Link interface {
 	StartTurn(ctx context.Context, turn Turn) error
 	// Cancel asks the agent to stop the turn in flight.
 	Cancel(ctx context.Context) error
+	// Answer replies to a question the agent asked with Signal.Ask.
+	Answer(ctx context.Context, requestID string, answer Answer) error
 	// Signals delivers what the agent does, in order. A signal with Err set
 	// is the last one.
 	Signals() <-chan Signal
@@ -37,6 +39,9 @@ type Signal struct {
 	Usage []agui.TokenUsage
 	// Result is a structured result handed in by the agent.
 	Result json.RawMessage
+	// Ask is set when the agent waits for an answer before going on. Its
+	// turn stays in flight.
+	Ask *Ask
 	// End is set when the turn is over.
 	End *TurnEnd
 	// Err is set when the link has failed.
@@ -49,4 +54,23 @@ type TurnEnd struct {
 	Cancelled bool
 	// Err is set when the turn failed.
 	Err *api.RunError
+}
+
+// Ask is a question the agent put to a human.
+type Ask struct {
+	// RequestID names the question to the agent; Answer repeats it.
+	RequestID string
+	// Interrupt describes the question. Its id and expiry are the engine's.
+	Interrupt agui.Interrupt
+}
+
+// Answer is the reply to an Ask.
+type Answer struct {
+	// Refused says nobody can be asked: the agent gets its own way of
+	// saying no, where it offers one.
+	Refused bool
+	// Cancelled abandons the question.
+	Cancelled bool
+	// Payload matches the interrupt's responseSchema.
+	Payload json.RawMessage
 }
