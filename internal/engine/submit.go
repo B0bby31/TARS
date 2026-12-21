@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/b0bby31/tars/internal/ids"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
@@ -131,7 +132,7 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 		if len(fresh) == 0 && len(in.Resume) == 0 {
 			return invalid("messages carries nothing new for the agent to act on")
 		}
-		if err := t.checkResume(in.Resume); err != nil {
+		if err := t.resume(in.Resume, in.RunID, principal, len(fresh) > 0); err != nil {
 			return err
 		}
 
@@ -252,13 +253,85 @@ func (t *txn) checkExisting(req *Request) error {
 	return nil
 }
 
-// checkResume validates resume entries against the pending interrupts.
-func (t *txn) checkResume(resume []agui.ResumeEntry) error {
+// resume validates the resume entries of a run against the session's
+// pending interrupts and, when they hold, records the answers. A session
+// awaiting an interrupt accepts nothing else.
+func (t *txn) resume(resume []agui.ResumeEntry, runID, principal string, addsMessages bool) error {
 	if t.s.Status != api.SessionStatusAwaitingInterrupt {
 		if len(resume) > 0 {
 			return invalid("resume was sent, but the session has no pending interrupt")
 		}
 		return nil
 	}
-	return invalid("the session is awaiting an interrupt; resume must cover every pending interrupt")
+	pending, err := t.pendingInterrupts()
+	if err != nil {
+		return err
+	}
+	byID := map[string]*store.Interrupt{}
+	for _, i := range pending {
+		byID[i.ID] = i
+	}
+	covered := map[string]bool{}
+	for n, r := range resume {
+		i := byID[r.InterruptID]
+		if i == nil {
+			// POST /v1/sessions documents no 404.
+			e := invalid("resume[%d].interruptId %q is not a pending interrupt of this session", n, r.InterruptID)
+			e.Details = map[string]any{"interruptId": r.InterruptID}
+			return e
+		}
+		covered[i.ID] = true
+		if r.Status != store.InterruptResolved {
+			continue
+		}
+		if i.ExpiresAt != nil && !t.now.Before(*i.ExpiresAt) {
+			e := Errorf(http.StatusGone, api.CodeInterruptExpired, "Interrupt %q expired; it can only be abandoned with status \"cancelled\".", i.ID)
+			e.Details = map[string]any{"interruptId": i.ID, "expiresAt": rfc3339(*i.ExpiresAt)}
+			return e
+		}
+		if err := checkPayload(i.Interrupt.ResponseSchema, r.Payload); err != nil {
+			e := invalid("resume[%d].payload does not match the interrupt's responseSchema: %v", n, err)
+			e.Details = map[string]any{"interruptId": i.ID}
+			return e
+		}
+	}
+	var missing []string
+	for _, i := range pending {
+		if !covered[i.ID] {
+			missing = append(missing, i.ID)
+		}
+	}
+	if len(missing) > 0 {
+		e := invalid("the session is awaiting an interrupt; resume must cover every pending interrupt")
+		e.Details = map[string]any{"uncoveredInterruptIds": missing}
+		return e
+	}
+	if addsMessages {
+		// The agent's turn is waiting for these answers and takes no prompt.
+		return invalid("a run that resumes an interrupt cannot add messages")
+	}
+	for _, r := range resume {
+		t.closeInterrupt(byID[r.InterruptID], r.Status, runID, principal)
+	}
+	return nil
+}
+
+// checkPayload validates a resume payload against an interrupt's
+// responseSchema. An interrupt without a schema takes any payload.
+func checkPayload(schema map[string]any, payload json.RawMessage) error {
+	if len(schema) == 0 {
+		return nil
+	}
+	if len(payload) == 0 {
+		return errors.New("payload is required")
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return err
+	}
+	compiled, err := resulttool.Compile(raw)
+	if err != nil {
+		return nil // a schema that does not compile cannot be held against the client
+	}
+	return resulttool.Validate(compiled, payload)
 }

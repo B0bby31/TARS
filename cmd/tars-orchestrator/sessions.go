@@ -56,6 +56,7 @@ func runSessions() int {
 		EventRetention:    days("TARS_EVENT_RETENTION_DAYS", 30),
 		SessionRetention:  days("TARS_SESSION_RETENTION_DAYS", 90),
 		FleetRetention:    6 * time.Hour,
+		InterruptTTL:      time.Duration(limit("TARS_INTERRUPT_TTL_SECONDS")) * time.Second,
 	}}
 	storeName := "memory"
 	if url := os.Getenv("DATABASE_URL"); url != "" {

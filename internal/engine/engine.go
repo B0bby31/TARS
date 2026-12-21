@@ -119,6 +119,9 @@ type Config struct {
 	// StopTimeout is how long an agent may ignore a cancel before its
 	// session fails.
 	StopTimeout time.Duration
+	// InterruptTTL is how long an interrupt can be resolved; afterwards it
+	// can only be abandoned. Zero means for as long as the session lives.
+	InterruptTTL time.Duration
 	// StartupTimeout is how long a session may stay in starting.
 	StartupTimeout time.Duration
 	// ReapInterval is how often lifecycle deadlines are checked.

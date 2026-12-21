@@ -152,6 +152,8 @@ If pod identity fails, fall back to a cold start with a per-session Secret.
 
 **Done when** conformance passes for the interrupt flow, including an answer from a client that did not start the run.
 
+**Status:** done with the fake harness, in memory, on PostgreSQL across two replicas, and through relay processes. A permission request from a real harness has not been seen.
+
 ## Phase 6: Session trees and `/mcp`
 
 **Build**

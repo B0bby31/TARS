@@ -61,28 +61,104 @@ func turn(t *testing.T, l *acplink.Link, steps ...fakeharness.Step) (string, eng
 	}
 }
 
-func TestPermissionRequestsAreRefused(t *testing.T) {
+// asked runs a turn that asks one question and answers it with reply. It
+// returns the question, the event types seen before it, what the agent said
+// afterwards and how the turn ended.
+func asked(t *testing.T, l *acplink.Link, reply engine.Answer, step fakeharness.PermissionStep) (engine.Ask, []agui.EventType, string, engine.Signal) {
+	t.Helper()
+	text := fakeharness.Script{Steps: []fakeharness.Step{{Say: "thinking"}, {Permission: &step}}}.Prompt("")
+	msg := agui.Message{ID: "m", Role: "user", Content: agui.Text(text)}
+	if err := l.StartTurn(context.Background(), engine.Turn{RunID: "r", Messages: []agui.Message{msg}}); err != nil {
+		t.Fatal(err)
+	}
+	var ask *engine.Ask
+	var before []agui.EventType
+	var said strings.Builder
+	for {
+		select {
+		case sig := <-l.Signals():
+			for _, ev := range sig.Events {
+				if ask == nil || sig.Ask != nil {
+					before = append(before, ev.Type)
+				} else if ev.Type == agui.EventTypeTextMessageContent {
+					s, _ := agui.TextOf(ev.Delta)
+					said.WriteString(s)
+				}
+			}
+			if sig.Ask != nil {
+				ask = sig.Ask
+				if err := l.Answer(context.Background(), ask.RequestID, reply); err != nil {
+					t.Fatal(err)
+				}
+				if err := l.Answer(context.Background(), ask.RequestID, reply); err == nil {
+					t.Fatal("a question was answered twice")
+				}
+			}
+			if sig.End != nil || sig.Err != nil {
+				if ask == nil {
+					t.Fatal("the turn ended without asking")
+				}
+				return *ask, before, said.String(), sig
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the turn did not end")
+		}
+	}
+}
+
+func TestPermissionRequestsBecomeQuestions(t *testing.T) {
 	l, err := open(t, fakeharness.Options{ExpectCwd: "/workspace"}, acplink.Setup{Cwd: "/workspace"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	said, sig := turn(t, l, fakeharness.Step{Permission: &fakeharness.PermissionStep{
-		ToolCallID: "p1", Title: "Delete everything",
+	step := fakeharness.PermissionStep{
+		ToolCallID: "p1", Title: "Delete everything", Input: json.RawMessage(`{"path":"/"}`),
 		OnAllow:  []fakeharness.Step{{Say: "allowed"}},
 		OnReject: []fakeharness.Step{{Say: "rejected"}},
-	}})
-	if sig.End == nil || sig.End.Err != nil || sig.End.Cancelled || said != "rejected" {
+	}
+	ask, before, said, sig := asked(t, l, engine.Answer{Payload: json.RawMessage(`{"optionId":"allow"}`)}, step)
+	if sig.End == nil || sig.End.Err != nil || sig.End.Cancelled || said != "allowed" {
 		t.Fatalf("turn said %q and ended with %+v", said, sig)
 	}
-	// With no way to reject, the request is answered as cancelled.
-	_, sig = turn(t, l, fakeharness.Step{Permission: &fakeharness.PermissionStep{
-		ToolCallID: "p2", Title: "No way out",
-		Options: []fakeharness.PermissionOption{{OptionID: "yes", Name: "Yes", Kind: "allow_once"}},
-		OnAllow: []fakeharness.Step{{Say: "allowed"}},
-	}})
-	if sig.End == nil || !sig.End.Cancelled {
-		t.Fatalf("turn ended with %+v", sig)
+	// Everything open is closed before the question, the tool call included.
+	want := []agui.EventType{
+		agui.EventTypeTextMessageStart, agui.EventTypeTextMessageContent, agui.EventTypeTextMessageEnd,
+		agui.EventTypeToolCallStart, agui.EventTypeToolCallArgs, agui.EventTypeToolCallEnd,
+	}
+	if len(before) != len(want) {
+		t.Fatalf("events before the question: %v", before)
+	}
+	for i := range want {
+		if before[i] != want[i] {
+			t.Fatalf("events before the question: %v", before)
+		}
+	}
+	in := ask.Interrupt
+	schema, _ := json.Marshal(in.ResponseSchema)
+	wantSchema := `{"additionalProperties":false,"properties":{"optionId":{"oneOf":[{"const":"allow","title":"Allow"},{"const":"reject","title":"Reject"}],"type":"string"}},"required":["optionId"],"type":"object"}`
+	if in.Reason != "tool_approval" || in.Message != "Delete everything" || in.ToolCallID != "p1" || in.ID != "" || string(schema) != wantSchema {
+		t.Fatalf("interrupt = %+v, schema %s", in, schema)
+	}
+
+	// Refusing uses the harness's own way of saying no.
+	step.ToolCallID = "p2"
+	if _, _, said, sig = asked(t, l, engine.Answer{Refused: true}, step); sig.End == nil || said != "rejected" {
+		t.Fatalf("a refused question: %q %+v", said, sig)
+	}
+	// An answer outside the options is a refusal, never an approval.
+	step.ToolCallID = "p3"
+	if _, _, said, _ = asked(t, l, engine.Answer{Payload: json.RawMessage(`{"optionId":"sudo"}`)}, step); said != "rejected" {
+		t.Fatalf("an answer outside the options: %q", said)
+	}
+	// Abandoning, or refusing with no way to say no, cancels.
+	step.ToolCallID = "p4"
+	if _, _, _, sig = asked(t, l, engine.Answer{Cancelled: true}, step); sig.End == nil || !sig.End.Cancelled {
+		t.Fatalf("an abandoned question ended with %+v", sig)
+	}
+	step.ToolCallID, step.Options = "p5", []fakeharness.PermissionOption{{OptionID: "yes", Name: "Yes", Kind: "allow_once"}}
+	if _, _, _, sig = asked(t, l, engine.Answer{Refused: true}, step); sig.End == nil || !sig.End.Cancelled {
+		t.Fatalf("a refusal with no way out ended with %+v", sig)
 	}
 }
 

@@ -119,6 +119,8 @@ func New(cfg Config) *App {
 	if cfg.Workspaces != nil {
 		cfg.Engine.Workspaces = cfg.Workspaces
 	}
+	// Every agent here speaks ACP, whose permission requests are interrupts.
+	cfg.Engine.Capabilities.Interrupts = true
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}

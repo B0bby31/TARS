@@ -2,7 +2,7 @@
 
 The orchestrator drives every harness through the Agent Client Protocol, acting as the ACP client ([ADR 0002](../decisions/0002-acp-harness-protocol.md)). This covers the transport and how ACP maps onto AG-UI runs.
 
-**Today:** the client (`internal/acp`), the translator (`internal/bridge`), the link to the engine (`internal/acplink`), the relay (`internal/relay`, `tars-brain-runner relay`) and the attach listener (`internal/attach`) exist and run as local processes; pod identity, `start` preparing a repository and the result tool are built and tested without a cluster. Not yet built: permissions as interrupts (a request is refused), `session/load`, and resuming a relay (frames are acknowledged on receipt, and a relay that loses its connection exits).
+**Today:** the client (`internal/acp`), the translator (`internal/bridge`), the link to the engine (`internal/acplink`), the relay (`internal/relay`, `tars-brain-runner relay`) and the attach listener (`internal/attach`) exist and run as local processes; pod identity, `start` preparing a repository and the result tool are built and tested without a cluster. Permission requests are interrupts. Not yet built: `session/load`, and resuming a relay (frames are acknowledged on receipt, and a relay that loses its connection exits).
 
 ## Transport
 
@@ -84,7 +84,12 @@ ACP can carry file diffs, but harnesses emit them only for their own edit tools.
 - **One ACP turn spans several AG-UI runs.** `runTimeoutSeconds` applies per run.
 - **Updates can arrive with no run open.** They are buffered and emitted at the start of the resuming run.
 - **The pending request exists only in harness memory.** So the sandbox stays up while `awaiting_interrupt` ([ADR 0009](../decisions/0009-no-hibernation-while-awaiting-interrupt.md)). The mapping from interrupt to JSON-RPC request id is stored, so any replica can answer.
-- **Answers.** `responseSchema` is generated from the ACP `options`. `resolved` selects an `optionId`; `cancelled` maps to ACP's `cancelled` outcome.
+- **Answers.** `responseSchema` is generated from the ACP `options`: the payload is `{ "optionId": "..." }`, and the options with their kinds are in the interrupt's `metadata`. A payload outside the schema is refused with `422` before anything reaches the harness.
+- **Abandoning.** `cancelled` on any interrupt cancels the turn: `session/cancel`, then ACP's `cancelled` outcome for every open request. The resuming run ends `cancelled` and the session goes on. ACP has no way to decline an answer and continue.
+- **Before the question.** The request's own tool call is translated first, and text, reasoning and tool-call arguments are closed, so the interrupted run is complete by itself. The call's result arrives in a later run.
+- **Several questions.** Requests that arrive within one flush interval end the run together. One that arrives while the session already waits is held with the other output and ends the resuming run with a new interrupt.
+- **Expiry.** `TARS_INTERRUPT_TTL_SECONDS` sets `expiresAt`; unset, an interrupt lasts as long as its session. A session that ends cancels its interrupts.
+- **Usage** a harness reports per turn is split over the runs of that turn.
 
 ## Cancellation
 

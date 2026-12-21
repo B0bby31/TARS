@@ -130,6 +130,23 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) listInterrupts(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	items, fleetSeq, next, err := s.store().ListInterrupts(r.Context(), r.URL.Query().Get("sessionId"), p)
+	if err != nil {
+		return err
+	}
+	out := api.PendingInterruptList{Items: make([]api.PendingInterrupt, len(items)), FleetSeq: fleetSeq, NextCursor: next}
+	for i, item := range items {
+		out.Items[i] = api.PendingInterrupt{SessionID: item.SessionID, RunID: item.RunID, Interrupt: item.Interrupt}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
 func (s *Server) postSession(w http.ResponseWriter, r *http.Request) error {
 	body, err := readBody(w, r)
 	if err != nil {

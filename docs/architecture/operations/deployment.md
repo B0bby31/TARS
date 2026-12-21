@@ -34,7 +34,7 @@ Existing environment variables are kept, with task names renamed to sessions; Br
 | Direct database URL | For `LISTEN`; must bypass a transaction-mode pooler. |
 | Viewer signing key, stream proxy URL | Live views. |
 | Object storage endpoint, bucket, credentials | Artifacts. |
-| Retention windows, grace periods | Pruning and engine deadlines. |
+| Retention windows, grace periods, `TARS_INTERRUPT_TTL_SECONDS` | Pruning, engine deadlines, interrupt expiry. |
 | Lease name and timings | Leader election. |
 
 ## RBAC

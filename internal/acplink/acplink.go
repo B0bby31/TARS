@@ -13,6 +13,7 @@ import (
 	"github.com/b0bby31/tars/internal/acp"
 	"github.com/b0bby31/tars/internal/bridge"
 	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
 )
 
@@ -50,6 +51,9 @@ type Link struct {
 
 	mu   sync.Mutex
 	busy bool // a prompt turn is in flight
+	// asked holds the options of the permission requests not yet answered,
+	// by JSON-RPC request id.
+	asked map[string][]acp.PermissionOption
 	// tr belongs to the connection's reading goroutine.
 	tr bridge.Translator
 }
@@ -170,6 +174,7 @@ func (l *Link) turnEnded(raw json.RawMessage, err error) {
 	sig.Events = l.tr.End(sig.End.Cancelled || sig.End.Err != nil)
 	l.mu.Lock()
 	l.busy = false
+	l.asked = nil // a question dies with its turn
 	l.mu.Unlock()
 	l.send(sig)
 }
@@ -212,11 +217,97 @@ func (l *Link) Request(id json.RawMessage, method string, params json.RawMessage
 	case acp.MethodRequestPermission:
 		var req acp.PermissionRequest
 		_ = json.Unmarshal(params, &req)
-		_ = l.conn.Respond(id, acp.PermissionResponse{Outcome: refuse(req.Options)})
+		l.mu.Lock()
+		busy := l.busy
+		if busy {
+			if l.asked == nil {
+				l.asked = map[string][]acp.PermissionOption{}
+			}
+			l.asked[string(id)] = req.Options
+		}
+		l.mu.Unlock()
+		if !busy || req.SessionID != l.session {
+			// No turn the question could belong to.
+			_ = l.conn.Respond(id, acp.PermissionResponse{Outcome: refuse(req.Options)})
+			return
+		}
+		// The request describes its tool call, which may be the first the
+		// client hears of it. The run stops here, so what is open is closed.
+		var events []agui.Event
+		if req.ToolCall.ToolCallID != "" {
+			call := req.ToolCall
+			call.SessionUpdate = acp.UpdateToolCallMore
+			events = l.tr.Update(call).Events
+		}
+		events = append(events, l.tr.Suspend()...)
+		l.send(engine.Signal{Events: events, Ask: &engine.Ask{RequestID: string(id), Interrupt: interruptOf(req)}})
 	default:
 		// fs/* and terminal/* were not offered.
 		_ = l.conn.RespondError(id, acp.CodeMethodNotFound, "method not found: "+method)
 	}
+}
+
+// ReasonToolApproval is the reason of an interrupt that stands for a
+// permission request.
+const ReasonToolApproval = "tool_approval"
+
+// interruptOf describes a permission request as an AG-UI interrupt: the
+// answer selects one of the harness's options by its optionId.
+func interruptOf(req acp.PermissionRequest) agui.Interrupt {
+	choices, options := []any{}, []any{}
+	for _, o := range req.Options {
+		choices = append(choices, map[string]any{"const": o.OptionID, "title": o.Name})
+		options = append(options, map[string]any{"optionId": o.OptionID, "name": o.Name, "kind": o.Kind})
+	}
+	message := req.ToolCall.Title
+	if message == "" {
+		message = "The agent asks for permission to go on."
+	}
+	optionID := map[string]any{"type": "string"}
+	if len(choices) > 0 {
+		optionID["oneOf"] = choices
+	}
+	return agui.Interrupt{
+		Reason: ReasonToolApproval, Message: message, ToolCallID: req.ToolCall.ToolCallID,
+		ResponseSchema: map[string]any{
+			"type": "object", "required": []any{"optionId"}, "additionalProperties": false,
+			"properties": map[string]any{"optionId": optionID},
+		},
+		Metadata: map[string]any{"options": options},
+	}
+}
+
+// Answer implements engine.Link.
+func (l *Link) Answer(_ context.Context, requestID string, answer engine.Answer) error {
+	l.mu.Lock()
+	options, ok := l.asked[requestID]
+	delete(l.asked, requestID)
+	l.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("the agent is not waiting for an answer to %s", requestID)
+	}
+	outcome := acp.PermissionOutcome{Outcome: "cancelled"}
+	switch {
+	case answer.Refused:
+		outcome = refuse(options)
+	case !answer.Cancelled:
+		var payload struct {
+			OptionID string `json:"optionId"`
+		}
+		_ = json.Unmarshal(answer.Payload, &payload)
+		found := false
+		for _, o := range options {
+			found = found || o.OptionID == payload.OptionID
+		}
+		if !found {
+			// The engine validated the payload; this cannot be a client's
+			// mistake any more. The harness must still get an answer.
+			outcome = refuse(options)
+			break
+		}
+		outcome = acp.PermissionOutcome{Outcome: "selected", OptionID: payload.OptionID}
+	}
+	return l.conn.Respond(json.RawMessage(requestID), acp.PermissionResponse{Outcome: outcome})
 }
 
 // refuse answers a permission request when nobody can be asked: with the
