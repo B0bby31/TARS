@@ -510,3 +510,29 @@ func TestAgyManifests(t *testing.T) {
 		}
 	}
 }
+
+// TestChartCRDs keeps the chart's copies of the CRDs the same as deploy's.
+func TestChartCRDs(t *testing.T) {
+	root := filepath.Join("..", "..", "..")
+	files, err := filepath.Glob(filepath.Join(root, "deploy", "crds", "*.yaml"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no CRDs under deploy: %v", err)
+	}
+	copies, _ := filepath.Glob(filepath.Join(root, "charts", "tars", "crds", "*.yaml"))
+	if len(copies) != len(files) {
+		t.Fatalf("deploy has %d CRDs, the chart %d", len(files), len(copies))
+	}
+	for _, file := range files {
+		want, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, "charts", "tars", "crds", filepath.Base(file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("charts/tars/crds/%s differs from deploy/crds: copy it again", filepath.Base(file))
+		}
+	}
+}

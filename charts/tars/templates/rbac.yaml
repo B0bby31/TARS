@@ -1,0 +1,114 @@
+{{- $name := include "tars.fullname" . -}}
+{{- $tokenSecrets := list -}}
+{{- range .Values.workspaces.items }}{{ with .tokenSecret }}{{ $tokenSecrets = append $tokenSecrets . }}{{ end }}{{ end -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["tars.io"]
+    resources: ["agentprofiles", "skillpacks"]
+    verbs: ["get", "list", "watch"]
+  {{- with ($tokenSecrets | uniq | sortAlpha) }}
+  # Repository tokens, by name: the tokenSecret of each workspace. No other
+  # Secret can be read.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: {{ toJson . }}
+    verbs: ["get"]
+  {{- end }}
+  # The lease one replica holds to reap, prune and reconcile. Create cannot
+  # be limited to a name.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["tars-orchestrator-leader"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-sandboxes
+  namespace: {{ .Values.sandboxes.namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # Patched to suspend a hibernating session's sandbox and to run it again.
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxwarmpools", "sandboxtemplates"]
+    verbs: ["get", "list", "watch"]
+  # A relay is identified by its pod: pod to sandbox to claim to session.
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-sandboxes
+  namespace: {{ .Values.sandboxes.namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-sandboxes
+---
+# Token reviews are cluster-scoped: the orchestrator validates the projected
+# service account tokens that sandbox pods present on the internal port.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}-token-review
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}-token-review
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-{{ .Release.Namespace }}-token-review

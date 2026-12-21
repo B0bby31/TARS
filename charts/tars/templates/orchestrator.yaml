@@ -1,0 +1,242 @@
+{{- include "tars.validate" . -}}
+{{- $name := include "tars.fullname" . -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+  {{- with .Values.orchestrator.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    {{- include "tars.labels" . | nindent 4 }}
+  {{- with .Values.orchestrator.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.orchestrator.service.type }}
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.orchestrator.service.port }}
+      targetPort: http
+    # Relays attach and Hands fetches its repository token here. Never
+    # expose it outside the cluster.
+    - name: internal
+      port: 8081
+      targetPort: internal
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.orchestrator.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- with .Values.orchestrator.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # The orchestrator reads these at start.
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+        {{- with .Values.orchestrator.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      # Longer than a shutdown takes: every worker stores what it has and
+      # lets its relay go.
+      terminationGracePeriodSeconds: {{ .Values.orchestrator.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: {{ include "tars.image" (list . .Values.orchestrator.image "tars-orchestrator") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: TARS_RUNTIME
+              value: kubernetes
+            - name: TARS_NAMESPACE
+              value: {{ .Release.Namespace }}
+            - name: TARS_SANDBOX_NAMESPACE
+              value: {{ .Values.sandboxes.namespace }}
+            # Names this replica in the leader election.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TARS_LISTEN_ADDR
+              value: ":8080"
+            - name: TARS_INTERNAL_ADDR
+              value: ":8081"
+            - name: TARS_WORKSPACES_FILE
+              value: /etc/tars/workspaces/workspaces.json
+            # Where agents that delegate reach /mcp: this release's Service.
+            - name: TARS_CONTROL_URL
+              value: http://{{ include "tars.host" . }}:{{ .Values.orchestrator.service.port }}/mcp
+            - name: TARS_MAX_ACTIVE_SESSIONS
+              value: {{ .Values.orchestrator.maxActiveSessions | quote }}
+            - name: TARS_MAX_QUEUED_SESSIONS
+              value: {{ .Values.orchestrator.maxQueuedSessions | quote }}
+            - name: TARS_RELAY_GRACE_SECONDS
+              value: {{ .Values.orchestrator.relayGraceSeconds | quote }}
+            {{- with .Values.orchestrator.logLevel }}
+            - name: TARS_LOG_LEVEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.orchestrator.insecureWorkspaces }}
+            - name: TARS_INSECURE_WORKSPACES
+              value: "true"
+            {{- end }}
+            {{- with .Values.artifacts.maxBytes }}
+            - name: TARS_ARTIFACT_MAX_BYTES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.views.enabled }}
+            - name: TARS_STREAM_URL
+              value: {{ .Values.views.streamUrl | quote }}
+            - name: TARS_VIEWER_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tars.signingKeySecret" . }}
+                  key: TARS_VIEWER_SIGNING_KEY
+            {{- with .Values.views.tokenTtlSeconds }}
+            - name: TARS_VIEW_TOKEN_TTL_SECONDS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- range $key, $value := .Values.orchestrator.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "tars.authSecret" . }}
+            {{- with (include "tars.artifactSecret" .) }}
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
+            {{- with .Values.orchestrator.envFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: internal
+              containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: internal
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: internal
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          {{- with .Values.orchestrator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- include "tars.securityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: workspaces
+              mountPath: /etc/tars/workspaces
+              readOnly: true
+      volumes:
+        - name: workspaces
+          configMap:
+            name: {{ $name }}-workspaces
+      {{- with .Values.orchestrator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.orchestrator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.orchestrator.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if .Values.orchestrator.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+  {{- with .Values.orchestrator.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.orchestrator.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.orchestrator.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.orchestrator.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range (.paths | default (list "/")) }}
+          - path: {{ . }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $name }}
+                port:
+                  name: http
+          {{- end }}
+    {{- end }}
+{{- end }}

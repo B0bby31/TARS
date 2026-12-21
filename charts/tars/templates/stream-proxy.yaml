@@ -1,0 +1,149 @@
+{{- if .Values.views.enabled }}
+{{- $proxy := .Values.views.proxy -}}
+{{- if not .Values.views.existingPublicKeysConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-viewer-public-keys
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+data:
+  public.pem: |
+    {{- .Values.views.publicKeys | nindent 4 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tars-stream-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: tars-stream-proxy
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $proxy.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tars-stream-proxy
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tars-stream-proxy
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- if not .Values.views.existingPublicKeysConfigMap }}
+      annotations:
+        checksum/keys: {{ .Values.views.publicKeys | sha256sum }}
+      {{- end }}
+    spec:
+      # No Kubernetes access, no secret: public keys only.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: {{ include "tars.image" (list . $proxy.image "tars-stream-proxy") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: TARS_VIEWER_PUBLIC_KEYS_FILE
+              value: /etc/tars/viewer/public.pem
+            # Views are reached through the sandbox router, which is told
+            # the sandbox in headers.
+            - name: TARS_SANDBOX_ROUTER_URL
+              value: {{ $proxy.sandboxRouterUrl | quote }}
+            - name: TARS_SANDBOX_NAMESPACE
+              value: {{ .Values.sandboxes.namespace }}
+            - name: TARS_CLUSTER_DOMAIN
+              value: {{ .Values.clusterDomain }}
+            - name: TARS_MAX_VIEWERS
+              value: {{ $proxy.maxViewers | quote }}
+          ports:
+            - containerPort: 8082
+              name: stream
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+          {{- with $proxy.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- include "tars.securityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: viewer-keys
+              mountPath: /etc/tars/viewer
+              readOnly: true
+      volumes:
+        - name: viewer-keys
+          configMap:
+            name: {{ .Values.views.existingPublicKeysConfigMap | default "tars-viewer-public-keys" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tars-stream-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: tars-stream-proxy
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: tars-stream-proxy
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: stream
+      port: {{ $proxy.service.port }}
+      targetPort: stream
+{{- if $proxy.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tars-stream-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+  {{- with $proxy.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $proxy.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with $proxy.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range $proxy.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range (.paths | default (list "/")) }}
+          - path: {{ . }}
+            pathType: Prefix
+            backend:
+              service:
+                name: tars-stream-proxy
+                port:
+                  name: stream
+          {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,71 @@
+{{- $name := include "tars.fullname" . -}}
+# The repositories sessions may work in.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-workspaces
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+data:
+  workspaces.json: |
+    {{- $file := dict "workspaces" .Values.workspaces.items }}
+    {{- with .Values.workspaces.default }}{{ $_ := set $file "default" . }}{{ end }}
+    {{- $file | toPrettyJson | nindent 4 }}
+{{- if not .Values.auth.existingSecret }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "tars.authSecret" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+stringData:
+  TARS_API_TOKEN: {{ .Values.auth.apiToken | quote }}
+  DATABASE_URL: {{ .Values.auth.databaseUrl | quote }}
+{{- end }}
+{{- if and (not .Values.artifacts.existingSecret) .Values.artifacts.s3.bucket }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tars-artifact-store
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+stringData:
+  {{- with .Values.artifacts.s3 }}
+  TARS_ARTIFACT_S3_BUCKET: {{ .bucket | quote }}
+  {{- with .endpoint }}
+  TARS_ARTIFACT_S3_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  {{- with .accessKeyId }}
+  TARS_ARTIFACT_S3_ACCESS_KEY_ID: {{ . | quote }}
+  {{- end }}
+  {{- with .secretAccessKey }}
+  TARS_ARTIFACT_S3_SECRET_ACCESS_KEY: {{ . | quote }}
+  {{- end }}
+  {{- with .region }}
+  TARS_ARTIFACT_S3_REGION: {{ . | quote }}
+  {{- end }}
+  {{- with .publicEndpoint }}
+  TARS_ARTIFACT_S3_PUBLIC_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  {{- if ne (toString .pathStyle) "" }}
+  TARS_ARTIFACT_S3_PATH_STYLE: {{ .pathStyle | quote }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- if and .Values.views.enabled (not .Values.views.signingKey.existingSecret) }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tars-live-views
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+stringData:
+  TARS_VIEWER_SIGNING_KEY: {{ .Values.views.signingKey.privateKey | quote }}
+{{- end }}

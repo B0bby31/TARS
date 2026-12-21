@@ -1,0 +1,11 @@
+apiVersion: v2
+name: tars
+description: TARS, agent orchestration on Kubernetes - the orchestrator, session sandbox pools and agent profiles.
+type: application
+version: 0.1.0
+# The image tag used when image.tag is not set.
+appVersion: latest
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/B0bby31/TARS
+sources:
+  - https://github.com/B0bby31/TARS
