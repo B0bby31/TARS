@@ -188,6 +188,8 @@ Remove the task handlers, engine, store, migrations and `fake-agy`. Rename confi
 
 **Build:** object storage, artifact endpoints, [presigned uploads from Hands](./components/hands.md#artifacts), presigned downloads, `artifact.created`.
 
+**Status:** done as Go tests: Hands' publisher against the orchestrator and an S3-compatible store (SeaweedFS locally, a stand-in in CI), with the signing checked against AWS's documented example. Not run on a cluster, with a real harness calling the tool, or against Amazon S3. See [open questions](./open-questions.md#6-the-kubernetes-runtime-has-not-run-on-a-cluster).
+
 ## Phase 10: Live views
 
 **Build:** [`tars-stream-proxy`](./components/stream-proxy.md), viewer tokens, a graphical Hands variant, PTY streaming, view registration.

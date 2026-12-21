@@ -9,6 +9,7 @@ import (
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/b0bby31/tars/internal/artifacts"
 	"github.com/b0bby31/tars/internal/hands"
 	"github.com/b0bby31/tars/internal/leader"
 	"github.com/b0bby31/tars/internal/relay"
@@ -118,6 +119,9 @@ func TestSessionManifests(t *testing.T) {
 		}
 		if env(brain, "TARS_HANDS_PREPARE_URL") != strings.TrimSuffix(HandsURL, "/mcp")+hands.PreparePath {
 			t.Errorf("%s: TARS_HANDS_PREPARE_URL = %q", name, env(brain, "TARS_HANDS_PREPARE_URL"))
+		}
+		if !strings.HasSuffix(env(hnd, "TARS_ARTIFACT_URL"), ":8081"+artifacts.BeginPath) {
+			t.Errorf("%s: TARS_ARTIFACT_URL = %q", name, env(hnd, "TARS_ARTIFACT_URL"))
 		}
 		if !strings.HasSuffix(env(hnd, "TARS_WORKSPACE_TOKEN_URL"), ":8081"+WorkspaceTokenPath) || env(hnd, "HANDS_PREPARE") != "true" || env(hnd, "REPO_DIR") != WorkspaceDir {
 			t.Errorf("%s: the hands environment does not match the runtime", name)

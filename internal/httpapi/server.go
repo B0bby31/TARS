@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/store"
@@ -40,6 +41,9 @@ type Server struct {
 	// Logs, when set, reads a session's sandbox logs; tail limits them to
 	// the last lines and follow keeps reading.
 	Logs func(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error)
+	// Download signs a short-lived URL for an artifact's bytes. It is set
+	// when the artifacts capability is on.
+	Download func(a *store.Artifact) (url string, expiresAt time.Time, err error)
 	// Control, when set, is served at ControlPath beside the API: the
 	// control-plane MCP server.
 	Control     http.Handler
@@ -101,8 +105,9 @@ func (s *Server) Handler() http.Handler {
 	views := len(caps.LiveViews) > 0
 	route("GET /v1/sessions/{sessionId}/views", gated(views, "liveViews", unbuilt))
 	route("POST /v1/sessions/{sessionId}/views/{viewId}/token", gated(views, "liveViews", unbuilt))
-	route("GET /v1/sessions/{sessionId}/artifacts", gated(caps.Artifacts, "artifacts", unbuilt))
-	route("GET /v1/sessions/{sessionId}/artifacts/{artifactId}", gated(caps.Artifacts, "artifacts", unbuilt))
+	artifacts := caps.Artifacts && s.Download != nil
+	route("GET /v1/sessions/{sessionId}/artifacts", gated(artifacts, "artifacts", s.listArtifacts))
+	route("GET /v1/sessions/{sessionId}/artifacts/{artifactId}", gated(artifacts, "artifacts", s.getArtifact))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {

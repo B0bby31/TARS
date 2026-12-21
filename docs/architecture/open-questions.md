@@ -92,6 +92,7 @@ Not done, and all of it is in phase 4's "done when" and "verify first":
 - CI builds no `session-brain` image and still builds `agy-brain`: workflow files could not be changed in this work.
 - Since cutover the kind environment (`hack/e2e/`, `deploy/e2e/app/`) and its smoke test are rewritten for sessions and have not been run.
 - Two replicas (phase 7): the rolling update, relays re-attaching through the Service, the `Lease` against a real API server, and the chart values for `strategy`, `terminationGracePeriodSeconds` and `POD_NAME`. A real harness has not been sent string JSON-RPC ids.
+- Artifacts (phase 9): the upload from a sandbox through the network policy, the optional `tars-artifact-store` Secret in the release, and any store other than SeaweedFS. Objects are never deleted by TARS: pruning a session removes its rows, and the bucket needs a lifecycle rule. An upload that is begun and never confirmed stays pending and counts towards the session's 200.
 - The `lead` sandbox (phase 6): a Brain-only pod reaching `/mcp` on the API's port, and a real harness accepting an HTTP MCP server with an `Authorization` header from `session/new`.
 
 ## Deferred

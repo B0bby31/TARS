@@ -337,6 +337,24 @@ func (r *Runtime) Setup(ctx context.Context, sessionID string) (attach.Setup, er
 	return out, nil
 }
 
+// Caller names the session whose Hands sent a request on the internal
+// port: the pod behind its token, the sandbox of that pod, the claim that
+// binds it. It fails for a pod that belongs to no live session.
+func (r *Runtime) Caller(ctx context.Context, req *http.Request) (string, error) {
+	pod, err := r.pod(ctx, req, AudienceWorkspace)
+	if err != nil {
+		return "", err
+	}
+	sessionID, err := r.sessionOf(ctx, pod)
+	if err != nil {
+		return "", err
+	}
+	if sessionID == "" {
+		return "", errors.New("this sandbox belongs to no session")
+	}
+	return sessionID, nil
+}
+
 // WorkspaceToken serves the repository token of the calling pod's session,
 // to Hands and only once. It belongs on the internal port.
 func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {

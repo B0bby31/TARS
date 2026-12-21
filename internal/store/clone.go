@@ -84,6 +84,15 @@ func (r *Run) Clone() *Run {
 }
 
 // Clone returns a deep copy.
+// Clone returns a copy.
+func (a *Artifact) Clone() *Artifact {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
 func (i *Interrupt) Clone() *Interrupt {
 	if i == nil {
 		return nil

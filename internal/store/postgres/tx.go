@@ -288,6 +288,24 @@ func (t *sessionTx) Interrupts(status string) ([]*store.Interrupt, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.Interrupt, error) { return scanInterrupt(row) })
 }
 
+func (t *sessionTx) PutArtifact(a *store.Artifact) {
+	t.exec(`
+		INSERT INTO artifacts (`+artifactColumns+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (session_id, artifact_id) DO UPDATE SET status = EXCLUDED.status, run_id = EXCLUDED.run_id`,
+		t.id, a.ID, a.RunID, a.Name, a.MimeType, a.SizeBytes, a.SHA256, a.Status, a.CreatedAt)
+}
+
+func (t *sessionTx) Artifacts() ([]*store.Artifact, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	rows, err := t.tx.Query(t.ctx, `SELECT `+artifactColumns+` FROM artifacts WHERE session_id = $1 ORDER BY created_at, artifact_id`, t.id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.Artifact, error) { return scanArtifact(row) })
+}
+
 func (t *sessionTx) AppendFleet(typ string, build func(seq int64) json.RawMessage) {
 	t.fleet = append(t.fleet, stagedFleet{typ: typ, build: build})
 }

@@ -148,6 +148,8 @@ func clipUTF8(s string, maxBytes int) string {
 // Tools implements the workspace-confined MCP tools exposed by tars-hands.
 type Tools struct {
 	cfg Config
+	// Artifacts, when set, lets the publish_artifact tool keep files.
+	Artifacts *Publisher
 }
 
 // NewTools creates a Tools instance and ensures WorkspaceRoot exists.

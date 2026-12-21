@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/blob"
 	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/leader"
@@ -148,6 +149,15 @@ func run() int {
 			cfg.ControlURL = "http://" + net.JoinHostPort(host, port) + controlmcp.Path
 		}
 	}
+	blobs, err := artifactStore()
+	if err != nil {
+		logger.Error("configure the artifact store", "error", err)
+		return 1
+	}
+	if blobs != nil {
+		cfg.Blobs = blobs
+		cfg.Engine.MaxArtifactBytes = int64(limit("TARS_ARTIFACT_MAX_BYTES"))
+	}
 	a := app.New(cfg)
 	a.Start()
 	if cfg.Kube != nil {
@@ -192,6 +202,23 @@ func run() int {
 		_ = srv.Close()
 	}
 	return code
+}
+
+// artifactStore is the bucket artifacts go to, or nil when none is
+// configured and the capability is off.
+func artifactStore() (*blob.S3, error) {
+	bucket := os.Getenv("TARS_ARTIFACT_S3_BUCKET")
+	if bucket == "" {
+		return nil, nil
+	}
+	s := &blob.S3{
+		Endpoint: os.Getenv("TARS_ARTIFACT_S3_ENDPOINT"), PublicEndpoint: os.Getenv("TARS_ARTIFACT_S3_PUBLIC_ENDPOINT"),
+		Bucket: bucket, Region: env("TARS_ARTIFACT_S3_REGION", "us-east-1"),
+		AccessKeyID: os.Getenv("TARS_ARTIFACT_S3_ACCESS_KEY_ID"), SecretKey: os.Getenv("TARS_ARTIFACT_S3_SECRET_ACCESS_KEY"),
+		// Stores other than Amazon's are addressed by path unless told otherwise.
+		PathStyle: os.Getenv("TARS_ARTIFACT_S3_PATH_STYLE") != "false",
+	}
+	return s, s.Validate()
 }
 
 // identity names this replica among the others.

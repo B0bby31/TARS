@@ -85,6 +85,10 @@ spec:
               value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/workspace-token
             - name: TARS_WORKSPACE_TOKEN_FILE
               value: /var/run/secrets/tars/workspace/token
+            # Where publish_artifact asks for a signed upload. The tool is
+            # refused there unless the orchestrator has an artifact store.
+            - name: TARS_ARTIFACT_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/artifacts
           ports:
             - containerPort: 8000
               name: mcp
@@ -237,6 +241,10 @@ spec:
               value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/workspace-token
             - name: TARS_WORKSPACE_TOKEN_FILE
               value: /var/run/secrets/tars/workspace/token
+            # Where publish_artifact asks for a signed upload. The tool is
+            # refused there unless the orchestrator has an artifact store.
+            - name: TARS_ARTIFACT_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/artifacts
           ports:
             - containerPort: 8000
               name: mcp

@@ -37,7 +37,8 @@ Both TARS namespaces enforce Pod Security `restricted`. Sandboxes run under the 
 | `TARS_RUNTIME=kubernetes`, `TARS_WORKSPACES_FILE` | Session sandboxes; the list of repositories. |
 | Direct database URL | For `LISTEN`; must bypass a transaction-mode pooler. |
 | Viewer signing key, stream proxy URL | Live views. |
-| Object storage endpoint, bucket, credentials | Artifacts. |
+| `TARS_ARTIFACT_S3_BUCKET`, `_ENDPOINT`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | The artifact bucket, from the optional Secret `tars-artifact-store`. No bucket, `artifacts` is `false`. Any S3-compatible store with SigV4 presigning and `x-amz-checksum-sha256`. |
+| `TARS_ARTIFACT_S3_REGION`, `_PUBLIC_ENDPOINT`, `_PATH_STYLE`, `TARS_ARTIFACT_MAX_BYTES` | Region (`us-east-1`); the store as clients reach it, when downloads use another address than sandboxes do; path-style addressing (`true`); size limit (1 GiB). |
 | Retention windows, grace periods, `TARS_INTERRUPT_TTL_SECONDS` | Pruning, engine deadlines, interrupt expiry. |
 | `TARS_CONTROL_URL` | Where agents that delegate reach `/mcp`: the API's Service. Unset in a cluster, no session can spawn. |
 | `POD_NAME` | This replica's identity for the `tars-orchestrator-leader` Lease (15 s lease, 10 s renew). |

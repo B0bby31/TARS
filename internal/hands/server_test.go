@@ -224,3 +224,77 @@ func TestHealthzAndMCPTools(t *testing.T) {
 		t.Fatalf("read_file result = %s, want '1: world'", readRPC.Result)
 	}
 }
+
+// TestPublishArtifactTool: where artifacts can be kept the tool is offered,
+// on read-only Hands too, and a call uploads the file and reports where it
+// can be downloaded.
+func TestPublishArtifactTool(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "trace.zip"), []byte("zipped"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("pod-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var uploaded []byte
+	var begun map[string]any
+	var backend *httptest.Server
+	backend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/bucket/key":
+			if r.Header.Get("x-amz-checksum-sha256") != "signed-for" || r.Header.Get("Authorization") != "" {
+				http.Error(w, "bad upload", http.StatusForbidden)
+				return
+			}
+			uploaded, _ = io.ReadAll(r.Body)
+		case r.Header.Get("Authorization") != "Bearer pod-token":
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		case r.URL.Path == "/internal/artifacts":
+			_ = json.NewDecoder(r.Body).Decode(&begun)
+			_ = json.NewEncoder(w).Encode(map[string]any{"artifactId": "art_1", "upload": map[string]any{
+				"method": "PUT", "url": backend.URL + "/bucket/key", "headers": map[string]string{"x-amz-checksum-sha256": "signed-for"},
+			}})
+		case r.URL.Path == "/internal/artifacts/art_1/complete":
+			_ = json.NewEncoder(w).Encode(map[string]any{"artifactId": "art_1", "downloadUrl": "/v1/sessions/s/artifacts/art_1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+
+	cfg := Config{WorkspaceRoot: ws, RepoDir: ws, MCPPath: "/mcp", CommandTimeoutSeconds: 30, MaxOutputBytes: 65536, ReadOnly: true}
+	tools, err := NewTools(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools.Artifacts = &Publisher{URL: backend.URL + "/internal/artifacts", TokenFile: tokenFile}
+	srv := httptest.NewServer(NewHTTPHandler(cfg, tools))
+	defer srv.Close()
+
+	list := postMCP(t, srv.URL+"/mcp", "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
+	if !strings.Contains(string(list.Result), `"publish_artifact"`) || strings.Contains(string(list.Result), `"write_file"`) {
+		t.Fatalf("read-only Hands with artifacts offers %s", list.Result)
+	}
+	call := postMCP(t, srv.URL+"/mcp", "", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{
+		"name": "publish_artifact", "arguments": map[string]any{"path": "trace.zip"},
+	}})
+	result := string(call.Result)
+	if !strings.Contains(result, `art_1`) || !strings.Contains(result, `/v1/sessions/s/artifacts/art_1`) || strings.Contains(result, `"isError":true`) {
+		t.Fatalf("publish_artifact answered %s", result)
+	}
+	if string(uploaded) != "zipped" {
+		t.Fatalf("uploaded %q", uploaded)
+	}
+	if begun["name"] != "trace.zip" || begun["mimeType"] != "application/zip" || begun["sizeBytes"] != float64(6) || len(begun["sha256"].(string)) != 64 {
+		t.Fatalf("announced %v", begun)
+	}
+	// A path outside the workspace is refused before anything is asked.
+	begun = nil
+	out := postMCP(t, srv.URL+"/mcp", "", map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": map[string]any{
+		"name": "publish_artifact", "arguments": map[string]any{"path": "../../etc/passwd"},
+	}})
+	if begun != nil || (out.Error == nil && !strings.Contains(string(out.Result), `"isError":true`)) {
+		t.Fatalf("a path outside the workspace: %s", out.Result)
+	}
+}

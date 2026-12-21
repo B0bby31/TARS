@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,6 +59,7 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"Deadlines":            deadlines,
 		"WakeUps":              wakeUps,
 		"Prune":                prune,
+		"Artifacts":            artifacts,
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -740,5 +742,88 @@ func prune(t *testing.T, st store.Store) {
 	}
 	if _, err := st.GetSession(ctx, "recent"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func artifacts(t *testing.T, st store.Store) {
+	if _, _, err := st.ListArtifacts(ctx, "missing", store.Page{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("artifacts of a missing session: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	create(t, st, "s1", now, nil)
+	create(t, st, "s2", now, nil)
+	put := func(session string, a store.Artifact) {
+		t.Helper()
+		if err := st.WithSession(ctx, session, func(tx store.SessionTx) error {
+			tx.PutArtifact(&a)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range []string{"a1", "a2", "a3"} {
+		put("s1", store.Artifact{
+			ID: id, SessionID: "s1", RunID: "r1", Name: id + ".txt", MimeType: "text/plain", SizeBytes: int64(i + 1),
+			SHA256: "abc", Status: store.ArtifactReady, CreatedAt: now.Add(time.Duration(i) * time.Second),
+		})
+	}
+	put("s1", store.Artifact{ID: "a4", SessionID: "s1", Name: "pending.bin", MimeType: "application/octet-stream", Status: store.ArtifactPending, CreatedAt: now.Add(time.Minute)})
+	put("s2", store.Artifact{ID: "a1", SessionID: "s2", Name: "other.txt", MimeType: "text/plain", Status: store.ArtifactReady, CreatedAt: now})
+
+	got, err := st.GetArtifact(ctx, "s1", "a2")
+	if err != nil || got.Name != "a2.txt" || got.SizeBytes != 2 || got.RunID != "r1" || !got.CreatedAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("GetArtifact = %+v, %v", got, err)
+	}
+	if got, err := st.GetArtifact(ctx, "s1", "a4"); err != nil || got.Status != store.ArtifactPending {
+		t.Fatalf("a pending artifact: %+v, %v", got, err)
+	}
+	if _, err := st.GetArtifact(ctx, "s2", "a2"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("another session's artifact: %v", err)
+	}
+
+	// Newest first, ready only, in pages.
+	var ids []string
+	page := store.Page{Limit: 2}
+	for {
+		items, next, err := st.ListArtifacts(ctx, "s1", page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range items {
+			ids = append(ids, a.ID)
+		}
+		if next == "" {
+			break
+		}
+		page.Cursor = next
+	}
+	if strings.Join(ids, ",") != "a3,a2,a1" {
+		t.Fatalf("listed %v", ids)
+	}
+
+	// Confirming an upload is an update, seen by the next transaction.
+	if err := st.WithSession(ctx, "s1", func(tx store.SessionTx) error {
+		all, err := tx.Artifacts()
+		if err != nil {
+			return err
+		}
+		if len(all) != 4 || all[3].ID != "a4" {
+			t.Errorf("the transaction sees %d artifacts", len(all))
+		}
+		all[3].Status = store.ArtifactReady
+		tx.PutArtifact(all[3])
+		again, err := tx.Artifacts()
+		if err != nil {
+			return err
+		}
+		if len(again) != 4 || again[3].Status != store.ArtifactReady {
+			t.Errorf("a transaction does not see its own change")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if items, _, err := st.ListArtifacts(ctx, "s1", store.Page{}); err != nil || len(items) != 4 || items[0].ID != "a4" {
+		t.Fatalf("after confirming: %d artifacts, %v", len(items), err)
 	}
 }
