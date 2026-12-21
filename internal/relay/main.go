@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 //	TARS_ATTACH_TOKEN_FILE  the credential, re-read at every dial; or
 //	TARS_ATTACH_TOKEN       the credential itself
 //	TARS_WORKSPACE_DIR      where the harness runs
+//	TARS_RESULT_SOCKET      where the result tool hands in structured results
 //	TARS_RELAY_TRACE        a file to log every ACP message to, for debugging
 func Main(args []string) error {
 	if len(args) > 0 && args[0] == "--" {
@@ -50,7 +52,8 @@ func Main(args []string) error {
 	defer stop()
 	r := &Runner{
 		URL: url, Token: token, Harness: args, Dir: os.Getenv("TARS_WORKSPACE_DIR"), Env: env,
-		Logger: slog.New(slog.NewJSONHandler(os.Stderr, nil)),
+		ResultSocket: os.Getenv(resulttool.EnvSocket),
+		Logger:       slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 	}
 	if path := os.Getenv("TARS_RELAY_TRACE"); path != "" {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

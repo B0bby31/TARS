@@ -17,6 +17,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/b0bby31/tars/internal/acp"
+	"github.com/b0bby31/tars/internal/resulttool"
 )
 
 // Runner is the sandbox's side of the relay. It dials the orchestrator,
@@ -36,6 +37,9 @@ type Runner struct {
 	Env []string
 	// Prepare, when set, readies the workspace before the harness starts.
 	Prepare func(ctx context.Context, start Start) error
+	// ResultSocket, when set, is a unix socket path on which the result
+	// tool hands in structured results.
+	ResultSocket string
 	// Stderr receives the harness's diagnostics; nil means os.Stderr.
 	Stderr io.Writer
 	// Trace, when set, receives every ACP message, one a line, prefixed
@@ -148,20 +152,39 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	log.Info("harness started", "command", r.Harness[0], "pid", cmd.Process.Pid)
 
-	// Harness output, numbered, to the orchestrator.
+	// What the relay sends is numbered in the order it is sent.
+	var sm sync.Mutex
+	var seq int64
+	numbered := func(f Frame) error {
+		sm.Lock()
+		defer sm.Unlock()
+		seq++
+		f.Seq = seq
+		return write(f)
+	}
+	if r.ResultSocket != "" {
+		err := resulttool.Listen(ctx, r.ResultSocket, func(result json.RawMessage) error {
+			trace("< result", result)
+			return numbered(Frame{Result: result})
+		})
+		if err != nil {
+			_ = stop(cmd, stdin)
+			return r.leave(ws, &wm, fmt.Errorf("listen for results: %w", err))
+		}
+	}
+
+	// Harness output to the orchestrator.
 	out := make(chan error, 1)
 	go func() {
 		reader := bufio.NewReaderSize(stdout, 64<<10)
-		var seq int64
 		for {
 			line, err := acp.ReadLine(reader, MaxFrame/2)
 			if len(line) > 0 {
 				if !json.Valid(line) {
 					log.Warn("harness wrote something that is not JSON on stdout", "bytes", len(line))
 				} else {
-					seq++
 					trace("<", line)
-					if werr := write(Frame{Seq: seq, Payload: line}); werr != nil {
+					if werr := numbered(Frame{Payload: line}); werr != nil {
 						out <- werr
 						return
 					}

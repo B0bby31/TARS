@@ -106,6 +106,9 @@ type Runtime interface {
 // Config tunes an Engine. Zero values take the defaults.
 type Config struct {
 	Capabilities Capabilities
+	// Workspaces are the repositories sessions can work on. Setting it
+	// turns the workspaces capability on.
+	Workspaces *Workspaces
 	// MaxActiveSessions caps sessions holding compute; 0 means no cap.
 	MaxActiveSessions int
 	// MaxQueuedSessions caps the admission queue; 0 means no cap.
@@ -196,7 +199,11 @@ func (e *Engine) Store() store.Store { return e.store }
 func (e *Engine) Profiles() Profiles { return e.profiles }
 
 // Capabilities returns the feature flags.
-func (e *Engine) Capabilities() Capabilities { return e.cfg.Capabilities }
+func (e *Engine) Capabilities() Capabilities {
+	caps := e.cfg.Capabilities
+	caps.Workspaces = e.cfg.Workspaces != nil
+	return caps
+}
 
 func (e *Engine) now() time.Time { return e.cfg.Now().UTC() }
 

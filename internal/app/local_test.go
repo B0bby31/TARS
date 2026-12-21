@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +12,12 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/fakeharness"
 	"github.com/b0bby31/tars/internal/relay"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/internal/stream"
+	"github.com/b0bby31/tars/pkg/api"
 	"github.com/b0bby31/tars/test/conformance"
 )
 
@@ -22,6 +26,7 @@ import (
 const (
 	roleRelay   = "tars-test-relay"
 	roleHarness = "tars-test-harness"
+	roleResult  = "tars-test-result-tool"
 )
 
 func TestMain(m *testing.M) {
@@ -30,6 +35,12 @@ func TestMain(m *testing.M) {
 		case roleRelay:
 			if err := relay.Main(os.Args[2:]); err != nil {
 				fmt.Fprintln(os.Stderr, "relay:", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		case roleResult:
+			if err := resulttool.Main(context.Background()); err != nil {
+				fmt.Fprintln(os.Stderr, "result tool:", err)
 				os.Exit(1)
 			}
 			os.Exit(0)
@@ -56,10 +67,23 @@ func startLocal(t *testing.T) (*app.App, *httptest.Server) {
 		t.Fatal(err)
 	}
 	internal := httptest.NewUnstartedServer(nil)
+	// The development profiles, and one that requires a structured result.
+	profiles := app.DevProfiles()
+	structured := profiles[0]
+	structured.Name = "structured"
+	structured.OutputSchema = map[string]any{
+		"type": "object", "required": []any{"passed"}, "additionalProperties": false,
+		"properties": map[string]any{"passed": map[string]any{"type": "boolean"}, "notes": map[string]any{"type": "string"}},
+	}
 	a := app.New(app.Config{
 		Token: token, Engine: fast(), Stream: stream.Options{Keepalive: 100 * time.Millisecond},
+		Profiles: append(profiles, structured),
+		Workspaces: &engine.Workspaces{Default: "", Items: []api.Workspace{
+			{WorkspaceID: "ws_b", Name: "acme/zeta", Kind: api.WorkspaceKindGitRemote, Location: "https://example.com/acme/zeta.git", DefaultRef: "main"},
+			{WorkspaceID: "ws_a", Name: "acme/alpha", Kind: api.WorkspaceKindGitRemote, Location: "https://example.com/acme/alpha.git", DefaultRef: "main"},
+		}},
 		Local: &app.LocalAgents{
-			Runner: []string{self, roleRelay}, Harness: []string{self, roleHarness},
+			Runner: []string{self, roleRelay}, Harness: []string{self, roleHarness}, ResultTool: []string{self, roleResult},
 			AttachURL: "ws://" + internal.Listener.Addr().String() + relay.AttachPath, Root: t.TempDir(),
 		},
 	})
@@ -131,5 +155,49 @@ func TestAttachNeedsItsCredential(t *testing.T) {
 	a.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("the public API answered %d for the attach path", rec.Code)
+	}
+}
+
+// TestStructuredResult: a profile with an outputSchema gets its result
+// through the result tool; a result that does not match is refused and can
+// be corrected; a run that hands none in fails.
+func TestStructuredResult(t *testing.T) {
+	_, srv := startLocal(t)
+	r := &replica{srv: srv}
+	run := func(thread string, steps ...fakeharness.Step) []frame {
+		body := prompt(thread, "r1", "m1", steps...)
+		body["forwardedProps"] = map[string]any{"session": map[string]any{"profile": "structured"}}
+		res := r.call(t, http.MethodPost, "/v1/sessions", body, "Accept", "text/event-stream")
+		defer res.Body.Close()
+		fs, _ := frames(t, res, nil)
+		return fs
+	}
+
+	fs := run("s-result",
+		fakeharness.Step{Result: json.RawMessage(`{"passed":"yes"}`)}, // refused: wrong type
+		fakeharness.Step{Result: json.RawMessage(`{"passed":true,"notes":"all good"}`)},
+		fakeharness.Step{Say: "done"})
+	last := fs[len(fs)-1]
+	result, _ := json.Marshal(last.data["result"])
+	if last.typ != "RUN_FINISHED" || string(result) != `{"notes":"all good","passed":true}` {
+		t.Fatalf("the run ended with %v", last.data)
+	}
+	var outputs []string
+	for _, f := range fs {
+		if f.typ == "TOOL_CALL_RESULT" {
+			outputs = append(outputs, f.data["content"].(string))
+		}
+	}
+	if len(outputs) != 2 || !strings.Contains(outputs[0], "does not match") || outputs[1] != "The result was recorded." {
+		t.Fatalf("the agent was told %q", outputs)
+	}
+	got, _ := json.Marshal(r.get(t, "/v1/sessions/s-result/runs/r1")["result"])
+	if string(got) != `{"notes":"all good","passed":true}` {
+		t.Fatalf("Run.result = %s", got)
+	}
+
+	fs = run("s-no-result", fakeharness.Step{Say: "I forgot"})
+	if last := fs[len(fs)-1]; last.typ != "RUN_ERROR" || last.data["code"] != "AGENT_ERROR" {
+		t.Fatalf("a run without its result ended with %v", last.data)
 	}
 }

@@ -7,7 +7,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/santhosh-tekuri/jsonschema/v6"
+
 	"github.com/b0bby31/tars/internal/bridge"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
@@ -36,6 +39,9 @@ type worker struct {
 	buf      []agui.Event
 	usage    []agui.TokenUsage
 	result   json.RawMessage
+	// schema is the profile's outputSchema, compiled; nil when it has none.
+	schema     *jsonschema.Schema
+	schemaRead bool
 
 	flushAt  time.Time // when buffered events are written
 	deadline time.Time // when the run times out
@@ -196,6 +202,13 @@ func (w *worker) sync() bool {
 				if err := json.Unmarshal(run.Input, &input); err != nil {
 					return err
 				}
+				if !w.schemaRead {
+					// The snapshot never changes, so it is read once.
+					if w.schema, err = outputSchema(t.s.ProfileSnapshot); err != nil {
+						return err
+					}
+					w.schemaRead = true
+				}
 				start = &Turn{RunID: run.ID, Messages: input.Messages, Input: input}
 				w.deadline = *run.DeadlineAt
 			}
@@ -257,7 +270,12 @@ func (w *worker) handle(sig Signal) bool {
 		w.usage = sig.Usage
 	}
 	if sig.Result != nil {
-		w.result = sig.Result
+		// The result tool has validated it; this is the check that counts.
+		if err := w.checkResult(sig.Result); err != nil {
+			w.e.log.Warn("structured result refused", "session", w.id, "run", w.runID, "error", err)
+		} else {
+			w.result = sig.Result
+		}
 	}
 	if sig.End != nil {
 		switch {
@@ -269,6 +287,9 @@ func (w *worker) handle(sig Signal) bool {
 			return w.end(failed(code, sig.End.Err.Message), false)
 		case sig.End.Cancelled:
 			return w.end(cancelled(), false)
+		}
+		if w.schema != nil && w.result == nil {
+			return w.end(failed(RunErrorAgent, "The agent ended its turn without handing in the structured result its profile requires."), false)
 		}
 		return w.end(ending{status: api.RunStatusSucceeded, outcome: "success", result: w.result}, false)
 	}
@@ -381,4 +402,31 @@ func (w *worker) tick() bool {
 		return w.flush()
 	}
 	return true
+}
+
+// outputSchema compiles the outputSchema of a session's profile snapshot.
+func outputSchema(snapshot json.RawMessage) (*jsonschema.Schema, error) {
+	var profile struct {
+		OutputSchema json.RawMessage `json:"outputSchema"`
+	}
+	if len(snapshot) == 0 {
+		return nil, nil
+	}
+	if err := json.Unmarshal(snapshot, &profile); err != nil {
+		return nil, err
+	}
+	if len(profile.OutputSchema) == 0 || string(profile.OutputSchema) == "null" {
+		return nil, nil
+	}
+	return resulttool.Compile(profile.OutputSchema)
+}
+
+func (w *worker) checkResult(result json.RawMessage) error {
+	if !json.Valid(result) {
+		return errors.New("the result is not JSON")
+	}
+	if w.schema == nil {
+		return nil
+	}
+	return resulttool.Validate(w.schema, result)
 }

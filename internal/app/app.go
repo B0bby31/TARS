@@ -31,6 +31,9 @@ type Config struct {
 	// Profiles are the agent profiles; nil means DevProfiles.
 	Profiles engine.Profiles
 	Engine   engine.Config
+	// Workspaces are the repositories sessions can work on; nil turns the
+	// capability off.
+	Workspaces *engine.Workspaces
 	// Local, when set, runs agents as local processes.
 	Local  *LocalAgents
 	Stream stream.Options
@@ -85,6 +88,9 @@ type LocalAgents struct {
 	Runner []string
 	// Harness is the ACP harness command.
 	Harness []string
+	// ResultTool is the result tool command, such as
+	// ["tars-brain-runner", "result-tool"].
+	ResultTool []string
 	// AttachURL is where the relays reach App.Internal, as ws://host:port
 	// followed by relay.AttachPath.
 	AttachURL string
@@ -105,6 +111,9 @@ func New(cfg Config) *App {
 	if profiles == nil {
 		profiles = DevProfiles()
 	}
+	if cfg.Workspaces != nil {
+		cfg.Engine.Workspaces = cfg.Workspaces
+	}
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}
@@ -113,7 +122,7 @@ func New(cfg Config) *App {
 	var rt engine.Runtime
 	if l := cfg.Local; l != nil {
 		a.local = &local.Runtime{
-			Runner: l.Runner, Harness: l.Harness, AttachURL: l.AttachURL, Root: l.Root, Env: l.Env,
+			Runner: l.Runner, Harness: l.Harness, ResultTool: l.ResultTool, AttachURL: l.AttachURL, Root: l.Root, Env: l.Env,
 			Version: Version, Logger: cfg.Logger,
 		}
 		rt = a.local

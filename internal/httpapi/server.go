@@ -74,7 +74,7 @@ func (s *Server) Handler() http.Handler {
 
 	route("GET /v1/capabilities", s.getCapabilities)
 	route("GET /v1/profiles", s.listProfiles)
-	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", unbuilt))
+	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", s.listWorkspaces))
 	route("GET /v1/interrupts", gated(caps.Interrupts, "interrupts", unbuilt))
 	route("GET /v1/events", s.fleetEvents)
 
