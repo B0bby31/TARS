@@ -14,6 +14,12 @@ import (
 // acts in its place.
 const backstopMargin = 5 * time.Second
 
+// pickupTimeout is how long a run accepted by a session with an agent may
+// wait to be started. It allows for an agent still stopping its last turn.
+func (e *Engine) pickupTimeout() time.Duration {
+	return e.cfg.CancelGrace + e.cfg.StopTimeout + backstopMargin
+}
+
 func seconds(n int64) time.Duration { return time.Duration(n) * time.Second }
 
 // touch marks the session as changed, so it is saved with the transaction.
@@ -81,6 +87,9 @@ func (e *Engine) nextDeadline(s *store.Session, active *store.Run) *time.Time {
 		if s.StartingAt != nil {
 			consider(s.StartingAt.Add(e.cfg.StartupTimeout))
 		}
+	}
+	if active != nil && active.Status == api.RunStatusQueued && s.Status == api.SessionStatusRunning {
+		consider(active.CreatedAt.Add(e.pickupTimeout()))
 	}
 	if active != nil && active.Status == api.RunStatusRunning {
 		if active.DeadlineAt != nil {

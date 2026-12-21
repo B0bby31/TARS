@@ -28,7 +28,9 @@ type Store struct {
 	mu          sync.Mutex
 	sessions    map[string]*sessionData
 	fleet       []store.FleetEvent
+	fleetAt     []time.Time // when each fleet event was written
 	fleetHead   int64
+	fleetPruned int64
 	idempotency map[string]store.IdempotencyRecord
 
 	admission sync.Mutex
@@ -325,6 +327,7 @@ func (st *Store) commit(t *tx) []string {
 	for _, f := range t.fleet {
 		st.fleetHead++
 		st.fleet = append(st.fleet, store.FleetEvent{Seq: st.fleetHead, Type: f.typ, SessionID: t.id, Payload: f.build(st.fleetHead)})
+		st.fleetAt = append(st.fleetAt, time.Now())
 	}
 	if len(t.fleet) > 0 {
 		topics = append(topics, store.TopicFleet)
@@ -570,13 +573,47 @@ func (st *Store) ReadFleetEvents(_ context.Context, afterSeq int64, limit int) (
 func (st *Store) FleetWatermark(context.Context) (int64, int64, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	pruned := int64(0)
-	if len(st.fleet) > 0 {
-		pruned = st.fleet[0].Seq - 1
-	} else {
-		pruned = st.fleetHead
+	return st.fleetHead, st.fleetPruned, nil
+}
+
+// Prune implements store.Store.
+func (st *Store) Prune(_ context.Context, r store.Retention) (store.Pruned, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var out store.Pruned
+	closedBefore := func(s *store.Session, age time.Duration) bool {
+		return age > 0 && s.ClosedAt != nil && s.ClosedAt.Before(r.Now.Add(-age))
 	}
-	return st.fleetHead, pruned, nil
+	for id, d := range st.sessions {
+		if closedBefore(d.session, r.Sessions) {
+			delete(st.sessions, id)
+			out.Sessions++
+			continue
+		}
+		if closedBefore(d.session, r.Events) && len(d.events) > 0 {
+			out.Events += int64(len(d.events))
+			d.session.PrunedThroughSeq = d.session.NextSeq - 1
+			d.events = nil
+		}
+	}
+	if r.Fleet > 0 {
+		cut := 0
+		for cut < len(st.fleet) && st.fleetAt[cut].Before(r.Now.Add(-r.Fleet)) {
+			cut++
+		}
+		if cut > 0 {
+			st.fleetPruned = st.fleet[cut-1].Seq
+			st.fleet, st.fleetAt = st.fleet[cut:], st.fleetAt[cut:]
+			out.FleetEvents = int64(cut)
+		}
+	}
+	for key, rec := range st.idempotency {
+		if !rec.ExpiresAt.After(r.Now) {
+			delete(st.idempotency, key)
+			out.IdempotencyKeys++
+		}
+	}
+	return out, nil
 }
 
 // Subscribe implements store.Store.

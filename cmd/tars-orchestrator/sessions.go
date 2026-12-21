@@ -13,6 +13,7 @@ import (
 
 	"github.com/b0bby31/tars/internal/app"
 	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/store/postgres"
 )
 
 // runSessions serves the session API of the rebuild. Until the cutover it is
@@ -34,10 +35,32 @@ func runSessions() int {
 		return max(n, 0)
 	}
 
-	a := app.New(app.Config{Token: token, Logger: logger, Engine: engine.Config{
+	days := func(name string, def int) time.Duration {
+		if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n >= 0 {
+			return time.Duration(n) * 24 * time.Hour
+		}
+		return time.Duration(def) * 24 * time.Hour
+	}
+	cfg := app.Config{Token: token, Logger: logger, Engine: engine.Config{
 		MaxActiveSessions: limit("TARS_MAX_ACTIVE_SESSIONS"),
 		MaxQueuedSessions: limit("TARS_MAX_QUEUED_SESSIONS"),
-	}})
+		NoAdmission:       os.Getenv("TARS_ADMISSION") == "off",
+		EventRetention:    days("TARS_EVENT_RETENTION_DAYS", 30),
+		SessionRetention:  days("TARS_SESSION_RETENTION_DAYS", 90),
+		FleetRetention:    6 * time.Hour,
+	}}
+	storeName := "memory"
+	if url := os.Getenv("DATABASE_URL"); url != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		st, err := postgres.Open(ctx, url, postgres.Options{Logger: logger})
+		cancel()
+		if err != nil {
+			logger.Error("open the PostgreSQL store", "error", err)
+			return 1
+		}
+		cfg.Store, storeName = st, "postgres"
+	}
+	a := app.New(cfg)
 	a.Start()
 	defer a.Close()
 
@@ -46,7 +69,7 @@ func runSessions() int {
 	srv := &http.Server{Addr: addr, Handler: a.Handler, ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() {
-		logger.Info("tars-orchestrator serving the session API", "addr", addr, "store", "memory", "agent", "scripted")
+		logger.Info("tars-orchestrator serving the session API", "addr", addr, "store", storeName, "agent", "scripted")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			failed <- err
 		}
