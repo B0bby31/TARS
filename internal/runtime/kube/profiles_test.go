@@ -1,0 +1,103 @@
+package kube
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+
+	"github.com/b0bby31/tars/pkg/api"
+)
+
+func object(apiVersion, kind, namespace, name string, spec map[string]any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": apiVersion, "kind": kind,
+		"metadata": map[string]any{"name": name, "namespace": namespace},
+		"spec":     spec,
+	}}
+}
+
+func TestProfiles(t *testing.T) {
+	profile := func(name string, spec map[string]any) *unstructured.Unstructured {
+		if spec["brain"] == nil {
+			spec["brain"] = map[string]any{"harness": "claude", "image": "brain:1"}
+		}
+		if spec["hands"] == nil {
+			spec["hands"] = map[string]any{"provider": "agent-sandbox"}
+		}
+		return object("tars.io/v1alpha1", "AgentProfile", "agent-orchestrator", name, spec)
+	}
+	pool := func(namespace, name string) *unstructured.Unstructured {
+		return object("extensions.agents.x-k8s.io/v1beta1", "SandboxWarmPool", namespace, name, map[string]any{})
+	}
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{profileGVR: "AgentProfileList", poolGVR: "SandboxWarmPoolList", claimGVR: "SandboxClaimList"},
+		profile("worker", map[string]any{
+			"description":  "Writes code.",
+			"sandbox":      map[string]any{"warmPool": "tars-worker"},
+			"limits":       map[string]any{"maxRunTimeoutSeconds": int64(7200), "defaultIdleTtlSeconds": int64(60)},
+			"outputSchema": map[string]any{"type": "object"},
+		}),
+		profile("meta", map[string]any{
+			"sandbox":       map[string]any{"warmPool": "tars-meta"},
+			"hands":         map[string]any{"provider": "none"},
+			"orchestration": map[string]any{"allowSpawn": true, "maxChildren": int64(3), "allowedChildProfiles": []any{"worker"}},
+		}),
+		profile("legacy", map[string]any{"hands": map[string]any{"provider": "agent-sandbox", "warmpool": "old-pool"}}),
+		profile("poolless", map[string]any{"sandbox": map[string]any{"warmPool": "missing"}}),
+		profile("bad-limits", map[string]any{
+			"sandbox": map[string]any{"warmPool": "tars-worker"},
+			"limits":  map[string]any{"defaultRunTimeoutSeconds": int64(9000)},
+		}),
+		object("tars.io/v1alpha1", "AgentProfile", "elsewhere", "foreign", map[string]any{}),
+		pool("agent-sandboxes", "tars-worker"), pool("agent-sandboxes", "tars-meta"),
+		pool("agent-orchestrator", "missing"), // a pool in the wrong namespace does not count
+	)
+	p := NewProfiles(client, "agent-orchestrator", "agent-sandboxes", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := p.Start(ctx, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	var names []string
+	for _, profile := range p.List() {
+		names = append(names, profile.Name)
+	}
+	if strings.Join(names, ",") != "bad-limits,legacy,meta,poolless,worker" {
+		t.Fatalf("List = %v", names)
+	}
+	if _, ok := p.Get("foreign"); ok {
+		t.Fatal("a profile of another namespace was found")
+	}
+
+	worker, _ := p.Get("worker")
+	wantLimits := api.ProfileLimits{DefaultRunTimeoutSeconds: 900, MaxRunTimeoutSeconds: 7200, DefaultIdleTTLSeconds: 60, MaxIdleTTLSeconds: 1800, MaxLifetimeSeconds: 14400}
+	if !worker.Runnable || worker.Limits != wantLimits || worker.OutputSchema["type"] != "object" ||
+		worker.Capabilities.Identity.Type != "claude" || worker.Description != "Writes code." {
+		t.Fatalf("worker = %+v", worker)
+	}
+	if sb, _ := p.Sandbox("worker"); sb != (Sandbox{WarmPool: "tars-worker", Hands: true}) || !p.UsesWorkspace("worker") {
+		t.Fatalf("worker sandbox = %+v", sb)
+	}
+	meta, _ := p.Get("meta")
+	if !meta.Runnable || !meta.Orchestration.AllowSpawn || meta.Orchestration.MaxChildren != 3 ||
+		len(meta.Orchestration.AllowedChildProfiles) != 1 || len(meta.Warnings) != 1 || p.UsesWorkspace("meta") {
+		t.Fatalf("meta = %+v", meta)
+	}
+	for name, problem := range map[string]string{
+		"legacy":     "spec.sandbox.warmPool is not set",
+		"poolless":   `warm pool "missing" does not exist`,
+		"bad-limits": "defaultRunTimeoutSeconds is above",
+	} {
+		got, _ := p.Get(name)
+		if got.Runnable || len(got.Problems) != 1 || !strings.Contains(got.Problems[0], problem) {
+			t.Errorf("%s: runnable=%v problems=%v", name, got.Runnable, got.Problems)
+		}
+	}
+}

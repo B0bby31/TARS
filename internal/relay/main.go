@@ -55,6 +55,9 @@ func Main(args []string) error {
 		ResultSocket: os.Getenv(resulttool.EnvSocket),
 		Logger:       slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 	}
+	if url := os.Getenv("TARS_HANDS_PREPARE_URL"); url != "" {
+		r.Prepare = PrepareWith(url)
+	}
 	if path := os.Getenv("TARS_RELAY_TRACE"); path != "" {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {

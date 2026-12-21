@@ -3,6 +3,7 @@
 package app
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/b0bby31/tars/internal/httpapi"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/runtime/inprocess"
+	"github.com/b0bby31/tars/internal/runtime/kube"
 	"github.com/b0bby31/tars/internal/runtime/local"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/internal/store/memory"
@@ -35,7 +37,10 @@ type Config struct {
 	// capability off.
 	Workspaces *engine.Workspaces
 	// Local, when set, runs agents as local processes.
-	Local  *LocalAgents
+	Local *LocalAgents
+	// Kube, when set, runs agents in Kubernetes session sandboxes. Its
+	// Sessions field is filled in here.
+	Kube   *kube.Runtime
 	Stream stream.Options
 	Logger *slog.Logger
 }
@@ -119,6 +124,10 @@ func New(cfg Config) *App {
 	}
 	a := &App{store: st}
 	internal := http.NewServeMux()
+	// Probes go to the internal port: the API's port answers only the API.
+	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }
+	internal.HandleFunc("GET /healthz", ok)
+	internal.HandleFunc("GET /readyz", ok)
 	var rt engine.Runtime
 	if l := cfg.Local; l != nil {
 		a.local = &local.Runtime{
@@ -126,22 +135,48 @@ func New(cfg Config) *App {
 			Version: Version, Logger: cfg.Logger,
 		}
 		rt = a.local
+	} else if cfg.Kube != nil {
+		rt = cfg.Kube
 	} else {
 		a.Runtime = &inprocess.Runtime{}
 		rt = a.Runtime
 	}
 	a.Engine = engine.New(st, profiles, rt, cfg.Engine)
-	if a.local != nil {
-		a.local.Failed = a.Engine.StartupFailed
+	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
+	serveAttach := func(backend attach.Backend) {
 		internal.Handle("GET "+relay.AttachPath, &attach.Server{
-			Backend: a.local, Attach: a.Engine.Attach, Failed: a.Engine.StartupFailed, Logger: cfg.Logger,
+			Backend: backend, Attach: a.Engine.Attach, Failed: a.Engine.StartupFailed, Logger: cfg.Logger,
 		})
-	} else {
+	}
+	switch {
+	case a.local != nil:
+		a.local.Failed = a.Engine.StartupFailed
+		serveAttach(a.local)
+	case cfg.Kube != nil:
+		k := cfg.Kube
+		k.Sessions = sessions{engine: a.Engine, store: st}
+		serveAttach(k)
+		internal.HandleFunc("POST "+kube.WorkspaceTokenPath, k.WorkspaceToken)
+		api.Logs = k.Logs
+	default:
 		a.Runtime.Attach = a.Engine.Attach
 	}
-	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
 	a.Handler, a.Internal = api.Handler(), internal
 	return a
+}
+
+// sessions is what the Kubernetes runtime sees of the engine.
+type sessions struct {
+	engine *engine.Engine
+	store  store.Store
+}
+
+func (s sessions) GetSession(ctx context.Context, id string) (*store.Session, error) {
+	return s.store.GetSession(ctx, id)
+}
+
+func (s sessions) Annotate(ctx context.Context, id string, runtime map[string]any) error {
+	return s.engine.Annotate(ctx, id, runtime)
 }
 
 // Start runs the engine's loops.

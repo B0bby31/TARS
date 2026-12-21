@@ -133,12 +133,20 @@ func NewMCPServer(cfg Config, tools *Tools) *mcp.Server {
 
 // NewHTTPHandler builds the HTTP mux serving /healthz and the stateless Streamable HTTP MCP endpoint.
 func NewHTTPHandler(cfg Config, tools *Tools) http.Handler {
+	return NewHTTPHandlerWith(cfg, tools, nil)
+}
+
+// NewHTTPHandlerWith also serves the prepare endpoint when prepare is set.
+func NewHTTPHandlerWith(cfg Config, tools *Tools, prepare http.Handler) http.Handler {
 	server := NewMCPServer(cfg, tools)
 	mcpHandler := mcpserver.NewStatelessHandler(server)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", mcpserver.HealthzHandler)
 	mux.Handle(cfg.MCPPath, mcpHandler)
+	if prepare != nil {
+		mux.Handle("POST "+PreparePath, prepare)
+	}
 	return mux
 }
 

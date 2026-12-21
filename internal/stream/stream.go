@@ -3,9 +3,11 @@
 package stream
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -229,6 +231,48 @@ func ServeIdle(ctx context.Context, w http.ResponseWriter, opts Options) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-keepalive.C:
+			if out.keepalive() != nil {
+				return
+			}
+		}
+	}
+}
+
+// ServeLines sends each line of src as an SSE "log" event until src ends
+// or ctx is done, with keepalives while it is quiet, then holds the stream
+// open: a log that has ended is not an error to a client that follows it.
+func ServeLines(ctx context.Context, w http.ResponseWriter, src io.Reader, opts Options) {
+	opts = opts.withDefaults()
+	out := open(w, opts.WriteTimeout)
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		scan := bufio.NewScanner(src)
+		scan.Buffer(make([]byte, 64<<10), 1<<20)
+		for scan.Scan() {
+			select {
+			case lines <- scan.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	keepalive := time.NewTicker(opts.Keepalive)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case line, ok := <-lines:
+			if !ok {
+				lines = nil // ended: only keepalives from here
+				continue
+			}
+			data, _ := json.Marshal(line)
+			if out.write(fmt.Sprintf("event: log\ndata: %s\n\n", data)) != nil || out.rc.Flush() != nil {
+				return
+			}
 		case <-keepalive.C:
 			if out.keepalive() != nil {
 				return

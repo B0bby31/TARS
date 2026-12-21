@@ -17,7 +17,11 @@ import (
 	"github.com/b0bby31/tars/internal/app"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/relay"
+	"github.com/b0bby31/tars/internal/runtime/kube"
 	"github.com/b0bby31/tars/internal/store/postgres"
+	"github.com/b0bby31/tars/pkg/api"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 )
 
 // runSessions serves the session API of the rebuild. Until the cutover it is
@@ -68,6 +72,7 @@ func runSessions() int {
 	// harness, run as local processes with no isolation. Without one, agents
 	// are scripted fakes inside this process.
 	agent, internalAddr := "scripted", ""
+	var workspaceSecrets map[string]string
 	if harness := strings.Fields(os.Getenv("TARS_HARNESS_COMMAND")); len(harness) > 0 {
 		runner := strings.Fields(os.Getenv("TARS_RUNNER_COMMAND"))
 		if len(runner) == 0 {
@@ -95,12 +100,42 @@ func runSessions() int {
 		}
 		agent = harness[0]
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if path := os.Getenv("TARS_WORKSPACES_FILE"); path != "" {
+		workspaces, secrets, err := app.LoadWorkspaces(path)
+		if err != nil {
+			logger.Error("read the workspaces file", "error", err)
+			return 1
+		}
+		cfg.Workspaces, workspaceSecrets = workspaces, secrets
+	}
+	// TARS_RUNTIME=kubernetes runs every session in a sandbox of its own,
+	// claimed from its profile's warm pool.
+	if os.Getenv("TARS_RUNTIME") == "kubernetes" {
+		if cfg.Local != nil {
+			logger.Error("TARS_RUNTIME=kubernetes and TARS_HARNESS_COMMAND exclude each other")
+			return 1
+		}
+		k, profiles, err := kubeRuntime(ctx, logger, workspaceSecrets)
+		if err != nil {
+			logger.Error("set up the Kubernetes runtime", "error", err)
+			return 1
+		}
+		cfg.Kube, cfg.Profiles, agent = k, profiles, "kubernetes"
+		if cfg.Workspaces != nil {
+			cfg.Workspaces.Unused = func(p api.Profile) bool { return !profiles.UsesWorkspace(p.Name) }
+		}
+		if internalAddr = os.Getenv("TARS_INTERNAL_ADDR"); internalAddr == "" {
+			internalAddr = ":8081"
+		}
+	}
 	a := app.New(cfg)
 	a.Start()
 	defer a.Close()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if cfg.Kube != nil {
+		go cfg.Kube.Run(ctx, time.Minute)
+	}
 	srv := &http.Server{Addr: addr, Handler: a.Handler, ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 2)
 	if internalAddr != "" {
@@ -132,4 +167,37 @@ func runSessions() int {
 		_ = srv.Close()
 	}
 	return 0
+}
+
+// kubeRuntime builds the Kubernetes runtime and the profile source it and
+// the engine share.
+func kubeRuntime(ctx context.Context, logger *slog.Logger, workspaceSecrets map[string]string) (*kube.Runtime, *kube.Profiles, error) {
+	env := func(name, def string) string {
+		if v := os.Getenv(name); v != "" {
+			return v
+		}
+		return def
+	}
+	restConfig, err := loadKubeConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	dyn, err := dynamic.NewForConfig(restConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	own := env("ORCHESTRATOR_NAMESPACE", "agent-orchestrator")
+	sandboxes := env("SANDBOX_NAMESPACE", "agent-sandboxes")
+	profiles := kube.NewProfiles(dyn, own, sandboxes, 10*time.Minute)
+	if err := profiles.Start(ctx, time.Minute); err != nil {
+		return nil, nil, err
+	}
+	return &kube.Runtime{
+		Client: client, Dynamic: dyn, Namespace: sandboxes, Sandboxes: profiles.Sandbox,
+		WorkspaceSecrets: workspaceSecrets, SecretNamespace: own, Version: app.Version, Logger: logger,
+	}, profiles, nil
 }

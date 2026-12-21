@@ -4,6 +4,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -36,7 +37,10 @@ type Server struct {
 	Backend string
 	Version string
 	Stream  stream.Options
-	Logger  *slog.Logger
+	// Logs, when set, reads a session's sandbox logs; tail limits them to
+	// the last lines and follow keeps reading.
+	Logs   func(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error)
+	Logger *slog.Logger
 }
 
 func (s *Server) store() store.Store { return s.Engine.Store() }

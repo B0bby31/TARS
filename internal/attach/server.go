@@ -20,15 +20,22 @@ import (
 	"github.com/b0bby31/tars/internal/relay"
 )
 
-// Backend knows which session a relay belongs to and what its harness is to
-// be told.
+// Backend knows who a relay is, which session it belongs to and what its
+// harness is to be told.
 type Backend interface {
-	// Authenticate derives the session from the relay's credential. The
-	// relay does not get to say which session it is.
-	Authenticate(r *http.Request) (sessionID string, err error)
+	// Authenticate says who the relay is, from its credential. The relay
+	// does not get to say which session it is.
+	Authenticate(r *http.Request) (Identity, error)
+	// Session returns the session the relay's sandbox belongs to. A relay
+	// in a warm sandbox belongs to none yet: Session waits until it does,
+	// or until ctx is done.
+	Session(ctx context.Context, who Identity) (sessionID string, err error)
 	// Setup describes the session's workspace and harness session.
 	Setup(ctx context.Context, sessionID string) (Setup, error)
 }
+
+// Identity names an authenticated relay; its meaning is the Backend's.
+type Identity string
 
 // Setup is what a newly attached relay and its harness are told.
 type Setup struct {
@@ -61,8 +68,9 @@ func (s *Server) log() *slog.Logger {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	sessionID, err := s.Backend.Authenticate(r)
+	who, err := s.Backend.Authenticate(r)
 	if err != nil {
+		s.log().Warn("relay attach refused", "error", err)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -71,10 +79,62 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return // Upgrade has answered
 	}
 	// The connection outlives this request.
-	go s.serve(sessionID, ws)
+	go s.serve(who, ws)
 }
 
-func (s *Server) serve(sessionID string, ws *websocket.Conn) {
+func (s *Server) serve(who Identity, ws *websocket.Conn) {
+	t := newTransport(ws)
+	refuse := func(err error) {
+		s.log().Warn("relay attach failed", "relay", string(who), "error", err)
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, truncate(err.Error(), 100)), time.Now().Add(time.Second))
+		_ = ws.Close()
+	}
+	// The relay says where it is; a fresh one is at zero. Resuming a relay
+	// that has already run is not supported yet, so anything else is refused.
+	hello, err := t.read()
+	if err != nil {
+		refuse(fmt.Errorf("read attach frame: %w", err))
+		return
+	}
+	if hello.LastAckedSeq == nil || *hello.LastAckedSeq != 0 {
+		refuse(errors.New("the relay did not open with lastAckedSeq 0"))
+		return
+	}
+	zero := int64(0)
+	if err := t.write(relay.Frame{LastAckedSeq: &zero}); err != nil {
+		refuse(err)
+		return
+	}
+
+	// A warm sandbox waits here, for as long as it stays connected. Nothing
+	// is read meanwhile, so pings are what notice a relay that went away.
+	waiting, stopWaiting := context.WithCancel(context.Background())
+	go func() {
+		tick := time.NewTicker(relay.PingEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-waiting.Done():
+				return
+			case <-tick.C:
+				if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(relay.WriteWait)); err != nil {
+					stopWaiting()
+					return
+				}
+			}
+		}
+	}()
+	sessionID, err := s.Backend.Session(waiting, who)
+	gone := waiting.Err() != nil
+	stopWaiting()
+	if err != nil {
+		if gone {
+			err = errors.New("the relay went away before its sandbox was claimed")
+		}
+		refuse(err)
+		return
+	}
+
 	timeout := s.SetupTimeout
 	if timeout <= 0 {
 		timeout = 2 * time.Minute
@@ -82,38 +142,21 @@ func (s *Server) serve(sessionID string, ws *websocket.Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	fail := func(err error) {
-		s.log().Warn("relay attach failed", "session", sessionID, "error", err)
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, truncate(err.Error(), 100)), time.Now().Add(time.Second))
-		_ = ws.Close()
+		refuse(err)
 		if s.Failed != nil {
 			s.Failed(sessionID, err)
 		}
 	}
-	t := newTransport(ws)
 	setup, err := s.Backend.Setup(ctx, sessionID)
 	if err != nil {
 		fail(err)
 		return
 	}
-	// The relay says where it is; a fresh one is at zero. Resuming a relay
-	// that has already run is not supported yet, so anything else is refused.
-	hello, err := t.read()
-	if err != nil {
-		fail(fmt.Errorf("read attach frame: %w", err))
-		return
-	}
-	if hello.LastAckedSeq == nil || *hello.LastAckedSeq != 0 {
-		fail(errors.New("the relay did not open with lastAckedSeq 0"))
-		return
-	}
-	zero := int64(0)
-	if err := t.write(relay.Frame{LastAckedSeq: &zero}); err == nil {
-		err = t.write(relay.Frame{Start: &setup.Start})
-	}
-	if err != nil {
+	if err := t.write(relay.Frame{Start: &setup.Start}); err != nil {
 		fail(err)
 		return
 	}
+	t.alive()
 	go t.keepalive()
 	link, err := acplink.Open(ctx, t, setup.ACP)
 	if err != nil {
@@ -153,11 +196,13 @@ type transport struct {
 func newTransport(ws *websocket.Conn) *transport {
 	ws.SetReadLimit(relay.MaxFrame)
 	t := &transport{ws: ws, done: make(chan struct{})}
-	alive := func() { _ = ws.SetReadDeadline(time.Now().Add(relay.DeadAfter)) }
-	alive()
-	ws.SetPongHandler(func(string) error { alive(); return nil })
+	t.alive()
+	ws.SetPongHandler(func(string) error { t.alive(); return nil })
 	return t
 }
+
+// alive pushes back the moment the relay is taken for dead.
+func (t *transport) alive() { _ = t.ws.SetReadDeadline(time.Now().Add(relay.DeadAfter)) }
 
 func (t *transport) write(f relay.Frame) error {
 	raw, err := json.Marshal(f)
