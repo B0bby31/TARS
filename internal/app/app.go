@@ -6,7 +6,9 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/b0bby31/tars/internal/acp"
 	"github.com/b0bby31/tars/internal/artifacts"
@@ -22,6 +24,8 @@ import (
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/internal/store/memory"
 	"github.com/b0bby31/tars/internal/stream"
+	"github.com/b0bby31/tars/internal/streamproxy"
+	"github.com/b0bby31/tars/internal/viewtoken"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
 )
@@ -52,12 +56,58 @@ type Config struct {
 	// and without either nothing can publish.
 	Blobs          blob.Store
 	ArtifactCaller func(ctx context.Context, r *http.Request) (string, error)
+	// Views turns live views on: nil, no session has any.
+	Views *Views
 	// ControlURL is where agents reach this deployment's control plane:
 	// the API's address followed by controlmcp.Path. Empty, sessions get
 	// no control plane and cannot spawn. SetControlURL changes it.
 	ControlURL string
 	Stream     stream.Options
 	Logger     *slog.Logger
+}
+
+// Views is what live views need: a key to sign viewer tokens with and the
+// address of the stream proxy that honours them.
+type Views struct {
+	Signer *viewtoken.Signer
+	// StreamURL is the stream proxy as clients reach it, such as
+	// wss://stream.example.com. It is never this orchestrator.
+	StreamURL string
+	// TTL is how long a viewer token lasts; 0 means five minutes. It
+	// bounds when a connection may start, not how long it lasts.
+	TTL time.Duration
+	// Kinds are the kinds of view served; nil means all that exist.
+	Kinds []string
+	// Sandbox names the sandbox a session runs in; nil reads the name the
+	// Kubernetes runtime recorded.
+	Sandbox func(s *store.Session) string
+	// Now is the clock; tests replace it.
+	Now func() time.Time
+}
+
+func (v *Views) mint(_ context.Context, s *store.Session, view *store.View) (api.LiveViewToken, error) {
+	sandbox, _ := s.Runtime["sandboxName"].(string)
+	if v.Sandbox != nil {
+		sandbox = v.Sandbox(s)
+	}
+	if sandbox == "" {
+		return api.LiveViewToken{}, engine.NotFound("view", view.ID)
+	}
+	now, ttl := time.Now(), v.TTL
+	if v.Now != nil {
+		now = v.Now()
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	token, expires, err := v.Signer.Sign(viewtoken.Claims{View: view.ID, Session: s.ID, Kind: view.Kind, Sandbox: sandbox}, now, ttl)
+	if err != nil {
+		return api.LiveViewToken{}, err
+	}
+	return api.LiveViewToken{
+		ViewID: view.ID, StreamURL: strings.TrimSuffix(v.StreamURL, "/") + streamproxy.PathPrefix + view.ID,
+		Token: token, ExpiresAt: expires.Format(time.RFC3339),
+	}, nil
 }
 
 // App is a running replica.
@@ -186,6 +236,12 @@ func New(cfg Config) *App {
 	cfg.Engine.Capabilities.Interrupts = true
 	cfg.Engine.Capabilities.SessionTrees = true
 	cfg.Engine.Capabilities.Artifacts = cfg.Blobs != nil
+	if v := cfg.Views; v != nil {
+		cfg.Engine.Capabilities.LiveViews = v.Kinds
+		if v.Kinds == nil {
+			cfg.Engine.Capabilities.LiveViews = []string{engine.ViewVNC, engine.ViewTerminal}
+		}
+	}
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}
@@ -239,6 +295,9 @@ func New(cfg Config) *App {
 			svc.Register(internal)
 		}
 		api.Download = svc.Download
+	}
+	if cfg.Views != nil {
+		api.Mint = cfg.Views.mint
 	}
 	control := &controlmcp.Server{Engine: a.Engine, Logs: api.Logs, Version: Version}
 	api.Control, api.ControlPath = control.Handler(), controlmcp.Path

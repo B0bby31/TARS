@@ -191,6 +191,27 @@ type Interrupt struct {
 	ResolvedBy    string
 }
 
+// View statuses.
+const (
+	ViewActive = "active"
+	ViewClosed = "closed"
+)
+
+// View is a live view of a session's sandbox: its screen or its terminal.
+// A session has at most one of each kind, kept across the times its
+// sandbox comes and goes.
+type View struct {
+	ID        string
+	SessionID string
+	Kind      string
+	Status    string
+	Metadata  map[string]any
+	// Announced is whether the session's event log has shown the view
+	// since it last became active.
+	Announced bool
+	CreatedAt time.Time
+}
+
 // Artifact statuses.
 const (
 	// ArtifactPending is an artifact whose upload has been signed for and
@@ -295,6 +316,9 @@ type SessionTx interface {
 	PutInterrupt(i *Interrupt)
 	Interrupts(status string) ([]*Interrupt, error)
 
+	PutView(v *View)
+	// Views returns the session's views in any status, oldest first.
+	Views() ([]*View, error)
 	PutArtifact(a *Artifact)
 	// Artifacts returns the session's artifacts in any status, oldest first.
 	Artifacts() ([]*Artifact, error)
@@ -361,6 +385,9 @@ type Store interface {
 	// one session.
 	ListInterrupts(ctx context.Context, sessionID string, p Page) (items []*Interrupt, fleetSeq int64, next string, err error)
 
+	// ListViews returns a session's views in any status, oldest first, or
+	// ErrNotFound when the session does not exist.
+	ListViews(ctx context.Context, sessionID string) ([]*View, error)
 	// GetArtifact returns an artifact in any status.
 	GetArtifact(ctx context.Context, sessionID, artifactID string) (*Artifact, error)
 	// ListArtifacts returns one page of a session's ready artifacts, newest

@@ -18,3 +18,4 @@ Why the design is shaped the way it is. Each record is short: context, decision,
 | [0012](./0012-harness-options-in-session-meta.md) | Harness options travel in `session/new`. |
 | [0013](./0013-hands-prepare-endpoint.md) | The workspace is prepared over plain HTTP. |
 | [0014](./0014-control-plane-token.md) | The control-plane token names its session. |
+| [0015](./0015-live-views.md) | Live views are declared by the profile, and the terminal is a record. |

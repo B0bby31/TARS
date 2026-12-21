@@ -30,6 +30,8 @@ spec:
     provider: agent-sandbox
   sandbox:
     warmPool: tars-session-worker
+    # Shown where the deployment has live views on.
+    liveViews: [terminal_pty]
   limits:
     defaultRunTimeoutSeconds: 900
     maxRunTimeoutSeconds: 3600

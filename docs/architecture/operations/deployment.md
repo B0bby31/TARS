@@ -17,7 +17,8 @@ Both TARS namespaces enforce Pod Security `restricted`. Sandboxes run under the 
 | Path | Contents |
 | --- | --- |
 | `deploy/crds/` | `AgentProfile` and `SkillPack`. |
-| `deploy/helmrelease/` | The orchestrator: two replicas, API and internal ports, its Roles. To add: a release for the stream proxy. |
+| `deploy/helmrelease/` | The orchestrator: two replicas, API and internal ports, its Roles. |
+| `deploy/views/` | Opt-in live views: the stream proxy and its policy, the view-port rule for sandboxes, a desktop sandbox and the `browser` profile. Needs the ConfigMap and Secret its header names. |
 | `deploy/rbac/` | Token reviews (a `ClusterRole`); the sandbox pods' service account. |
 | `deploy/workspaces/` | The repositories sessions may work in. |
 | `deploy/profiles/` | `default`, `readonly` and `lead`. |
@@ -36,7 +37,7 @@ Both TARS namespaces enforce Pod Security `restricted`. Sandboxes run under the 
 | `TARS_INTERNAL_ADDR` | Relay attach, repository tokens and probes (`:8081`). |
 | `TARS_RUNTIME=kubernetes`, `TARS_WORKSPACES_FILE` | Session sandboxes; the list of repositories. |
 | Direct database URL | For `LISTEN`; must bypass a transaction-mode pooler. |
-| Viewer signing key, stream proxy URL | Live views. |
+| `TARS_VIEWER_SIGNING_KEY` (or `_FILE`), `TARS_STREAM_URL`, `TARS_VIEW_TOKEN_TTL_SECONDS` | Live views, from the optional Secret `tars-live-views`: the Ed25519 key viewer tokens are signed with, the stream proxy as clients reach it, token lifetime (300). Without the first two, `liveViews` is empty. |
 | `TARS_ARTIFACT_S3_BUCKET`, `_ENDPOINT`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | The artifact bucket, from the optional Secret `tars-artifact-store`. No bucket, `artifacts` is `false`. Any S3-compatible store with SigV4 presigning and `x-amz-checksum-sha256`. |
 | `TARS_ARTIFACT_S3_REGION`, `_PUBLIC_ENDPOINT`, `_PATH_STYLE`, `TARS_ARTIFACT_MAX_BYTES` | Region (`us-east-1`); the store as clients reach it, when downloads use another address than sandboxes do; path-style addressing (`true`); size limit (1 GiB). |
 | Retention windows, grace periods, `TARS_INTERRUPT_TTL_SECONDS` | Pruning, engine deadlines, interrupt expiry. |
@@ -71,6 +72,7 @@ Sandboxes and the stream proxy have no Kubernetes permissions.
 | `tars-orchestrator`, `tars-stream-proxy` | `distroless/static` | One static Go binary each. |
 | One Brain image per harness | `distroless/cc` | `tars-brain-runner` and the harness (`build/session-brain.Dockerfile`: targets `claude` and `e2e`). |
 | `tars-hands` | `debian:trixie-slim` | MCP server, `git`, `gh`, `kubectl`, `helm`, `jq`, `ripgrep`. |
+| `hands-desktop` | `tars-hands` | Adds `Xvnc`, `openbox`, Chromium (`build/hands-desktop.Dockerfile`). |
 | Skill packs | OCI artifacts | Mounted as image volumes. |
 
 ## Upgrades

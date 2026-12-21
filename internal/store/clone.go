@@ -85,6 +85,21 @@ func (r *Run) Clone() *Run {
 
 // Clone returns a deep copy.
 // Clone returns a copy.
+func (v *View) Clone() *View {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	if v.Metadata != nil {
+		c.Metadata = make(map[string]any, len(v.Metadata))
+		for k, val := range v.Metadata {
+			c.Metadata[k] = val
+		}
+	}
+	return &c
+}
+
+// Clone returns a copy.
 func (a *Artifact) Clone() *Artifact {
 	if a == nil {
 		return nil

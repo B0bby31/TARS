@@ -93,6 +93,7 @@ Not done, and all of it is in phase 4's "done when" and "verify first":
 - Since cutover the kind environment (`hack/e2e/`, `deploy/e2e/app/`) and its smoke test are rewritten for sessions and have not been run.
 - Two replicas (phase 7): the rolling update, relays re-attaching through the Service, the `Lease` against a real API server, and the chart values for `strategy`, `terminationGracePeriodSeconds` and `POD_NAME`. A real harness has not been sent string JSON-RPC ids.
 - Artifacts (phase 9): the upload from a sandbox through the network policy, the optional `tars-artifact-store` Secret in the release, and any store other than SeaweedFS. Objects are never deleted by TARS: pruning a session removes its rows, and the bucket needs a lifecycle rule. An upload that is begun and never confirmed stays pending and counts towards the session's 200.
+- Live views (phase 10): the sandbox router between proxy and sandbox (its header contract and WebSocket support are from its README at v1.0.14, and it must be allowed to reach sandboxes on `8001`), the per-sandbox DNS name, `Xvnc` under Kata, the ingress controller's namespace in the proxy's policy, and a browser client. CI builds neither `tars-stream-proxy` nor `hands-desktop`.
 - The `lead` sandbox (phase 6): a Brain-only pod reaching `/mcp` on the API's port, and a real harness accepting an HTTP MCP server with an `Authorization` header from `session/new`.
 
 ## Deferred

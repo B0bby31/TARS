@@ -412,3 +412,37 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) error {
 	w.WriteHeader(http.StatusFound)
 	return nil
 }
+
+// listViews lists what can be watched now. It carries no credential.
+func (s *Server) listViews(w http.ResponseWriter, r *http.Request) error {
+	views, err := s.store().ListViews(r.Context(), r.PathValue("sessionId"))
+	if errors.Is(err, store.ErrNotFound) {
+		return engine.NotFound("session", r.PathValue("sessionId"))
+	}
+	if err != nil {
+		return err
+	}
+	out := api.LiveViewList{}
+	for _, v := range views {
+		if v.Status == store.ViewActive {
+			out.Items = append(out.Items, engine.LiveViewOf(v))
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// mintViewToken is the only place a viewer token comes from.
+func (s *Server) mintViewToken(w http.ResponseWriter, r *http.Request) error {
+	sess, view, err := s.Engine.ViewOf(r.Context(), r.PathValue("sessionId"), r.PathValue("viewId"))
+	if err != nil {
+		return err
+	}
+	token, err := s.Mint(r.Context(), sess, view)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, token)
+	return nil
+}

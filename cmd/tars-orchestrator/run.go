@@ -22,6 +22,7 @@ import (
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/runtime/kube"
 	"github.com/b0bby31/tars/internal/store/postgres"
+	"github.com/b0bby31/tars/internal/viewtoken"
 	"github.com/b0bby31/tars/pkg/api"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -158,6 +159,10 @@ func run() int {
 		cfg.Blobs = blobs
 		cfg.Engine.MaxArtifactBytes = int64(limit("TARS_ARTIFACT_MAX_BYTES"))
 	}
+	if cfg.Views, err = liveViews(); err != nil {
+		logger.Error("configure live views", "error", err)
+		return 1
+	}
 	a := app.New(cfg)
 	a.Start()
 	if cfg.Kube != nil {
@@ -219,6 +224,34 @@ func artifactStore() (*blob.S3, error) {
 		PathStyle: os.Getenv("TARS_ARTIFACT_S3_PATH_STYLE") != "false",
 	}
 	return s, s.Validate()
+}
+
+// liveViews is the key viewer tokens are signed with and the stream proxy
+// that honours them, or nil when neither is configured and live views are
+// off.
+func liveViews() (*app.Views, error) {
+	url, raw := os.Getenv("TARS_STREAM_URL"), []byte(os.Getenv("TARS_VIEWER_SIGNING_KEY"))
+	if file := os.Getenv("TARS_VIEWER_SIGNING_KEY_FILE"); file != "" {
+		var err error
+		if raw, err = os.ReadFile(file); err != nil {
+			return nil, err
+		}
+	}
+	if url == "" && len(raw) == 0 {
+		return nil, nil
+	}
+	if url == "" || len(raw) == 0 {
+		return nil, errors.New("TARS_STREAM_URL and TARS_VIEWER_SIGNING_KEY (or _FILE) go together")
+	}
+	if !strings.HasPrefix(url, "wss://") && !strings.HasPrefix(url, "ws://") {
+		return nil, errors.New("TARS_STREAM_URL must be a ws:// or wss:// address")
+	}
+	key, err := viewtoken.ParsePrivateKey(raw)
+	if err != nil {
+		return nil, err
+	}
+	ttl, _ := strconv.Atoi(os.Getenv("TARS_VIEW_TOKEN_TTL_SECONDS"))
+	return &app.Views{Signer: viewtoken.NewSigner(key), StreamURL: url, TTL: time.Duration(max(ttl, 0)) * time.Second}, nil
 }
 
 // identity names this replica among the others.

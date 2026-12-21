@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/tools/cache"
 
+	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
@@ -184,6 +185,21 @@ func (p *Profiles) convert(in *v1alpha1.AgentProfile) api.Profile {
 	}
 	if out.Limits.DefaultIdleTTLSeconds > out.Limits.MaxIdleTTLSeconds {
 		out.Problems = append(out.Problems, "spec.limits: defaultIdleTtlSeconds is above maxIdleTtlSeconds")
+	}
+	if s := spec.Sandbox; s != nil && len(s.LiveViews) > 0 {
+		views := []any{}
+		for _, kind := range s.LiveViews {
+			if kind != engine.ViewVNC && kind != engine.ViewTerminal {
+				out.Problems = append(out.Problems, fmt.Sprintf("spec.sandbox.liveViews: %q is not a kind of view", kind))
+				continue
+			}
+			if spec.Hands.Provider == "none" {
+				out.Problems = append(out.Problems, "spec.sandbox.liveViews: a profile without Hands has nothing to watch")
+				break
+			}
+			views = append(views, kind)
+		}
+		out.Capabilities.Custom = map[string]any{"liveViews": views}
 	}
 	switch sandbox := sandboxOf(in); {
 	case sandbox.WarmPool == "":

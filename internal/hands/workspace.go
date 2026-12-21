@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -150,6 +151,8 @@ type Tools struct {
 	cfg Config
 	// Artifacts, when set, lets the publish_artifact tool keep files.
 	Artifacts *Publisher
+	// Terminal, when set, is shown what run_command runs and prints.
+	Terminal *Terminal
 }
 
 // NewTools creates a Tools instance and ensures WorkspaceRoot exists.
@@ -212,6 +215,13 @@ func (t *Tools) RunCommand(ctx context.Context, command, cwd string, timeoutSeco
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
+	if t.Terminal != nil {
+		// Watchers see the command and its output as it comes. Both
+		// streams go through one writer, so their lines do not tear.
+		fmt.Fprintf(t.Terminal, "$ %s\n", command)
+		cmd.Stdout = io.MultiWriter(&stdoutBuf, t.Terminal)
+		cmd.Stderr = io.MultiWriter(&stderrBuf, t.Terminal)
+	}
 
 	if err := cmd.Start(); err != nil {
 		return CommandResult{}, fmt.Errorf("start command: %w", err)

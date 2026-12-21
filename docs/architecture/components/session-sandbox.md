@@ -66,7 +66,7 @@ Pod identity is standard Kubernetes but **still untested here under Kata**. If i
 
 | Direction | Allowed |
 | --- | --- |
-| Ingress | None, apart from `sandbox-router` on view ports once live views exist. |
+| Ingress | None; with live views, `sandbox-router` on the view port `8001`. |
 | Egress | DNS, `world:443`, `tars-orchestrator` on the internal port. |
 
 ## Variants

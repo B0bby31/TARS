@@ -20,7 +20,7 @@ Only columns that carry design weight are listed. The rest mirror [api-spec.md Â
 | `fleet_counter` | single row | The fleet's head and pruned-through sequence numbers. |
 | `idempotency_keys` | `(principal, path, key)` | Request hash and the session and run it produced, 24-hour expiry. |
 | `artifacts` | `(session_id, artifact_id)` | `Artifact`, plus `status`: `pending` until Hands confirms the upload, and listed only when `ready`. Bytes are in the object store under `sessions/<sessionId>/<artifactId>`. |
-| `views` | id | `LiveView`. Not built. |
+| `views` | `(session_id, view_id)` | `LiveView`, one per kind, plus whether the event log has shown it since it last became active. |
 
 Internal columns on `sessions`:
 

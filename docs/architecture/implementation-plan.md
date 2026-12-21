@@ -196,6 +196,8 @@ Remove the task handlers, engine, store, migrations and `fake-agy`. Rename confi
 
 **Done when** a browser watches a desktop and a terminal, and injected input is shown not to reach the sandbox.
 
+**Status:** built, and "done when" met without a browser. In Go tests a client watches a terminal and a screen through the proxy and its input does not arrive. As containers, a test client watched a real `Xvnc` desktop through `tars-stream-proxy`; keys typed through the proxy did not reach a terminal on that desktop, and the same keys sent to the sandbox directly did. Not done: noVNC or xterm.js in a browser, the sandbox router in between, a cluster. Decisions in [ADR 0015](./decisions/0015-live-views.md).
+
 ## Phase 11: Hibernation
 
 **Build:** volume claim templates for the workspace and harness state; suspend and resume; wake through `session/load` with replay suppressed.

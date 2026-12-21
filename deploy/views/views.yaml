@@ -1,0 +1,358 @@
+# Live views: opt-in. Apply after creating
+#
+#   - ConfigMap tars-viewer-public-keys in agent-orchestrator, with the key
+#     public.pem: the public half of the viewer signing key, and during a
+#     rotation the old and the new one after another;
+#   - Secret tars-live-views in agent-orchestrator, with
+#     TARS_VIEWER_SIGNING_KEY (the private half, PEM) and TARS_STREAM_URL
+#     (this proxy as clients reach it, wss://...).
+#
+# See docs/architecture/components/stream-proxy.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tars-stream-proxy
+  namespace: agent-orchestrator
+  labels:
+    app.kubernetes.io/name: tars-stream-proxy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tars-stream-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tars-stream-proxy
+    spec:
+      # No Kubernetes access, no secret: public keys only.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: ghcr.io/b0bby31/tars/tars-stream-proxy:latest
+          env:
+            - name: TARS_VIEWER_PUBLIC_KEYS_FILE
+              value: /etc/tars/viewer/public.pem
+            # Views are reached through the sandbox router, which is told
+            # the sandbox in headers.
+            - name: TARS_SANDBOX_ROUTER_URL
+              value: ws://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080
+            - name: TARS_SANDBOX_NAMESPACE
+              value: agent-sandboxes
+            - name: TARS_MAX_VIEWERS
+              value: "200"
+          ports:
+            - containerPort: 8082
+              name: stream
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: viewer-keys
+              mountPath: /etc/tars/viewer
+              readOnly: true
+      volumes:
+        - name: viewer-keys
+          configMap:
+            name: tars-viewer-public-keys
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tars-stream-proxy
+  namespace: agent-orchestrator
+spec:
+  selector:
+    app.kubernetes.io/name: tars-stream-proxy
+  ports:
+    - name: stream
+      port: 8082
+      targetPort: stream
+---
+# The stream proxy: in from whatever fronts it, out to the sandbox router.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-stream-proxy
+  namespace: agent-orchestrator
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: tars-stream-proxy
+  ingress:
+    # Kubelet probes.
+    - fromEntities:
+        - host
+    # The ingress controller; the namespace is this cluster's to name.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ingress-nginx
+      toPorts:
+        - ports:
+            - port: "8082"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-sandbox-system
+            app.kubernetes.io/name: sandbox-router
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+---
+# Session sandboxes take the sandbox router on the view port, and nothing
+# else. This adds to tars-session-sandbox, which admits nothing.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-session-views
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-sandbox-system
+            app.kubernetes.io/name: sandbox-router
+      toPorts:
+        - ports:
+            - port: "8001"
+              protocol: TCP
+---
+# A sandbox with a screen, for agents that drive a browser.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: tars-session-desktop
+  namespace: agent-sandboxes
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        tars.io/role: session-sandbox
+    spec:
+      # One Kata VM per sandbox, on nodes that hold no control-plane secret.
+      runtimeClassName: kata
+      nodeSelector:
+        tars.io/node-pool: sandboxes
+      tolerations:
+        - key: tars.io/sandbox
+          operator: Exists
+          effect: NoSchedule
+      serviceAccountName: tars-sandbox
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # Hands writes the workspace and the Brain, another user, reads it
+        # through this group.
+        fsGroup: 2000
+        supplementalGroups: [2000]
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: brain
+          image: ghcr.io/b0bby31/tars/session-brain:latest
+          env:
+            - name: TARS_ATTACH_URL
+              value: ws://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/acp/attach
+            - name: TARS_ATTACH_TOKEN_FILE
+              value: /var/run/secrets/tars/attach/token
+            - name: TARS_HANDS_PREPARE_URL
+              value: http://localhost:8000/prepare
+          envFrom:
+            # The model credential, as the harness reads it from its
+            # environment (for Claude: ANTHROPIC_API_KEY or
+            # CLAUDE_CODE_OAUTH_TOKEN). Only this container has it.
+            - secretRef:
+                name: tars-brain-credentials
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+              readOnly: true
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: attach-token
+              mountPath: /var/run/secrets/tars/attach
+              readOnly: true
+        - name: hands
+          image: ghcr.io/b0bby31/tars/hands-desktop:latest
+          env:
+            # Start with an empty workspace and wait for the runner's
+            # prepare request; the repository token is fetched then.
+            - name: HANDS_PREPARE
+              value: "true"
+            - name: REPO_DIR
+              value: /workspace
+            - name: HANDS_READ_ONLY
+              value: "false"
+            - name: PROTECTED_PATHS
+              value: ".github/workflows/**"
+            - name: TARS_WORKSPACE_TOKEN_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/workspace-token
+            - name: TARS_WORKSPACE_TOKEN_FILE
+              value: /var/run/secrets/tars/workspace/token
+            # Where publish_artifact asks for a signed upload. The tool is
+            # refused there unless the orchestrator has an artifact store.
+            - name: TARS_ARTIFACT_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/artifacts
+            # The terminal view: what run_command runs, for the stream
+            # proxy to show. Reached through the sandbox router only.
+            - name: HANDS_VIEW_PORT
+              value: "8001"
+            # A screen: Xvnc, a window manager, and a browser to drive.
+            - name: HANDS_DESKTOP
+              value: "true"
+            - name: HANDS_DESKTOP_GEOMETRY
+              value: 1280x800
+          ports:
+            - containerPort: 8000
+              name: mcp
+            - containerPort: 8001
+              name: views
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: hands-home
+              mountPath: /home/hands
+            - name: hands-tmp
+              mountPath: /tmp
+            - name: workspace-token
+              mountPath: /var/run/secrets/tars/workspace
+              readOnly: true
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: brain-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: brain-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        # A browser keeps its profile in the home directory.
+        - name: hands-home
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: hands-tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        # One pod-bound token per container, each for one audience: the
+        # Brain's attaches the relay, Hands' fetches the repository token.
+        - name: attach-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-attach
+                  expirationSeconds: 3600
+                  path: token
+        - name: workspace-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-workspace-token
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: tars-session-desktop
+  namespace: agent-sandboxes
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: tars-session-desktop
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: browser
+  namespace: agent-orchestrator
+spec:
+  description: "Works in the workspace with a browser on a screen that can be watched."
+  brain:
+    harness: claude
+    image: ghcr.io/b0bby31/tars/session-brain:latest
+    sessionMeta:
+      systemPrompt:
+        append: |
+          You work on the repository in the current directory. Read and search it with your own tools.
+          Change files, run commands and use git only through the `hands` MCP tools.
+          Commands run on a desktop: start `chromium $CHROMIUM_FLAGS <url> &` to open a page on its screen.
+      claudeCode:
+        options:
+          tools: ["Read", "Grep", "Glob"]
+          settingSources: []
+          strictMcpConfig: true
+  hands:
+    provider: agent-sandbox
+  sandbox:
+    warmPool: tars-session-desktop
+    liveViews: [vnc, terminal_pty]
+  limits:
+    defaultRunTimeoutSeconds: 900
+    maxRunTimeoutSeconds: 3600
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900
+    maxLifetimeSeconds: 14400
