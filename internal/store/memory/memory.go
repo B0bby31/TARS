@@ -21,6 +21,7 @@ type sessionData struct {
 	messages   []store.Message
 	commands   []store.Command
 	interrupts map[string]*store.Interrupt
+	artifacts  map[string]*store.Artifact
 }
 
 // Store is an in-memory store.Store.
@@ -66,6 +67,7 @@ type tx struct {
 	commands    []store.Command
 	commandsSet bool
 	interrupts  map[string]*store.Interrupt
+	artifacts   map[string]*store.Artifact
 	fleet       []stagedFleet
 	idempotency []store.IdempotencyRecord
 }
@@ -231,6 +233,29 @@ func (t *tx) Interrupts(status string) ([]*store.Interrupt, error) {
 	return out, nil
 }
 
+func (t *tx) PutArtifact(a *store.Artifact) { t.artifacts[a.ID] = a }
+
+func (t *tx) Artifacts() ([]*store.Artifact, error) {
+	var out []*store.Artifact
+	for _, a := range t.artifacts {
+		out = append(out, a)
+	}
+	if t.base != nil {
+		for id, a := range t.base.artifacts {
+			if _, staged := t.artifacts[id]; !staged {
+				out = append(out, a.Clone())
+			}
+		}
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if !out[a].CreatedAt.Equal(out[b].CreatedAt) {
+			return out[a].CreatedAt.Before(out[b].CreatedAt)
+		}
+		return out[a].ID < out[b].ID
+	})
+	return out, nil
+}
+
 func (t *tx) AppendFleet(typ string, build func(seq int64) json.RawMessage) {
 	t.fleet = append(t.fleet, stagedFleet{typ: typ, build: build})
 }
@@ -271,7 +296,7 @@ func (st *Store) WithSession(ctx context.Context, sessionID string, fn func(stor
 	}
 	st.mu.Lock()
 	t := &tx{st: st, id: sessionID, base: st.sessions[sessionID], nextSeq: 1,
-		runs: map[string]*store.Run{}, interrupts: map[string]*store.Interrupt{}}
+		runs: map[string]*store.Run{}, interrupts: map[string]*store.Interrupt{}, artifacts: map[string]*store.Artifact{}}
 	if t.base != nil {
 		t.session = t.base.session.Clone()
 		t.nextSeq = t.session.NextSeq
@@ -296,7 +321,7 @@ func (st *Store) commit(t *tx) []string {
 		if !t.sessionPut {
 			return nil // nothing can exist without its session
 		}
-		d = &sessionData{runs: map[string]*store.Run{}, interrupts: map[string]*store.Interrupt{}}
+		d = &sessionData{runs: map[string]*store.Run{}, interrupts: map[string]*store.Interrupt{}, artifacts: map[string]*store.Artifact{}}
 		st.sessions[t.id] = d
 	}
 	if t.session != nil {
@@ -324,6 +349,9 @@ func (st *Store) commit(t *tx) []string {
 	}
 	for id, i := range t.interrupts {
 		d.interrupts[id] = i.Clone()
+	}
+	for id, a := range t.artifacts {
+		d.artifacts[id] = a.Clone()
 	}
 	for _, rec := range t.idempotency {
 		st.idempotency[idemKey(rec.Principal, rec.Path, rec.Key)] = rec
@@ -559,6 +587,52 @@ func (st *Store) ListInterrupts(_ context.Context, sessionID string, p store.Pag
 		out[i] = in.Clone()
 	}
 	return out, st.fleetHead, next, nil
+}
+
+// GetArtifact implements store.Store.
+func (st *Store) GetArtifact(_ context.Context, sessionID, artifactID string) (*store.Artifact, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d, ok := st.sessions[sessionID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	a, ok := d.artifacts[artifactID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return a.Clone(), nil
+}
+
+// ListArtifacts implements store.Store.
+func (st *Store) ListArtifacts(_ context.Context, sessionID string, p store.Page) ([]*store.Artifact, string, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d, ok := st.sessions[sessionID]
+	if !ok {
+		return nil, "", store.ErrNotFound
+	}
+	var all []*store.Artifact
+	for _, a := range d.artifacts {
+		if a.Status == store.ArtifactReady {
+			all = append(all, a)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			return all[i].CreatedAt.After(all[j].CreatedAt)
+		}
+		return all[i].ID > all[j].ID
+	})
+	page, next, err := store.PageByTime(all, p, func(a *store.Artifact) (time.Time, string) { return a.CreatedAt, a.ID })
+	if err != nil {
+		return nil, "", err
+	}
+	out := make([]*store.Artifact, len(page))
+	for i, a := range page {
+		out[i] = a.Clone()
+	}
+	return out, next, nil
 }
 
 // ReadFleetEvents implements store.Store.

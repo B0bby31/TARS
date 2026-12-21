@@ -175,6 +175,17 @@ func scanRun(row pgx.Row) (*store.Run, error) {
 	return &r, decode(usage, &r.Usage)
 }
 
+const artifactColumns = `session_id, artifact_id, run_id, name, mime_type, size_bytes, sha256, status, created_at`
+
+func scanArtifact(row pgx.Row) (*store.Artifact, error) {
+	var a store.Artifact
+	if err := row.Scan(&a.SessionID, &a.ID, &a.RunID, &a.Name, &a.MimeType, &a.SizeBytes, &a.SHA256, &a.Status, &a.CreatedAt); err != nil {
+		return nil, err
+	}
+	a.CreatedAt = a.CreatedAt.UTC()
+	return &a, nil
+}
+
 const interruptColumns = `session_id, interrupt_id, run_id, interrupt, agent_request_id, options, status, created_at, expires_at,
 	resolved_at, resolved_by_run, resolved_by`
 

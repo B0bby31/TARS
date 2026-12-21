@@ -61,6 +61,12 @@ spec:
             envFrom:
               - secretRef:
                   name: tars-orchestrator-secrets # DATABASE_URL, TARS_API_TOKEN
+              # The artifact bucket: TARS_ARTIFACT_S3_BUCKET, _ENDPOINT,
+              # _ACCESS_KEY_ID, _SECRET_ACCESS_KEY and optionally _REGION,
+              # _PUBLIC_ENDPOINT, _PATH_STYLE. Without it artifacts are off.
+              - secretRef:
+                  name: tars-artifact-store
+                  optional: true
             probes:
               liveness:
                 enabled: true

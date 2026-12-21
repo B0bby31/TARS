@@ -9,7 +9,9 @@ import (
 	"sync"
 
 	"github.com/b0bby31/tars/internal/acp"
+	"github.com/b0bby31/tars/internal/artifacts"
 	"github.com/b0bby31/tars/internal/attach"
+	"github.com/b0bby31/tars/internal/blob"
 	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/httpapi"
@@ -44,6 +46,12 @@ type Config struct {
 	// Kube, when set, runs agents in Kubernetes session sandboxes. Its
 	// Sessions field is filled in here.
 	Kube *kube.Runtime
+	// Blobs is the object store for artifacts; nil turns the capability
+	// off. ArtifactCaller names the session behind a request from Hands on
+	// the internal port; nil means the Kubernetes runtime's pod identity,
+	// and without either nothing can publish.
+	Blobs          blob.Store
+	ArtifactCaller func(ctx context.Context, r *http.Request) (string, error)
 	// ControlURL is where agents reach this deployment's control plane:
 	// the API's address followed by controlmcp.Path. Empty, sessions get
 	// no control plane and cannot spawn. SetControlURL changes it.
@@ -177,6 +185,7 @@ func New(cfg Config) *App {
 	// Every agent here speaks ACP, whose permission requests are interrupts.
 	cfg.Engine.Capabilities.Interrupts = true
 	cfg.Engine.Capabilities.SessionTrees = true
+	cfg.Engine.Capabilities.Artifacts = cfg.Blobs != nil
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}
@@ -220,6 +229,16 @@ func New(cfg Config) *App {
 	default:
 		a.Runtime.Attach = a.Engine.Attach
 		a.Runtime.Servers = a.controlServers
+	}
+	if cfg.Blobs != nil {
+		svc := &artifacts.Service{Engine: a.Engine, Blobs: cfg.Blobs, Caller: cfg.ArtifactCaller, Logger: cfg.Logger}
+		if svc.Caller == nil && cfg.Kube != nil {
+			svc.Caller = cfg.Kube.Caller
+		}
+		if svc.Caller != nil {
+			svc.Register(internal)
+		}
+		api.Download = svc.Download
 	}
 	control := &controlmcp.Server{Engine: a.Engine, Logs: api.Logs, Version: Version}
 	api.Control, api.ControlPath = control.Handler(), controlmcp.Path

@@ -191,6 +191,27 @@ type Interrupt struct {
 	ResolvedBy    string
 }
 
+// Artifact statuses.
+const (
+	// ArtifactPending is an artifact whose upload has been signed for and
+	// not confirmed. It is not shown to clients.
+	ArtifactPending = "pending"
+	ArtifactReady   = "ready"
+)
+
+// Artifact is a file a session produced. Its bytes are in the object store.
+type Artifact struct {
+	ID        string
+	SessionID string
+	RunID     string
+	Name      string
+	MimeType  string
+	SizeBytes int64
+	SHA256    string
+	Status    string
+	CreatedAt time.Time
+}
+
 // FleetEvent is one row of the fleet feed. Payload is the complete data
 // object, including seq.
 type FleetEvent struct {
@@ -274,6 +295,10 @@ type SessionTx interface {
 	PutInterrupt(i *Interrupt)
 	Interrupts(status string) ([]*Interrupt, error)
 
+	PutArtifact(a *Artifact)
+	// Artifacts returns the session's artifacts in any status, oldest first.
+	Artifacts() ([]*Artifact, error)
+
 	// AppendFleet adds a fleet event. build receives the assigned sequence
 	// number and returns the complete payload.
 	AppendFleet(typ string, build func(seq int64) json.RawMessage)
@@ -335,6 +360,12 @@ type Store interface {
 	// ListInterrupts returns pending interrupts, newest first, optionally of
 	// one session.
 	ListInterrupts(ctx context.Context, sessionID string, p Page) (items []*Interrupt, fleetSeq int64, next string, err error)
+
+	// GetArtifact returns an artifact in any status.
+	GetArtifact(ctx context.Context, sessionID, artifactID string) (*Artifact, error)
+	// ListArtifacts returns one page of a session's ready artifacts, newest
+	// first, or ErrNotFound when the session does not exist.
+	ListArtifacts(ctx context.Context, sessionID string, p Page) (items []*Artifact, next string, err error)
 
 	// ReadFleetEvents returns up to limit fleet events with seq > afterSeq.
 	ReadFleetEvents(ctx context.Context, afterSeq int64, limit int) ([]FleetEvent, error)

@@ -122,6 +122,9 @@ type Config struct {
 	// InterruptTTL is how long an interrupt can be resolved; afterwards it
 	// can only be abandoned. Zero means for as long as the session lives.
 	InterruptTTL time.Duration
+	// MaxArtifactBytes and MaxArtifacts bound what one session may keep.
+	MaxArtifactBytes int64
+	MaxArtifacts     int
 	// RelayGrace is how long a session waits for an agent whose connection
 	// dropped to attach again before it is given up as lost.
 	RelayGrace time.Duration
@@ -162,6 +165,12 @@ func (c *Config) defaults() {
 	}
 	def(&c.CancelGrace, 10*time.Second)
 	def(&c.StopTimeout, 2*time.Minute)
+	if c.MaxArtifactBytes <= 0 {
+		c.MaxArtifactBytes = DefaultMaxArtifactBytes
+	}
+	if c.MaxArtifacts <= 0 {
+		c.MaxArtifacts = DefaultMaxArtifacts
+	}
 	def(&c.RelayGrace, time.Minute)
 	def(&c.StartupTimeout, 5*time.Minute)
 	def(&c.ReapInterval, time.Second)

@@ -52,13 +52,17 @@ Enforced in Hands, whatever the Brain sends:
 
 ## Artifacts
 
-A Hands tool publishes a file as an artifact:
+`publish_artifact {path, name?, mime_type?}` keeps a workspace file. It is offered, on read-only Hands too, when `TARS_ARTIFACT_URL` is set:
 
-1. Hands asks the orchestrator's internal port for a presigned upload URL, authenticating as its pod, with the file's name, size and hash.
-2. Hands uploads straight to object storage.
-3. Hands confirms; the orchestrator records the artifact and emits `artifact.created`.
+1. Hands hashes the file and asks `POST /internal/artifacts` for a presigned upload, authenticating as its pod, with the name, type, size and SHA-256. The orchestrator records the artifact as pending.
+2. Hands uploads straight to object storage. The URL is signed for that hash, so the store rejects any other bytes.
+3. Hands confirms at `POST /internal/artifacts/{artifactId}/complete`. The orchestrator checks the object's size in the store, marks the artifact ready and emits `artifact.created`. Confirming twice changes nothing.
 
-Bytes never pass through the orchestrator or the Brain. Sandboxes need egress to the object store, which for an in-cluster store means one more network rule.
+The tool's result carries the artifact id and its download path, which is how an artifact is referenced from the run's events. Bytes never pass through the orchestrator or the Brain.
+
+Hands is not trusted with what it announces: a name is a file name without path or control characters, a session keeps at most 200 artifacts of at most `TARS_ARTIFACT_MAX_BYTES` (1 GiB) each, and a session that is over takes no more. On download only a short list of types (images other than SVG, PDF, plain text, MP4, WebM) is served inline; everything else is an attachment, and other `text/*` is served as `text/plain`, so HTML from a sandbox never renders from the store's origin.
+
+Sandboxes need egress to the object store: `world:443` covers an external one, an in-cluster store needs one more network rule.
 
 ## Limits
 

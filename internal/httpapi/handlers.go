@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/store"
@@ -356,5 +357,58 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, logs)
+	return nil
+}
+
+func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	items, next, err := s.store().ListArtifacts(r.Context(), r.PathValue("sessionId"), p)
+	if errors.Is(err, store.ErrNotFound) {
+		return engine.NotFound("session", r.PathValue("sessionId"))
+	}
+	if err != nil {
+		return err
+	}
+	out := api.ArtifactList{Items: make([]api.Artifact, len(items)), NextCursor: next}
+	for i, a := range items {
+		out.Items[i] = engine.ArtifactView(a)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// getArtifact sends the client to the artifact's bytes in the object store:
+// by redirect, or as a URL when the client asks for JSON. The URL is a
+// credential, so neither answer may be cached.
+func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.session(r); err != nil {
+		return err
+	}
+	id := r.PathValue("artifactId")
+	a, err := s.store().GetArtifact(r.Context(), r.PathValue("sessionId"), id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && a.Status != store.ArtifactReady) {
+		return engine.NotFound("artifact", id)
+	}
+	if err != nil {
+		return err
+	}
+	redirect, err := boolParam(r, "redirect", true)
+	if err != nil {
+		return err
+	}
+	url, expires, err := s.Download(a)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !redirect || accepts(r, "application/json") {
+		writeJSON(w, http.StatusOK, api.ArtifactDownload{ArtifactID: a.ID, PresignedURL: url, ExpiresAt: expires.UTC().Format(time.RFC3339)})
+		return nil
+	}
+	w.Header().Set("Location", url)
+	w.WriteHeader(http.StatusFound)
 	return nil
 }

@@ -54,6 +54,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	// With an artifact endpoint, files can be kept beyond the sandbox.
+	if url := os.Getenv("TARS_ARTIFACT_URL"); url != "" {
+		tools.Artifacts = &hands.Publisher{URL: url, TokenFile: os.Getenv("TARS_WORKSPACE_TOKEN_FILE")}
+	}
+
 	addr := net.JoinHostPort(cfg.MCPHost, strconv.Itoa(cfg.MCPPort))
 	srv := &http.Server{
 		Addr:              addr,

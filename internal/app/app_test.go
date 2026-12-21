@@ -29,7 +29,10 @@ func TestConformance(t *testing.T) { conform(t, nil) }
 func TestConformancePostgres(t *testing.T) { conform(t, pgtest.Open(t)) }
 
 func conform(t *testing.T, st store.Store) {
-	a := app.New(app.Config{Token: "test-token", Store: st, Engine: fast(), Stream: stream.Options{Keepalive: 100 * time.Millisecond}})
+	a := app.New(app.Config{
+		Token: "test-token", Store: st, Engine: fast(), Stream: stream.Options{Keepalive: 100 * time.Millisecond},
+		Blobs: objectStore(t), // so the artifact checks apply
+	})
 	a.Start()
 	srv := httptest.NewServer(a.Handler)
 	a.SetControlURL(srv.URL + controlmcp.Path)
