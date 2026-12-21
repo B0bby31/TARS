@@ -51,6 +51,7 @@ func (s *Session) Clone() *Session {
 	c.QueuedAt = cloneTime(s.QueuedAt)
 	c.StartingAt = cloneTime(s.StartingAt)
 	c.NextDeadlineAt = cloneTime(s.NextDeadlineAt)
+	c.LinkLostAt = cloneTime(s.LinkLostAt)
 	if s.Runtime != nil {
 		c.Runtime = cloneJSON(s.Runtime)
 	}

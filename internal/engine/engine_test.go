@@ -514,6 +514,9 @@ func (l *stubLink) Cancel(context.Context) error { return nil }
 func (l *stubLink) Answer(context.Context, string, engine.Answer) error {
 	return nil
 }
+func (l *stubLink) Checkpoint() engine.Checkpoint { return engine.Checkpoint{} }
+func (l *stubLink) Ack(int64)                     {}
+func (l *stubLink) Detach()                       { l.Close() }
 func (l *stubLink) Signals() <-chan engine.Signal { return l.signals }
 func (l *stubLink) Close()                        { l.once.Do(func() { close(l.closed) }) }
 

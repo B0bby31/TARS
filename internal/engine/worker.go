@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -55,6 +56,21 @@ type worker struct {
 	// reported is the usage of this turn that earlier runs accounted for.
 	reported []agui.TokenUsage
 
+	// seq is the agent message the worker's state reflects, and linkState
+	// the link's state then; acked is how far the link has been told.
+	seq       int64
+	acked     int64
+	linkState json.RawMessage
+	// next, when set, is the state the transaction in progress leaves the
+	// worker in, where that differs from the state it starts from.
+	next *carry
+	// over is set when the session has ended for this agent: its link is
+	// closed for good. Otherwise the agent is left to attach again.
+	over bool
+	// leaving is set by a shutdown, aborted by a crash being played out.
+	leaving atomic.Bool
+	aborted atomic.Bool
+
 	flushAt     time.Time // when buffered events are written
 	deadline    time.Time // when the run times out
 	graceAt     time.Time // when a cancelled run is closed regardless
@@ -73,8 +89,11 @@ type answer struct {
 }
 
 // Attach gives the engine the agent link of a session; this replica now runs
-// the session's worker. Any earlier link is fenced off.
+// the session's worker. Any earlier link is fenced off. A link resumed from
+// a checkpoint goes on where the session's last worker stopped; any other
+// starts the agent's part of the session afresh.
 func (e *Engine) Attach(ctx context.Context, sessionID string, link Link) error {
+	at := link.Checkpoint()
 	var gen int64
 	err := e.update(ctx, sessionID, func(t *txn) error {
 		switch {
@@ -83,40 +102,75 @@ func (e *Engine) Attach(ctx context.Context, sessionID string, link Link) error 
 		case t.s.Status == api.SessionStatusClosed || t.s.Status == api.SessionStatusError:
 			return conflict(api.CodeSessionClosed, "Session %q is %s.", sessionID, t.s.Status)
 		}
+		if at.Resumed {
+			// The checkpoint was read before this change; a worker that
+			// was still writing may have moved the session on since.
+			state, err := loadCarry(t.s)
+			if err != nil {
+				return err
+			}
+			if t.s.LastAppliedRelaySeq != at.Seq || string(state.Link) != string(at.State) {
+				return errStale
+			}
+		} else {
+			if err := saveCarry(t.s, carry{Link: at.State}); err != nil {
+				return err
+			}
+			t.s.LastAppliedRelaySeq = at.Seq
+		}
 		t.s.AttachGeneration++
+		t.s.LinkLostAt = nil
 		gen = t.s.AttachGeneration
 		t.touch()
 		return nil
 	})
 	if err != nil {
-		link.Close()
+		var ee *Error
+		if errors.As(err, &ee) {
+			link.Close()
+		} else {
+			link.Detach()
+		}
 		return err
 	}
-	w := &worker{e: e, id: sessionID, gen: gen, link: link, stop: make(chan struct{})}
+	link.Ack(at.Seq)
+	w := &worker{e: e, id: sessionID, gen: gen, link: link, stop: make(chan struct{}), seq: at.Seq, acked: at.Seq, linkState: at.State}
 	e.mu.Lock()
 	if e.stopped {
 		e.mu.Unlock()
-		link.Close()
+		link.Detach()
 		return errors.New("engine: stopped")
 	}
 	old := e.workers[sessionID]
 	e.workers[sessionID] = w
-	e.wg.Add(1)
+	e.workersWG.Add(1)
 	e.mu.Unlock()
 	if old != nil {
 		old.shutdown()
 	}
-	go w.run()
+	go w.run(at.Resumed)
 	return nil
 }
 
 // shutdown makes the worker drop its link and exit, without touching state.
 func (w *worker) shutdown() { w.stopOnce.Do(func() { close(w.stop) }) }
 
-func (w *worker) run() {
-	defer w.e.wg.Done()
+func (w *worker) run(resumed bool) {
+	defer w.e.workersWG.Done()
 	defer func() {
-		w.link.Close()
+		switch {
+		case w.aborted.Load():
+			// A crash says nothing to anyone.
+			if a, ok := w.link.(interface{ Abort() }); ok {
+				a.Abort()
+			} else {
+				w.link.Detach()
+			}
+		case w.over:
+			w.link.Close()
+		default:
+			w.link.Detach()
+		}
 		w.e.mu.Lock()
 		if w.e.workers[w.id] == w {
 			delete(w.e.workers, w.id)
@@ -130,11 +184,18 @@ func (w *worker) run() {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 
-	alive := w.sync()
+	alive := true
+	if resumed {
+		alive = w.recover()
+	}
+	alive = alive && w.sync()
 	for alive {
 		timer.Reset(w.nextTimer())
 		select {
 		case <-w.stop:
+			if w.leaving.Load() {
+				w.unlink()
+			}
 			return
 		case sig, ok := <-w.link.Signals():
 			if !ok {
@@ -148,6 +209,137 @@ func (w *worker) run() {
 		case <-timer.C:
 			alive = w.tick()
 		}
+	}
+}
+
+// state is what the worker carries, as it stands.
+func (w *worker) state() carry {
+	return carry{
+		Open: w.open, Link: w.linkState, Usage: w.usage, Reported: w.reported, Result: w.result, Asks: w.asks,
+		Suspended: w.suspended, HeldEvents: w.heldEvents, HeldAsks: w.heldAsks, HeldEnd: w.heldEnd, Draining: w.draining,
+	}
+}
+
+// save stores what the worker carries and how far into the agent's messages
+// that reaches. It is part of every transaction of the worker, so that the
+// two never disagree with the events written.
+func (w *worker) save(t *txn, c carry) error {
+	c.Link = w.linkState
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if string(raw) != string(t.s.TranslatorState) || t.s.LastAppliedRelaySeq != w.seq {
+		t.s.TranslatorState, t.s.LastAppliedRelaySeq = raw, w.seq
+		t.touch()
+	}
+	return nil
+}
+
+// recover puts a worker where the session's last one stopped: its state
+// from the session row, and whatever that worker may not have got to tell
+// the agent, said again. The agent's relay passes on only what is new.
+func (w *worker) recover() bool {
+	var run *store.Run
+	var answers []answer
+	var c carry
+	// Read only: the worker has nothing of its own to store yet.
+	err := w.e.update(w.e.ctx, w.id, func(t *txn) error {
+		if t.s == nil || t.s.AttachGeneration != w.gen {
+			return errFenced
+		}
+		var err error
+		if c, err = loadCarry(t.s); err != nil {
+			return err
+		}
+		run, answers = nil, nil
+		if t.s.ActiveRunID == "" {
+			return nil
+		}
+		r, err := t.tx.Run(t.s.ActiveRunID)
+		if err != nil || r.Status != api.RunStatusRunning {
+			return err // a queued run is started the usual way
+		}
+		run = r
+		var input agui.RunAgentInput
+		if err := json.Unmarshal(r.Input, &input); err != nil {
+			return err
+		}
+		if w.schema, err = outputSchema(t.s.ProfileSnapshot); err != nil {
+			return err
+		}
+		w.schemaRead = true
+		if len(input.Resume) > 0 {
+			answers, err = t.answers(r.ID, input.Resume)
+		}
+		return err
+	})
+	if err != nil {
+		// Without its state the worker can do nothing right; the agent
+		// attaches again and the next one tries.
+		w.failed(err, "recover")
+		return false
+	}
+	w.open, w.usage, w.reported, w.result, w.asks = c.Open, c.Usage, c.Reported, c.Result, c.Asks
+	w.suspended, w.heldEvents, w.heldAsks, w.heldEnd, w.draining = c.Suspended, c.HeldEvents, c.HeldAsks, c.HeldEnd, c.Draining
+	if w.draining {
+		w.drainAt = time.Now().Add(w.e.cfg.StopTimeout)
+	}
+	if run == nil {
+		return true
+	}
+	var input agui.RunAgentInput
+	_ = json.Unmarshal(run.Input, &input)
+	w.deadline = *run.DeadlineAt
+	switch {
+	case len(input.Resume) > 0 && w.suspended:
+		// The run was started and its answers never got as far as here.
+		if !w.begin(run.ID, answers) {
+			return false
+		}
+	case len(input.Resume) > 0:
+		w.runID = run.ID
+		for _, a := range answers {
+			_ = w.link.Answer(w.e.ctx, a.requestID, a.reply) // again, if it was heard at all
+		}
+	default:
+		w.runID = run.ID
+		if err := w.link.StartTurn(w.e.ctx, Turn{RunID: run.ID, Messages: input.Messages, Input: input}); err != nil {
+			return w.end(failed(RunErrorAgent, "The agent did not accept the prompt: "+err.Error()), false)
+		}
+	}
+	if w.runID != "" && len(w.asks) > 0 {
+		w.interruptAt = time.Now().Add(w.e.cfg.FlushInterval)
+	}
+	if w.runID != "" && run.CancelRequestedAt != nil {
+		w.stopTurn()
+	}
+	return true
+}
+
+// unlink stores what the worker has and notes that the session's link is
+// gone, so that the reaper knows how long it has been missing.
+func (w *worker) unlink() {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.e.ctx), 5*time.Second)
+	defer cancel()
+	err := w.e.update(ctx, w.id, func(t *txn) error {
+		if t.s == nil || t.s.AttachGeneration != w.gen {
+			return errFenced
+		}
+		if err := w.write(t); err != nil {
+			return err
+		}
+		if err := w.save(t, w.state()); err != nil {
+			return err
+		}
+		t.s.LinkLostAt = &t.now
+		t.touch()
+		return nil
+	})
+	if err == nil {
+		w.buf = nil
+	} else if !errors.Is(err, errFenced) {
+		w.e.log.Warn("link loss not recorded", "session", w.id, "error", err)
 	}
 }
 
@@ -165,14 +357,32 @@ func (w *worker) nextTimer() time.Duration {
 	return max(time.Until(next), 0)
 }
 
-// update is Engine.update with the ownership check every worker write needs.
+// update is Engine.update with the ownership check every worker write
+// needs, and with the worker's state stored beside whatever fn writes. Once
+// that is committed the agent's side is told how far it reaches.
 func (w *worker) update(fn func(t *txn) error) error {
-	return w.e.update(w.e.ctx, w.id, func(t *txn) error {
+	seq := w.seq
+	err := w.e.update(w.e.ctx, w.id, func(t *txn) error {
 		if t.s == nil || t.s.AttachGeneration != w.gen {
 			return errFenced
 		}
-		return fn(t)
+		if err := fn(t); err != nil {
+			return err
+		}
+		if t.s.AttachGeneration != w.gen {
+			return nil // the session ended in fn; nothing is carried on
+		}
+		if w.next != nil {
+			return w.save(t, *w.next)
+		}
+		return w.save(t, w.state())
 	})
+	w.next = nil
+	if err == nil && seq > w.acked {
+		w.acked = seq
+		w.link.Ack(seq)
+	}
+	return err
 }
 
 // failed reports whether err ends the worker, logging what is unexpected.
@@ -194,7 +404,7 @@ func (w *worker) sync() bool {
 	var cancel, resume bool
 	var answers []answer
 	err := w.update(func(t *txn) error {
-		start, cancel, resume, answers = nil, false, false, nil
+		start, cancel, resume, answers, w.next = nil, false, false, nil, nil
 		cmds, err := t.tx.Commands()
 		if err != nil {
 			return err
@@ -235,6 +445,10 @@ func (w *worker) sync() bool {
 				}
 				start = &Turn{RunID: run.ID, Messages: input.Messages, Input: input}
 				w.deadline = *run.DeadlineAt
+				if c.Kind == store.CommandPrompt {
+					// A new turn starts from nothing.
+					w.next = &carry{}
+				}
 				if c.Kind == store.CommandResume {
 					resume = true
 					if answers, err = t.answers(run.ID, input.Resume); err != nil {
@@ -333,6 +547,13 @@ func (w *worker) begin(runID string, answers []answer) bool {
 
 // handle acts on one signal from the agent.
 func (w *worker) handle(sig Signal) bool {
+	if sig.Err != nil && sig.Dropped {
+		// Only the connection is gone. The agent attaches again, here or
+		// elsewhere, and what it said since the last write comes with it.
+		w.e.log.Info("agent link dropped", "session", w.id, "error", sig.Err)
+		w.unlink()
+		return false
+	}
 	if sig.Err != nil {
 		err := w.update(func(t *txn) error {
 			if err := w.write(t); err != nil {
@@ -340,8 +561,12 @@ func (w *worker) handle(sig Signal) bool {
 			}
 			return t.failSession(RunErrorAgentLost, "The agent was lost: "+sig.Err.Error())
 		})
+		w.over = err == nil
 		w.failed(err, "agent lost")
 		return false
+	}
+	if sig.Seq > 0 {
+		w.seq, w.linkState = sig.Seq, sig.State
 	}
 	if w.runID == "" && w.suspended {
 		// The turn waits for answers: what it does is kept for the run
@@ -363,6 +588,7 @@ func (w *worker) handle(sig Signal) bool {
 		if sig.End != nil {
 			w.heldEnd = sig.End
 		}
+		w.soon()
 		return true
 	}
 	if w.runID == "" {
@@ -375,6 +601,7 @@ func (w *worker) handle(sig Signal) bool {
 			w.draining, w.drainAt = false, time.Time{}
 			return w.sync()
 		}
+		w.soon()
 		return true
 	}
 	for i := range sig.Events {
@@ -426,16 +653,25 @@ func (w *worker) handle(sig Signal) bool {
 		}
 		return w.end(ending{status: api.RunStatusSucceeded, outcome: "success", result: w.result}, false)
 	}
-	if len(w.buf) > 0 && w.flushAt.IsZero() {
+	w.soon()
+	return true
+}
+
+// soon schedules a write of what the worker has gathered, so that the
+// agent's side can let go of it.
+func (w *worker) soon() {
+	if w.flushAt.IsZero() && (len(w.buf) > 0 || w.seq > w.acked) {
 		w.flushAt = time.Now().Add(w.e.cfg.FlushInterval)
 	}
-	return true
 }
 
 // write appends the buffered events inside a transaction.
 func (w *worker) write(t *txn) error {
 	if w.runID == "" || len(w.buf) == 0 {
 		return nil
+	}
+	if w.next != nil {
+		return errors.New("engine: events written after the state they lead to was fixed")
 	}
 	if t.s.ActiveRunID != w.runID {
 		return errFenced
@@ -452,19 +688,18 @@ func (w *worker) write(t *txn) error {
 			return err
 		}
 	}
-	state, err := json.Marshal(w.open)
-	if err != nil {
-		return err
-	}
-	t.s.TranslatorState, t.s.LastActivityAt = state, &t.now
+	t.s.LastActivityAt = &t.now
 	t.touch()
-	return nil
+	// What is open now is what whoever ends the run has to close.
+	return w.save(t, w.state())
 }
 
 // flush writes the buffered events.
 func (w *worker) flush() bool {
 	err := w.update(w.write)
 	if err != nil {
+		// Tried again shortly; the agent's side keeps what is not stored.
+		w.flushAt = time.Now().Add(w.e.cfg.PollInterval)
 		return !w.failed(err, "flush")
 	}
 	w.buf, w.flushAt = nil, time.Time{}
@@ -476,10 +711,16 @@ func (w *worker) flush() bool {
 func (w *worker) end(how ending, stillBusy bool) bool {
 	how.usage = usageSince(w.usage, w.reported)
 	closed := false
+	// The state the run's end leaves: nothing open, the turn's usage
+	// accounted for, its questions gone.
+	after := w.state()
+	after.Open, after.Reported, after.Asks, after.Draining = bridge.Open{}, w.usage, nil, stillBusy
 	err := w.update(func(t *txn) error {
+		w.next = nil
 		if err := w.write(t); err != nil {
 			return err
 		}
+		w.next = &after
 		run, err := t.activeRun()
 		if err != nil {
 			return err
@@ -497,7 +738,9 @@ func (w *worker) end(how ending, stillBusy bool) bool {
 		return nil
 	})
 	if err != nil {
-		// Whatever went wrong, the worker cannot keep a run it failed to end.
+		// Whatever went wrong, the worker cannot keep a run it failed to
+		// end. It lets go of the agent, whose next worker starts from what
+		// is stored and is told the rest again.
 		w.failed(err, "end run")
 		return false
 	}
@@ -505,6 +748,7 @@ func (w *worker) end(how ending, stillBusy bool) bool {
 	w.flushAt, w.deadline, w.graceAt = time.Time{}, time.Time{}, time.Time{}
 	w.reported = w.usage
 	if closed {
+		w.over = true
 		return false
 	}
 	if stillBusy {
@@ -539,6 +783,7 @@ func (w *worker) tick() bool {
 		err := w.update(func(t *txn) error {
 			return t.failSession(RunErrorAgent, "The agent did not stop when asked to.")
 		})
+		w.over = err == nil
 		w.failed(err, "give up on agent")
 		return false
 	case due(w.flushAt):
@@ -555,10 +800,14 @@ func (w *worker) interrupt() bool {
 	for i := range asks {
 		interruptIDs[i] = ids.New("int")
 	}
+	after := w.state()
+	after.Open, after.Reported, after.Asks, after.Suspended = bridge.Open{}, w.usage, nil, true
 	err := w.update(func(t *txn) error {
+		w.next = nil
 		if err := w.write(t); err != nil {
 			return err
 		}
+		w.next = &after
 		run, err := t.activeRun()
 		if err != nil {
 			return err

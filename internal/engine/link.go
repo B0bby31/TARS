@@ -20,8 +20,27 @@ type Link interface {
 	// Signals delivers what the agent does, in order. A signal with Err set
 	// is the last one.
 	Signals() <-chan Signal
-	// Close drops the link.
+	// Checkpoint is where the link stands before its first signal.
+	Checkpoint() Checkpoint
+	// Ack says that the effects of every signal up to seq are stored, so
+	// the agent's side need not keep what led to them.
+	Ack(seq int64)
+	// Close drops the link for good.
 	Close()
+	// Detach drops the link and lets the agent attach again, to this
+	// replica or another.
+	Detach()
+}
+
+// Checkpoint is a point from which another link to the same agent can go
+// on: everything up to Seq has been turned into signals, and State is what
+// the link knew then. A link that cannot be resumed has neither.
+type Checkpoint struct {
+	Seq   int64
+	State json.RawMessage
+	// Resumed says the link continues an earlier one from a checkpoint,
+	// rather than having set the agent up.
+	Resumed bool
 }
 
 // Turn is the part of a run the agent has not seen.
@@ -46,6 +65,13 @@ type Signal struct {
 	End *TurnEnd
 	// Err is set when the link has failed.
 	Err error
+	// Dropped, with Err, says only the connection is gone: the agent may
+	// attach again and go on from the last checkpoint.
+	Dropped bool
+	// Seq and State are the link's checkpoint after this signal; see
+	// Checkpoint. Seq is 0 for a link that cannot be resumed.
+	Seq   int64
+	State json.RawMessage
 }
 
 // TurnEnd is how a turn ended.

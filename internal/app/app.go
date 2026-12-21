@@ -203,7 +203,8 @@ func New(cfg Config) *App {
 	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
 	serveAttach := func(backend attach.Backend) {
 		internal.Handle("GET "+relay.AttachPath, &attach.Server{
-			Backend: backend, Servers: a.controlServers, Attach: a.Engine.Attach, Failed: a.Engine.StartupFailed, Logger: cfg.Logger,
+			Backend: backend, Servers: a.controlServers, Attach: a.Engine.Attach, Resume: a.Engine.Checkpoint,
+			Failed: a.Engine.StartupFailed, Lost: a.Engine.AgentLost, Logger: cfg.Logger,
 		})
 	}
 	switch {
@@ -242,6 +243,13 @@ func (s sessions) Annotate(ctx context.Context, id string, runtime map[string]an
 
 // Start runs the engine's loops.
 func (a *App) Start() { a.Engine.Start() }
+
+// Abort ends the replica as a crash would: nothing is stored, and agents
+// are cut off without a word. Tests use it to play one out.
+func (a *App) Abort() {
+	a.Engine.Abort()
+	a.store.Close()
+}
 
 // Close stops the engine and closes the store.
 func (a *App) Close() {

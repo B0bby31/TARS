@@ -90,8 +90,8 @@ func asked(t *testing.T, l *acplink.Link, reply engine.Answer, step fakeharness.
 				if err := l.Answer(context.Background(), ask.RequestID, reply); err != nil {
 					t.Fatal(err)
 				}
-				if err := l.Answer(context.Background(), ask.RequestID, reply); err == nil {
-					t.Fatal("a question was answered twice")
+				if err := l.Answer(context.Background(), "no-such-request", reply); err == nil {
+					t.Fatal("a question nobody asked was answered")
 				}
 			}
 			if sig.End != nil || sig.Err != nil {

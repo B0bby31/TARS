@@ -61,6 +61,9 @@ type Session struct {
 	TranslatorState json.RawMessage
 	// AgentSessionID is the harness's own session identifier.
 	AgentSessionID string
+	// LinkLostAt is when the session's agent link dropped with nothing yet
+	// in its place; nil while a link is held or none is expected.
+	LinkLostAt *time.Time
 	// ControlTokenHash is the SHA-256, in hex, of the token that lets the
 	// session's agent call /mcp. Empty when it has none.
 	ControlTokenHash string

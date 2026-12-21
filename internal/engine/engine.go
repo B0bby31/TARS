@@ -122,6 +122,12 @@ type Config struct {
 	// InterruptTTL is how long an interrupt can be resolved; afterwards it
 	// can only be abandoned. Zero means for as long as the session lives.
 	InterruptTTL time.Duration
+	// RelayGrace is how long a session waits for an agent whose connection
+	// dropped to attach again before it is given up as lost.
+	RelayGrace time.Duration
+	// Leader, when set, says whether this replica does the work only one
+	// replica should: reaping and pruning. Nil means it always does.
+	Leader func() bool
 	// StartupTimeout is how long a session may stay in starting.
 	StartupTimeout time.Duration
 	// ReapInterval is how often lifecycle deadlines are checked.
@@ -156,6 +162,7 @@ func (c *Config) defaults() {
 	}
 	def(&c.CancelGrace, 10*time.Second)
 	def(&c.StopTimeout, 2*time.Minute)
+	def(&c.RelayGrace, time.Minute)
 	def(&c.StartupTimeout, 5*time.Minute)
 	def(&c.ReapInterval, time.Second)
 	def(&c.PollInterval, 2*time.Second)
@@ -182,9 +189,10 @@ type Engine struct {
 	workers map[string]*worker
 	stopped bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup // the loops
+	workersWG sync.WaitGroup
 }
 
 // New builds an engine. Call Start to run its loops.
@@ -216,9 +224,18 @@ func (e *Engine) Start() {
 		e.wg.Add(1)
 		e.loop(store.TopicAdmission, e.cfg.PollInterval, e.admit)
 	}
+	// Reaping and pruning are for one replica at a time. Both re-check under
+	// the session lock, so the overlap a change of leader allows is harmless.
+	leading := func(fn func(context.Context)) func(context.Context) {
+		return func(ctx context.Context) {
+			if e.cfg.Leader == nil || e.cfg.Leader() {
+				fn(ctx)
+			}
+		}
+	}
 	e.wg.Add(2)
-	e.loop("", e.cfg.ReapInterval, e.reap)
-	e.loop("", e.cfg.PruneInterval, e.prune)
+	e.loop("", e.cfg.ReapInterval, leading(e.reap))
+	e.loop("", e.cfg.PruneInterval, leading(e.prune))
 }
 
 // loop calls fn on every wake-up of topic and at least every interval.
@@ -245,9 +262,23 @@ func (e *Engine) loop(topic string, interval time.Duration, fn func(context.Cont
 	}()
 }
 
-// Stop ends the loops and drops every agent link without touching session
-// state, as a replica does when it shuts down.
-func (e *Engine) Stop() {
+// Holds reports whether this replica holds the session's agent link.
+func (e *Engine) Holds(sessionID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.workers[sessionID] != nil
+}
+
+// Stop ends the replica's part in every session, as a shutdown does: each
+// worker stores what it has, notes that its link is gone and lets its agent
+// attach elsewhere. Then the loops end.
+func (e *Engine) Stop() { e.stop(true) }
+
+// Abort ends the replica the way a crash would: links are cut without a
+// word and nothing is stored.
+func (e *Engine) Abort() { e.stop(false) }
+
+func (e *Engine) stop(graceful bool) {
 	e.mu.Lock()
 	e.stopped = true
 	workers := make([]*worker, 0, len(e.workers))
@@ -255,10 +286,16 @@ func (e *Engine) Stop() {
 		workers = append(workers, w)
 	}
 	e.mu.Unlock()
-	e.cancel()
+	if !graceful {
+		e.cancel()
+	}
 	for _, w := range workers {
+		w.aborted.Store(!graceful)
+		w.leaving.Store(graceful)
 		w.shutdown()
 	}
+	e.workersWG.Wait()
+	e.cancel()
 	e.wg.Wait()
 }
 

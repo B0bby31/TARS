@@ -3,6 +3,7 @@ package bridge
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/b0bby31/tars/internal/acp"
@@ -232,6 +233,8 @@ func (t *Translator) tool(u acp.Update, out *[]agui.Event) {
 			Type: agui.EventTypeToolCallResult, ToolCallID: u.ToolCallID, MessageID: "result-" + u.ToolCallID,
 			Content: agui.Text(toolOutput(call, u.Status)),
 		})
+		// Nothing of a finished call is needed again but that it finished.
+		call.content, call.output = nil, nil
 	}
 }
 
@@ -240,7 +243,7 @@ func (t *Translator) seal(id string, call *toolCall, out *[]agui.Event) {
 	if !present(call.input) {
 		input = "{}"
 	}
-	call.sealed = true
+	call.sealed, call.input = true, nil
 	*out = append(*out,
 		agui.Event{Type: agui.EventTypeToolCallArgs, ToolCallID: id, Delta: agui.Text(input)},
 		agui.Event{Type: agui.EventTypeToolCallEnd, ToolCallID: id})
@@ -305,6 +308,66 @@ func (t *Translator) Suspend() []agui.Event {
 		t.seal(id, t.tools[id], &out)
 	}
 	return out
+}
+
+// translatorState is a Translator between two updates, as it is handed from
+// one replica to another.
+type translatorState struct {
+	Text       string               `json:"text,omitempty"`
+	TextKey    string               `json:"textKey,omitempty"`
+	Reasoning  string               `json:"reasoning,omitempty"`
+	ThoughtKey string               `json:"thoughtKey,omitempty"`
+	Tools      map[string]toolState `json:"tools,omitempty"`
+	Used       []string             `json:"used,omitempty"`
+}
+
+type toolState struct {
+	Input   json.RawMessage `json:"input,omitempty"`
+	Content json.RawMessage `json:"content,omitempty"`
+	Output  json.RawMessage `json:"output,omitempty"`
+	Sealed  bool            `json:"sealed,omitempty"`
+	Done    bool            `json:"done,omitempty"`
+}
+
+// State returns what another Translator needs to go on from here.
+func (t *Translator) State() json.RawMessage {
+	st := translatorState{Text: t.text, TextKey: t.textKey, Reasoning: t.reasoning, ThoughtKey: t.thoughtKey}
+	if len(t.tools) > 0 {
+		st.Tools = make(map[string]toolState, len(t.tools))
+		for id, c := range t.tools {
+			st.Tools[id] = toolState{Input: c.input, Content: c.content, Output: c.output, Sealed: c.sealed, Done: c.done}
+		}
+	}
+	for key := range t.used {
+		st.Used = append(st.Used, key)
+	}
+	sort.Strings(st.Used)
+	raw, _ := json.Marshal(st)
+	return raw
+}
+
+// Restore puts the translator where State left another.
+func (t *Translator) Restore(raw json.RawMessage) error {
+	var st translatorState
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return err
+		}
+	}
+	*t = Translator{NewID: t.NewID, text: st.Text, textKey: st.TextKey, reasoning: st.Reasoning, thoughtKey: st.ThoughtKey}
+	for id, c := range st.Tools {
+		if t.tools == nil {
+			t.tools = map[string]*toolCall{}
+		}
+		t.tools[id] = &toolCall{input: c.Input, content: c.Content, output: c.Output, sealed: c.Sealed, done: c.Done}
+	}
+	for _, key := range st.Used {
+		if t.used == nil {
+			t.used = map[string]bool{}
+		}
+		t.used[key] = true
+	}
+	return nil
 }
 
 // unsealed lists the tool calls whose arguments were never sent, in a
