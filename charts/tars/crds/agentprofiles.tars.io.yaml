@@ -1,0 +1,191 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: agentprofiles.tars.io
+spec:
+  group: tars.io
+  names:
+    kind: AgentProfile
+    listKind: AgentProfileList
+    plural: agentprofiles
+    singular: agentprofile
+    shortNames:
+      - ap
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Harness
+          type: string
+          jsonPath: .spec.brain.harness
+        - name: Provider
+          type: string
+          jsonPath: .spec.hands.provider
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - brain
+                - hands
+              properties:
+                description:
+                  type: string
+                brain:
+                  type: object
+                  required:
+                    - harness
+                    - image
+                  properties:
+                    harness:
+                      type: string
+                    image:
+                      type: string
+                    auth:
+                      type: object
+                      properties:
+                        secretMount:
+                          type: object
+                          required:
+                            - secretName
+                          properties:
+                            secretName:
+                              type: string
+                        secretEnvRef:
+                          type: object
+                          required:
+                            - secretName
+                          properties:
+                            secretName:
+                              type: string
+                    model:
+                      type: string
+                    effort:
+                      type: string
+                    sessionMeta:
+                      description: Sent to the harness as _meta of ACP session/new, unread by the orchestrator.
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    skills:
+                      type: array
+                      items:
+                        type: object
+                        required:
+                          - skillPackRef
+                          - path
+                        properties:
+                          skillPackRef:
+                            type: string
+                          path:
+                            type: string
+                policy:
+                  type: string
+                policyFrom:
+                  type: object
+                  required:
+                    - skillPackRef
+                    - path
+                  properties:
+                    skillPackRef:
+                      type: string
+                    path:
+                      type: string
+                hands:
+                  type: object
+                  required:
+                    - provider
+                  properties:
+                    provider:
+                      type: string
+                    warmpool:
+                      type: string
+                    namespace:
+                      type: string
+                    workspaceDir:
+                      type: string
+                    mcpPort:
+                      type: integer
+                      minimum: 1
+                      maximum: 65535
+                    mcpPath:
+                      type: string
+                    readOnly:
+                      type: boolean
+                    allowedTools:
+                      type: array
+                      items:
+                        type: string
+                orchestration:
+                  type: object
+                  properties:
+                    allowSpawn:
+                      type: boolean
+                    maxChildren:
+                      type: integer
+                      minimum: 1
+                    allowedChildProfiles:
+                      type: array
+                      items:
+                        type: string
+                    resolveChildInterrupts:
+                      type: boolean
+                outputSchema:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                promptTemplate:
+                  type: string
+                sandbox:
+                  description: Where the profile's session sandboxes come from.
+                  type: object
+                  required:
+                    - warmPool
+                  properties:
+                    warmPool:
+                      description: The SandboxWarmPool, in the sandbox namespace, that sessions claim from.
+                      type: string
+                      minLength: 1
+                    hibernate:
+                      description: The pool's sandboxes keep the workspace and the harness's sessions on volume claims, so sessions can hibernate.
+                      type: boolean
+                    liveViews:
+                      description: The live views the pool's sandboxes serve.
+                      type: array
+                      items:
+                        type: string
+                        enum:
+                          - vnc
+                          - terminal_pty
+                limits:
+                  description: Session lifecycle bounds in seconds. What is left out takes the orchestrator's default.
+                  type: object
+                  properties:
+                    defaultRunTimeoutSeconds:
+                      type: integer
+                      minimum: 1
+                    maxRunTimeoutSeconds:
+                      type: integer
+                      minimum: 1
+                    defaultIdleTtlSeconds:
+                      type: integer
+                      minimum: 0
+                    maxIdleTtlSeconds:
+                      type: integer
+                      minimum: 0
+                    maxLifetimeSeconds:
+                      type: integer
+                      minimum: 1

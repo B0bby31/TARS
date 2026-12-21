@@ -2,6 +2,8 @@
 
 **Today** `deploy/` holds the session API's manifests, applied by Flux; they **have not been applied to a cluster**. `deploy/e2e/app/` is the kind overlay: the fake harness, no Kata, no Cilium policies.
 
+`charts/tars/` is a Helm chart that renders the same objects from values: pools and profiles are derived from one another, and the orchestrator's Role from the workspaces. It **has not been installed on a cluster**. The e2e scripts still use `deploy/`; keep the two in step until one replaces the other.
+
 ## Namespaces
 
 | Namespace | Contents |

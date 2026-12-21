@@ -1,0 +1,24 @@
+{{- $root := . -}}
+{{- range $name, $profile := .Values.profiles }}
+{{- if $profile }}
+{{- $pool := include "tars.pool" (list $root (index $root.Values.sandboxes.pools $profile.pool)) | fromYaml }}
+{{- if $pool.enabled }}
+{{- $hands := dict "provider" ($pool.hands.enabled | ternary "agent-sandbox" "none") }}
+{{- if and $pool.hands.enabled $pool.hands.readOnly }}{{ $_ := set $hands "readOnly" true }}{{ end }}
+{{- $sandbox := dict "warmPool" (printf "tars-session-%s" $profile.pool) }}
+{{- if $pool.persistence.enabled }}{{ $_ := set $sandbox "hibernate" true }}{{ end }}
+{{- with (include "tars.poolViews" $pool | fromYamlArray) }}{{ $_ := set $sandbox "liveViews" . }}{{ end }}
+{{- $spec := dict "brain" (dict "harness" $pool.harness "image" (include "tars.brainImage" (list $root $pool))) "hands" $hands "sandbox" $sandbox }}
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: {{ $name }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "tars.labels" $root | nindent 4 }}
+spec:
+  {{- mergeOverwrite $spec (deepCopy ($profile.spec | default dict)) | toYaml | nindent 2 }}
+{{- end }}
+{{- end }}
+{{- end }}
