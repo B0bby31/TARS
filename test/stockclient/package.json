@@ -1,0 +1,12 @@
+{
+  "name": "tars-stock-client-test",
+  "private": true,
+  "type": "module",
+  "description": "Drives the session API with an unmodified AG-UI client.",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "dependencies": {
+    "@ag-ui/client": "1.0.6"
+  }
+}

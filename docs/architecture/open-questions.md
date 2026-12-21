@@ -56,7 +56,10 @@ Authentication is one shared token, and clients choose `threadId`. Multi-tenant 
 None blocks a phase. TARS's behaviour is stated for each.
 
 - **Logs after the sandbox is gone.** `GET .../logs` has no stated behaviour once the execution environment is gone, and no `501`. TARS returns an empty snapshot.
-- **Malformed list and stream parameters.** `openapi.yaml` documents `422` for `GET /sessions` only. A bad `limit`, `cursor`, `afterSeq` or `Last-Event-ID` on any other endpoint has no documented response. TARS answers `422 INVALID_INPUT` everywhere, following [api-spec.md §2.6](../api/api-spec.md).
+- **Malformed parameters and bodies.** `openapi.yaml` documents `422` for `GET /sessions` and `POST /sessions` only. A bad `limit`, `cursor`, `afterSeq`, `Last-Event-ID`, `compact`, `cascade`, `tail` or `follow`, or a malformed `POST .../cancel` body, has no documented response. TARS answers `422 INVALID_INPUT` everywhere (`400` for unparseable JSON), following [api-spec.md §2.6](../api/api-spec.md).
+- **Unknown profile.** §2.6 lists a missing profile under `404 NOT_FOUND`, but `POST /sessions` documents no `404`. TARS answers `422 INVALID_INPUT`.
+- **A run with nothing new.** A request whose `messages` only repeats the history, with no `resume`, is not addressed. TARS answers `422 INVALID_INPUT`.
+- **Unknown routes and methods.** The error table has no `405`. TARS answers `404 NOT_FOUND`.
 - **`sessions: false`.** The flag exists, but no session endpoint documents `501`. TARS always reports `true`.
 
 ## Deferred

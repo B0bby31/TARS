@@ -1,0 +1,237 @@
+// Package httpapi serves the v1 REST and SSE API over the session engine,
+// with the conventions of api-spec.md §2: authentication, the error
+// envelope, pagination and content negotiation.
+package httpapi
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/internal/stream"
+	"github.com/b0bby31/tars/pkg/api"
+)
+
+const (
+	defaultLimit = 50
+	maxLimit     = 200
+	// maxBody bounds a request body.
+	maxBody = 16 << 20
+)
+
+// Server is the public API of one replica.
+type Server struct {
+	Engine *engine.Engine
+	// Token is the bearer token every request must carry.
+	Token string
+	// Backend and Version are reported by GET /v1/capabilities.
+	Backend string
+	Version string
+	Stream  stream.Options
+	Logger  *slog.Logger
+}
+
+func (s *Server) store() store.Store { return s.Engine.Store() }
+
+func (s *Server) log() *slog.Logger {
+	if s.Logger != nil {
+		return s.Logger
+	}
+	return slog.Default()
+}
+
+// Handler returns the API's routes.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	route := func(pattern string, h func(http.ResponseWriter, *http.Request) error) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if err := h(w, r); err != nil {
+				s.writeError(w, r, err)
+			}
+		})
+	}
+	caps := s.Engine.Capabilities()
+	gated := func(on bool, what string, h func(http.ResponseWriter, *http.Request) error) func(http.ResponseWriter, *http.Request) error {
+		return func(w http.ResponseWriter, r *http.Request) error {
+			// A disabled feature answers 501 whatever it is asked about.
+			if !on {
+				return engine.Errorf(http.StatusNotImplemented, api.CodeCapabilityUnsupported, "%s is not supported by this backend", what)
+			}
+			return h(w, r)
+		}
+	}
+	unbuilt := func(http.ResponseWriter, *http.Request) error {
+		return engine.Errorf(http.StatusNotImplemented, api.CodeCapabilityUnsupported, "not supported by this backend")
+	}
+
+	route("GET /v1/capabilities", s.getCapabilities)
+	route("GET /v1/profiles", s.listProfiles)
+	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", unbuilt))
+	route("GET /v1/interrupts", gated(caps.Interrupts, "interrupts", unbuilt))
+	route("GET /v1/events", s.fleetEvents)
+
+	route("GET /v1/sessions", s.listSessions)
+	route("POST /v1/sessions", s.postSession)
+	route("GET /v1/sessions/{sessionId}", s.getSession)
+	route("GET /v1/sessions/{sessionId}/tree", gated(caps.SessionTrees, "sessionTrees", unbuilt))
+	route("GET /v1/sessions/{sessionId}/messages", s.getMessages)
+	route("GET /v1/sessions/{sessionId}/runs", s.listRuns)
+	route("GET /v1/sessions/{sessionId}/runs/{runId}", s.getRun)
+	route("POST /v1/sessions/{sessionId}/cancel", s.postCancel)
+	route("POST /v1/sessions/{sessionId}/close", s.postClose)
+	route("GET /v1/sessions/{sessionId}/events", s.sessionEvents)
+	route("GET /v1/sessions/{sessionId}/logs", s.getLogs)
+
+	views := len(caps.LiveViews) > 0
+	route("GET /v1/sessions/{sessionId}/views", gated(views, "liveViews", unbuilt))
+	route("POST /v1/sessions/{sessionId}/views/{viewId}/token", gated(views, "liveViews", unbuilt))
+	route("GET /v1/sessions/{sessionId}/artifacts", gated(caps.Artifacts, "artifacts", unbuilt))
+	route("GET /v1/sessions/{sessionId}/artifacts/{artifactId}", gated(caps.Artifacts, "artifacts", unbuilt))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if p := recover(); p != nil && p != http.ErrAbortHandler {
+				s.log().Error("panic in handler", "path", r.URL.Path, "panic", p)
+				s.writeError(w, r, errors.New("panic"))
+			}
+		}()
+		if !strings.HasPrefix(r.URL.Path, "/v1/") {
+			s.writeError(w, r, engine.Errorf(http.StatusNotFound, api.CodeNotFound, "no such route"))
+			return
+		}
+		if !s.authenticated(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="tars"`)
+			s.writeError(w, r, engine.Errorf(http.StatusUnauthorized, api.CodeUnauthenticated, "a valid bearer token is required"))
+			return
+		}
+		if _, pattern := mux.Handler(r); pattern == "" {
+			s.writeError(w, r, engine.Errorf(http.StatusNotFound, api.CodeNotFound, "no such route: %s %s", r.Method, r.URL.Path))
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) authenticated(r *http.Request) bool {
+	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || s.Token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(token)), []byte(s.Token)) == 1
+}
+
+// principal names the caller. With one shared token there is only one.
+func (s *Server) principal(*http.Request) string { return "" }
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// writeError sends the error envelope.
+func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var e *engine.Error
+	switch {
+	case errors.As(err, &e):
+	case errors.Is(err, store.ErrInvalidCursor):
+		e = engine.Errorf(http.StatusUnprocessableEntity, api.CodeInvalidInput, "cursor is not valid")
+	case errors.Is(err, store.ErrNotFound):
+		e = engine.Errorf(http.StatusNotFound, api.CodeNotFound, "not found")
+	default:
+		if r.Context().Err() != nil {
+			return // the client has gone
+		}
+		s.log().Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+		e = engine.Errorf(http.StatusInternalServerError, api.CodeInternalError, "an unexpected error occurred")
+	}
+	writeJSON(w, e.Status, api.ErrorEnvelope{Error: api.ErrorEnvelopeError{Code: e.Code, Message: e.Message, Details: e.Details}})
+}
+
+func invalid(format string, args ...any) error {
+	return engine.Errorf(http.StatusUnprocessableEntity, api.CodeInvalidInput, format, args...)
+}
+
+// page reads limit and cursor.
+func page(r *http.Request) (store.Page, error) {
+	p := store.Page{Limit: defaultLimit, Cursor: r.URL.Query().Get("cursor")}
+	if raw := r.URL.Query().Get("limit"); raw != "" || r.URL.Query().Has("limit") {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return p, invalid("limit must be a positive integer")
+		}
+		p.Limit = min(n, maxLimit)
+	}
+	return p, nil
+}
+
+// boolParam reads a boolean query parameter.
+func boolParam(r *http.Request, name string, def bool) (bool, error) {
+	if !r.URL.Query().Has(name) {
+		return def, nil
+	}
+	switch r.URL.Query().Get(name) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return def, invalid("%s must be true or false", name)
+}
+
+// cursorParam reads the stream cursor from afterSeq or Last-Event-ID. given
+// is false when the request carries neither.
+func cursorParam(r *http.Request) (seq int64, given bool, err error) {
+	raw, name := r.Header.Get("Last-Event-ID"), "Last-Event-ID"
+	if r.URL.Query().Has("afterSeq") {
+		raw, name = r.URL.Query().Get("afterSeq"), "afterSeq"
+	} else if raw == "" {
+		return 0, false, nil
+	}
+	seq, perr := strconv.ParseInt(raw, 10, 64)
+	if perr != nil || seq < 0 {
+		return 0, false, invalid("%s must be a non-negative integer", name)
+	}
+	return seq, true, nil
+}
+
+// accepts reports whether the request asks for a media type.
+func accepts(r *http.Request, mediaType string) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept"), ",") {
+		if t, _, err := mime.ParseMediaType(strings.TrimSpace(part)); err == nil && t == mediaType {
+			return true
+		}
+	}
+	return false
+}
+
+// readBody reads a bounded request body.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return nil, invalid("the request body is larger than %d bytes", maxBody)
+		}
+		return nil, engine.Errorf(http.StatusBadRequest, api.CodeInvalidInput, "the request body could not be read")
+	}
+	return body, nil
+}
+
+func cursorExpired(pruned int64) error {
+	e := engine.Errorf(http.StatusGone, api.CodeCursorExpired, "the cursor is older than the earliest retained event; reconnect without one")
+	e.Details = map[string]any{"prunedThroughSeq": pruned}
+	return e
+}

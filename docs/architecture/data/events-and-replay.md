@@ -52,6 +52,7 @@ A connection with no cursor replays from the earliest retained run, then goes li
 
 - If the first run has not started, the stream stays open with keepalives.
 - With `?compact=true` (the default here), completed deltas are merged on the fly into frames stamped with the highest sequence they cover. Stored rows are never rewritten.
+- Only **adjacent** deltas of one message or tool call are merged. A frame with id `N` then still means everything up to `N` was delivered, so a client may resume from any frame it received.
 - A resume with a cursor is never compacted.
 - `RUN_STARTED.input.messages` is stored trimmed to the messages that run introduced.
 

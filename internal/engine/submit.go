@@ -1,0 +1,269 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/b0bby31/tars/internal/ids"
+	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/pkg/agui"
+	"github.com/b0bby31/tars/pkg/api"
+)
+
+// DefaultProfile is used by a request that names none.
+const DefaultProfile = "default"
+
+// idempotencyPath scopes Idempotency-Key records to their endpoint.
+const idempotencyPath = "POST /v1/sessions"
+
+// Submission is an accepted run.
+type Submission struct {
+	Session *store.Session
+	Run     *store.Run
+	// AfterSeq is the cursor from which the session's events are this run's.
+	AfterSeq int64
+}
+
+func conflict(code, format string, args ...any) *Error {
+	return Errorf(http.StatusConflict, code, format, args...)
+}
+
+// Submit accepts a run, creating the session when the thread is new. A
+// request seen before returns what it created the first time.
+func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, req *Request) (*Submission, error) {
+	caps := e.cfg.Capabilities
+	in := &req.Input
+	switch {
+	case len(in.Resume) > 0 && !caps.Interrupts:
+		return nil, unsupported("resume (interrupts)")
+	case req.Options.Workspace != nil && !caps.Workspaces:
+		return nil, unsupported("workspace selection (workspaces)")
+	case req.Options.Lifecycle != nil && req.Options.Lifecycle.OnIdle == api.OnIdleHibernate && !caps.Hibernation:
+		return nil, unsupported("lifecycle.onIdle \"hibernate\" (hibernation)")
+	}
+
+	queueFull := false
+	if limit := e.cfg.MaxQueuedSessions; limit > 0 {
+		if _, err := e.store.GetSession(ctx, in.ThreadID); errors.Is(err, store.ErrNotFound) {
+			queued, err := e.store.CountSessions(ctx, api.SessionStatusQueued)
+			if err != nil {
+				return nil, err
+			}
+			queueFull = queued >= limit
+		}
+	}
+
+	var out *Submission
+	err := e.update(ctx, in.ThreadID, func(t *txn) error {
+		out = &Submission{}
+		replay := func(runID string) error {
+			run, err := t.tx.Run(runID)
+			if err != nil {
+				return err
+			}
+			out.Session, out.Run = t.s, run
+			out.AfterSeq = t.s.NextSeq - 1
+			if run.StartSeq > 0 {
+				out.AfterSeq = run.StartSeq - 1
+			}
+			return nil
+		}
+
+		if idempotencyKey != "" {
+			rec, err := t.tx.Idempotency(principal, idempotencyPath, idempotencyKey)
+			switch {
+			case err == nil && (rec.RequestHash != req.Hash || t.s == nil):
+				return conflict(api.CodeIdempotencyConflict, "Idempotency-Key was already used with a different request.")
+			case err == nil:
+				return replay(rec.RunID)
+			case !errors.Is(err, store.ErrNotFound):
+				return err
+			}
+		}
+		if t.s != nil {
+			run, err := t.tx.Run(in.RunID)
+			switch {
+			case err == nil && run.RequestHash == req.Hash:
+				return replay(run.ID)
+			case err == nil:
+				return conflict(api.CodeRunIDConflict, "Run %q already exists in this session with a different request body.", in.RunID)
+			case !errors.Is(err, store.ErrNotFound):
+				return err
+			}
+		}
+
+		var known []string
+		if t.s == nil {
+			if queueFull {
+				return Errorf(http.StatusTooManyRequests, api.CodeConcurrencyLimit, "The admission queue is full.")
+			}
+			if err := t.createSession(principal, req); err != nil {
+				return err
+			}
+		} else {
+			if err := t.checkExisting(req); err != nil {
+				return err
+			}
+			index, err := t.tx.MessageIndex()
+			if err != nil {
+				return err
+			}
+			for _, ref := range index {
+				known = append(known, ref.ID)
+			}
+		}
+
+		// The request must repeat the conversation so far, by id and order.
+		for i, id := range known {
+			if i >= len(in.Messages) || in.Messages[i].ID != id {
+				got := any(nil)
+				if i < len(in.Messages) {
+					got = in.Messages[i].ID
+				}
+				e := conflict(api.CodeHistoryMismatch, "messages does not match the session's history at index %d; fetch GET /v1/sessions/%s/messages.", i, in.ThreadID)
+				e.Details = map[string]any{"index": i, "expectedMessageId": id, "receivedMessageId": got}
+				return e
+			}
+		}
+		fresh := in.Messages[len(known):]
+		if len(fresh) == 0 && len(in.Resume) == 0 {
+			return invalid("messages carries nothing new for the agent to act on")
+		}
+		if err := t.checkResume(in.Resume); err != nil {
+			return err
+		}
+
+		trimmed := *in
+		trimmed.Messages = fresh
+		stored, err := json.Marshal(trimmed)
+		if err != nil {
+			return err
+		}
+		t.s.RunOrdinal++
+		run := &store.Run{
+			SessionID: t.s.ID, ID: in.RunID, Ordinal: t.s.RunOrdinal, ParentRunID: in.ParentRunID,
+			Status: api.RunStatusQueued, CreatedAt: t.now, RequestHash: req.Hash, Input: stored,
+		}
+		t.tx.PutRun(run)
+		t.fleetRun(run)
+		kind := store.CommandPrompt
+		if len(in.Resume) > 0 {
+			kind = store.CommandResume
+		}
+		t.tx.PutCommand(store.Command{ID: ids.New("cmd"), SessionID: t.s.ID, Kind: kind, RunID: run.ID, CreatedAt: t.now})
+		if idempotencyKey != "" {
+			t.tx.PutIdempotency(store.IdempotencyRecord{
+				Principal: principal, Path: idempotencyPath, Key: idempotencyKey, RequestHash: req.Hash,
+				SessionID: t.s.ID, RunID: run.ID, ExpiresAt: t.now.Add(e.cfg.IdempotencyTTL),
+			})
+		}
+
+		t.s.ActiveRunID, t.s.LatestRunID = run.ID, run.ID
+		switch t.s.Status {
+		case api.SessionStatusIdle, api.SessionStatusAwaitingInterrupt:
+			t.setStatus(api.SessionStatusRunning)
+		case api.SessionStatusHibernated:
+			// Waking goes through admission like a new session.
+			t.setStatus(api.SessionStatusQueued)
+			t.s.QueuedAt = &t.now
+		}
+		t.touch()
+		out.Session, out.Run, out.AfterSeq = t.s, run, t.s.NextSeq-1
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// createSession builds the session row for a new thread.
+func (t *txn) createSession(principal string, req *Request) error {
+	name := DefaultProfile
+	if req.Options.Profile != nil {
+		name = *req.Options.Profile
+	}
+	profile, ok := t.e.profiles.Get(name)
+	if !ok {
+		// POST /v1/sessions documents no 404, so an unknown profile is an
+		// invalid option.
+		e := invalid("profile %q does not exist", name)
+		e.Details = map[string]any{"profile": name}
+		return e
+	}
+	if !profile.Runnable {
+		e := Errorf(http.StatusUnprocessableEntity, api.CodeProfileNotRunnable, "Profile %q cannot run at the moment.", name)
+		e.Details = map[string]any{"profile": name, "problems": append([]string{}, profile.Problems...)}
+		return e
+	}
+	lifecycle, lerr := resolveLifecycle(profile.Limits, req.Options.Lifecycle)
+	if lerr != nil {
+		return lerr
+	}
+	snapshot, err := json.Marshal(profile)
+	if err != nil {
+		return err
+	}
+	expires := t.now.Add(seconds(lifecycle.MaxLifetimeSeconds))
+	t.s = &store.Session{
+		ID: req.Input.ThreadID, Profile: name, Status: api.SessionStatusQueued, Lifecycle: lifecycle,
+		CreatedBy: principal, CreatedAt: t.now, ExpiresAt: &expires, QueuedAt: &t.now,
+		ProfileSnapshot: snapshot, NextSeq: 1,
+	}
+	return t.e.placeWorkspace(t.s, req.Options.Workspace)
+}
+
+// checkExisting applies the rules for a run on a session that exists.
+func (t *txn) checkExisting(req *Request) error {
+	s := t.s
+	switch {
+	case s.Status == api.SessionStatusClosed || s.Status == api.SessionStatusError:
+		return conflict(api.CodeSessionClosed, "Session %q is %s and accepts no further runs.", s.ID, s.Status)
+	case s.ActiveRunID != "":
+		e := conflict(api.CodeRunAlreadyActive, "Run %q is still active in this session.", s.ActiveRunID)
+		e.Details = map[string]any{"activeRunId": s.ActiveRunID}
+		return e
+	}
+	// Session options are fixed at creation; repeating them is allowed.
+	o := req.Options
+	if o.Profile != nil && *o.Profile != s.Profile {
+		return invalid("forwardedProps.session.profile cannot change on an existing session (it is %q)", s.Profile)
+	}
+	if w := o.Workspace; w != nil {
+		if s.Workspace == nil || w.WorkspaceID != s.Workspace.WorkspaceID ||
+			(w.Ref != "" && w.Ref != s.Workspace.Ref) || (w.BranchPrefix != "" && w.BranchPrefix != s.Workspace.BranchPrefix) {
+			return invalid("forwardedProps.session.workspace cannot change on an existing session")
+		}
+	}
+	if l := o.Lifecycle; l != nil {
+		var profile api.Profile
+		if err := json.Unmarshal(s.ProfileSnapshot, &profile); err != nil {
+			return err
+		}
+		same := func(v *int64, current int64) bool { return v == nil || *v == current }
+		if !same(l.RunTimeoutSeconds, s.Lifecycle.RunTimeoutSeconds) || !same(l.IdleTTLSeconds, s.Lifecycle.IdleTTLSeconds) ||
+			(l.MaxLifetimeSeconds != nil && min(*l.MaxLifetimeSeconds, profile.Limits.MaxLifetimeSeconds) != s.Lifecycle.MaxLifetimeSeconds) ||
+			(l.OnIdle != "" && l.OnIdle != s.Lifecycle.OnIdle) {
+			return invalid("forwardedProps.session.lifecycle cannot change on an existing session")
+		}
+	}
+	return nil
+}
+
+// checkResume validates resume entries against the pending interrupts.
+func (t *txn) checkResume(resume []agui.ResumeEntry) error {
+	if t.s.Status != api.SessionStatusAwaitingInterrupt {
+		if len(resume) > 0 {
+			return invalid("resume was sent, but the session has no pending interrupt")
+		}
+		return nil
+	}
+	return invalid("the session is awaiting an interrupt; resume must cover every pending interrupt")
+}
+
+// placeWorkspace resolves the workspace of a new session.
+func (e *Engine) placeWorkspace(s *store.Session, w *api.SessionOptionsWorkspace) error {
+	return nil
+}
