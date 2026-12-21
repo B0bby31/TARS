@@ -60,6 +60,35 @@ func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	// The cursor is the position of the last item returned.
+	after := -1
+	if p.Cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(p.Cursor)
+		if err != nil {
+			return store.ErrInvalidCursor
+		}
+		if after, err = strconv.Atoi(string(raw)); err != nil || after < 0 {
+			return store.ErrInvalidCursor
+		}
+	}
+	all := s.Engine.Workspaces()
+	out := api.WorkspaceList{Items: []api.Workspace{}}
+	for i := after + 1; i < len(all); i++ {
+		if len(out.Items) == p.Limit {
+			out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(i - 1)))
+			break
+		}
+		out.Items = append(out.Items, all[i])
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
 var sessionStatuses = map[api.SessionStatus]bool{
 	api.SessionStatusQueued: true, api.SessionStatusStarting: true, api.SessionStatusIdle: true, api.SessionStatusRunning: true,
 	api.SessionStatusAwaitingInterrupt: true, api.SessionStatusHibernated: true, api.SessionStatusClosed: true, api.SessionStatusError: true,

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"github.com/b0bby31/tars/internal/acp"
 	"github.com/b0bby31/tars/internal/acplink"
 	"github.com/b0bby31/tars/internal/attach"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/internal/store"
 )
 
@@ -34,6 +36,10 @@ type Runtime struct {
 	Runner []string
 	// Harness is the ACP harness command.
 	Harness []string
+	// ResultTool is the command of the result tool, such as
+	// ["tars-brain-runner", "result-tool"]. Without it, profiles with an
+	// outputSchema cannot hand a result in.
+	ResultTool []string
 	// AttachURL is where relays reach this orchestrator's attach listener.
 	AttachURL string
 	// Root holds one workspace directory per session; it is created.
@@ -56,10 +62,13 @@ type Runtime struct {
 }
 
 type agent struct {
-	cmd   *exec.Cmd
-	dir   string
-	token string // hash
-	done  chan struct{}
+	cmd *exec.Cmd
+	dir string
+	// tmp holds the result socket, on a path short enough for one.
+	tmp    string
+	schema json.RawMessage // the profile's outputSchema, if any
+	token  string          // hash
+	done   chan struct{}
 }
 
 var _ attach.Backend = (*Runtime)(nil)
@@ -95,16 +104,30 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	}
 	token := hex.EncodeToString(secret[:])
 
+	var profile struct {
+		OutputSchema json.RawMessage `json:"outputSchema"`
+	}
+	_ = json.Unmarshal(s.ProfileSnapshot, &profile)
+	tmp, err := os.MkdirTemp("", "tars-")
+	if err != nil {
+		return err
+	}
+	socket := filepath.Join(tmp, "result.sock")
+
 	args := append(append(append([]string{}, r.Runner[1:]...), "--"), r.Harness...)
 	cmd := exec.Command(r.Runner[0], args...)
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), r.Env...),
-		"TARS_ATTACH_URL="+r.AttachURL, "TARS_ATTACH_TOKEN="+token, "TARS_WORKSPACE_DIR="+dir)
+		"TARS_ATTACH_URL="+r.AttachURL, "TARS_ATTACH_TOKEN="+token, "TARS_WORKSPACE_DIR="+dir,
+		resulttool.EnvSocket+"="+socket)
 	cmd.Stderr = r.Stderr
 	if cmd.Stderr == nil {
 		cmd.Stderr = os.Stderr
 	}
-	a := &agent{cmd: cmd, dir: dir, token: hash(token), done: make(chan struct{})}
+	a := &agent{cmd: cmd, dir: dir, tmp: tmp, token: hash(token), done: make(chan struct{})}
+	if len(profile.OutputSchema) > 0 && string(profile.OutputSchema) != "null" {
+		a.schema = profile.OutputSchema
+	}
 	// Registered and started under one lock: the credential must be known
 	// before the relay dials, and Release must see a started process.
 	r.mu.Lock()
@@ -114,6 +137,7 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	if err := cmd.Start(); err != nil {
 		r.mu.Unlock()
 		_ = os.RemoveAll(dir)
+		_ = os.RemoveAll(tmp)
 		return fmt.Errorf("start the relay: %w", err)
 	}
 	r.agents[s.ID], r.tokens[a.token] = a, s.ID
@@ -149,6 +173,7 @@ func (r *Runtime) forget(sessionID string, a *agent) bool {
 	r.mu.Unlock()
 	if current {
 		_ = os.RemoveAll(a.dir)
+		_ = os.RemoveAll(a.tmp)
 	}
 	return current
 }
@@ -210,5 +235,15 @@ func (r *Runtime) Setup(_ context.Context, sessionID string) (attach.Setup, erro
 	if a == nil {
 		return attach.Setup{}, errors.New("the session has no relay")
 	}
-	return attach.Setup{ACP: acplink.Setup{Cwd: a.dir, MCPServers: r.MCPServers, ClientVersion: r.Version}}, nil
+	servers := append([]acp.MCPServer(nil), r.MCPServers...)
+	if a.schema != nil && len(r.ResultTool) > 0 {
+		servers = append(servers, acp.MCPServer{
+			Name: resulttool.ServerName, Command: r.ResultTool[0], Args: r.ResultTool[1:],
+			Env: []acp.NameValue{
+				{Name: resulttool.EnvSchema, Value: string(a.schema)},
+				{Name: resulttool.EnvSocket, Value: filepath.Join(a.tmp, "result.sock")},
+			},
+		})
+	}
+	return attach.Setup{ACP: acplink.Setup{Cwd: a.dir, MCPServers: servers, ClientVersion: r.Version}}, nil
 }

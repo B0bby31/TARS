@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/pkg/contract"
 )
 
@@ -25,7 +26,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <seed-home|run|auth|relay>")
+		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <seed-home|run|auth|relay|result-tool>")
 		os.Exit(2)
 	}
 
@@ -39,8 +40,10 @@ func main() {
 		err = runAgyAuth()
 	case "relay":
 		err = runRelay(os.Args[2:])
+	case "result-tool":
+		err = resulttool.Main(context.Background())
 	default:
-		err = fmt.Errorf("unknown subcommand %q (expected seed-home, run, auth or relay)", os.Args[1])
+		err = fmt.Errorf("unknown subcommand %q (expected seed-home, run, auth, relay or result-tool)", os.Args[1])
 	}
 
 	if err != nil {

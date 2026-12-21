@@ -33,7 +33,7 @@ func conflict(code, format string, args ...any) *Error {
 // Submit accepts a run, creating the session when the thread is new. A
 // request seen before returns what it created the first time.
 func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, req *Request) (*Submission, error) {
-	caps := e.cfg.Capabilities
+	caps := e.Capabilities()
 	in := &req.Input
 	switch {
 	case len(in.Resume) > 0 && !caps.Interrupts:
@@ -212,7 +212,7 @@ func (t *txn) createSession(principal string, req *Request) error {
 		CreatedBy: principal, CreatedAt: t.now, ExpiresAt: &expires, QueuedAt: &t.now,
 		ProfileSnapshot: snapshot, NextSeq: 1,
 	}
-	return t.e.placeWorkspace(t.s, req.Options.Workspace)
+	return t.e.placeWorkspace(t.s, profile, req.Options.Workspace)
 }
 
 // checkExisting applies the rules for a run on a session that exists.
@@ -261,9 +261,4 @@ func (t *txn) checkResume(resume []agui.ResumeEntry) error {
 		return nil
 	}
 	return invalid("the session is awaiting an interrupt; resume must cover every pending interrupt")
-}
-
-// placeWorkspace resolves the workspace of a new session.
-func (e *Engine) placeWorkspace(s *store.Session, w *api.SessionOptionsWorkspace) error {
-	return nil
 }

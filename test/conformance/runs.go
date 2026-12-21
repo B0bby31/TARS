@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/b0bby31/tars/internal/fakeharness"
 	"github.com/b0bby31/tars/pkg/agui"
@@ -23,6 +24,7 @@ func init() {
 		Check{Name: "sessions/close", Needs: scripted, Run: checkClose},
 		Check{Name: "sessions/options", Needs: needsSessions, Run: checkSessionOptions},
 		Check{Name: "sessions/list", Needs: scripted, Run: checkSessionList},
+		Check{Name: "sessions/workspace", Needs: all(needsSessions, needsScripted, needsWorkspaces), Run: checkSessionWorkspace},
 	)
 }
 
@@ -531,6 +533,12 @@ func decodeProfiles(res *Response) ([]api.Profile, string, error) {
 	return list.Items, list.NextCursor, err
 }
 
+func decodeSessions(res *Response) ([]api.Session, string, error) {
+	var list api.SessionList
+	err := res.Decode(&list)
+	return list.Items, list.NextCursor, err
+}
+
 func checkSessionList(ctx context.Context, e *Env) error {
 	var p problems
 	var threads []string
@@ -606,6 +614,83 @@ func checkSessionList(ctx context.Context, e *Env) error {
 	}
 	if len(none) != 0 {
 		p.addf("?profile= with an unknown profile lists %d sessions", len(none))
+	}
+	return p.err()
+}
+
+// checkSessionWorkspace: a session created on a workspace records it, with
+// the ref and branch it works on; the workspace cannot change afterwards,
+// and the list can be filtered by it.
+func checkSessionWorkspace(ctx context.Context, e *Env) error {
+	var p problems
+	var list api.WorkspaceList
+	res, err := e.Get(ctx, "/v1/workspaces")
+	if err != nil {
+		return err
+	}
+	if err := res.Decode(&list); err != nil {
+		return err
+	}
+	if len(list.Items) == 0 {
+		return skipf("the backend lists no workspaces")
+	}
+	ws := list.Items[0]
+	post := func(body any) (*Response, error) { return e.Do(ctx, http.MethodPost, "/v1/sessions", body) }
+
+	res, err = post(runInput(newID("ws"), "r1", []any{userMessage("m1", say("hi"))}, object{"workspace": object{"workspaceId": "no-such-workspace"}}))
+	if err := expectInvalidInput(res, err); err != nil {
+		p.addf("an unknown workspace: %v", err)
+	}
+	res, err = post(runInput(newID("ws"), "r1", []any{userMessage("m1", say("hi"))}, object{"workspace": object{"workspaceId": ws.WorkspaceID, "ref": "bad ref; rm -rf"}}))
+	if err := expectInvalidInput(res, err); err != nil {
+		p.addf("an unusable ref: %v", err)
+	}
+
+	id := newID("ws")
+	options := object{"workspace": object{"workspaceId": ws.WorkspaceID, "ref": "release-1", "branchPrefix": "conf/"}}
+	created, err := e.submit(ctx, runInput(id, "r1", []any{userMessage("m1", say("hi"))}, options))
+	if err != nil {
+		return err
+	}
+	defer e.closeSession(ctx, id)
+	got := created.Session.Workspace
+	switch {
+	case got == nil:
+		p.addf("the session has no workspace")
+	case got.WorkspaceID != ws.WorkspaceID || got.Location != ws.Location || got.Ref != "release-1" || got.BranchPrefix != "conf/":
+		p.addf("the session's workspace is %+v", *got)
+	case !strings.HasPrefix(got.BranchName, "conf/") || len(got.BranchName) <= len("conf/"):
+		p.addf("branchName %q does not start with the branch prefix", got.BranchName)
+	}
+	if _, err := e.runDone(ctx, id, "r1"); err != nil {
+		return err
+	}
+	history, err := e.history(ctx, id, userMessage("m2", say("again")))
+	if err != nil {
+		return err
+	}
+	res, err = post(runInput(id, "r2", history, object{"workspace": object{"workspaceId": ws.WorkspaceID, "ref": "another"}}))
+	if err := expectInvalidInput(res, err); err != nil {
+		p.addf("a changed workspace ref on an existing session: %v", err)
+	}
+	// Repeating the original options is allowed.
+	if _, err := e.submit(ctx, runInput(id, "r2", history, options)); err != nil {
+		p.addf("repeating the original workspace options: %v", err)
+	}
+
+	sessions, err := listAll(ctx, e, "/v1/sessions?workspaceId="+ws.WorkspaceID, 50, decodeSessions)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, s := range sessions {
+		found = found || s.SessionID == id
+		if s.Workspace == nil || s.Workspace.WorkspaceID != ws.WorkspaceID {
+			p.addf("?workspaceId=%s returned session %q of another workspace", ws.WorkspaceID, s.SessionID)
+		}
+	}
+	if !found {
+		p.addf("?workspaceId=%s did not return the session created on it", ws.WorkspaceID)
 	}
 	return p.err()
 }

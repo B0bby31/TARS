@@ -90,7 +90,7 @@ func runSessions() int {
 			root = filepath.Join(os.TempDir(), "tars-agents")
 		}
 		cfg.Local = &app.LocalAgents{
-			Runner: runner, Harness: harness, Root: root,
+			Runner: runner, Harness: harness, Root: root, ResultTool: []string{runner[0], "result-tool"},
 			AttachURL: "ws://" + net.JoinHostPort(host, port) + relay.AttachPath,
 		}
 		agent = harness[0]
