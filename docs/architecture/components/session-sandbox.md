@@ -2,7 +2,7 @@
 
 Every session that holds compute runs in one `agent-sandbox` `Sandbox`: one pod in its own Kata VM, in `agent-sandboxes`, with two containers ([ADR 0003](../decisions/0003-session-sandbox.md)).
 
-**Today:** the task API still runs the Brain as a `Job` and Hands as a separate sandbox. The session sandbox below is built (`internal/runtime/kube`, `deploy/sessions/`, `build/session-brain.Dockerfile`) and tested against fake Kubernetes clients with real relay and harness processes; **it has not run on a cluster**, with or without Kata. Not built: `seed-home` for the new image, the harness-state volume, the Meta-Orchestrator variant.
+**Today:** the task API still runs the Brain as a `Job` and Hands as a separate sandbox. The session sandbox below is built (`internal/runtime/kube`, `deploy/sessions/`, `build/session-brain.Dockerfile`) and tested against fake Kubernetes clients with real relay and harness processes; **it has not run on a cluster**, with or without Kata. Not built: `seed-home` for the new image, the harness-state volume.
 
 ## The pod
 
@@ -75,7 +75,7 @@ Pod identity is standard Kubernetes but **still untested here under Kata**. If i
 | --- | --- |
 | Worker | `brain` + `hands` |
 | Read-only profile | `brain` + `hands` with `HANDS_READ_ONLY` |
-| Meta-Orchestrator | `brain` only. Same namespace; its network policy adds the orchestrator's public port for `/mcp`. |
+| Meta-Orchestrator | `brain` only (`tars-session-lead`, profile `lead`, `hands.provider: none`). Same namespace; the label `tars.io/control-plane: "true"` adds the orchestrator's public port for `/mcp` to its network policy. |
 
 ## Failures
 

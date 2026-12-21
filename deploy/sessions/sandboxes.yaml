@@ -307,3 +307,91 @@ spec:
   replicas: 1
   sandboxTemplateRef:
     name: tars-session-readonly
+---
+# A sandbox for agents that delegate: a Brain and nothing else. It has no
+# Hands, no workspace and no repository token; its tools are the control
+# plane, which its label lets it reach (see network-policies.yaml).
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: tars-session-lead
+  namespace: agent-sandboxes
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        tars.io/role: session-sandbox
+        tars.io/control-plane: "true"
+    spec:
+      runtimeClassName: kata
+      nodeSelector:
+        tars.io/node-pool: sandboxes
+      tolerations:
+        - key: tars.io/sandbox
+          operator: Exists
+          effect: NoSchedule
+      serviceAccountName: tars-sandbox
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: brain
+          image: ghcr.io/b0bby31/tars/session-brain:latest
+          env:
+            - name: TARS_ATTACH_URL
+              value: ws://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/acp/attach
+            - name: TARS_ATTACH_TOKEN_FILE
+              value: /var/run/secrets/tars/attach/token
+          envFrom:
+            - secretRef:
+                name: tars-brain-credentials
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Empty: the harness needs a directory to run in.
+            - name: workspace
+              mountPath: /workspace
+              readOnly: true
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: attach-token
+              mountPath: /var/run/secrets/tars/attach
+              readOnly: true
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: brain-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: brain-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: attach-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-attach
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: tars-session-lead
+  namespace: agent-sandboxes
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: tars-session-lead

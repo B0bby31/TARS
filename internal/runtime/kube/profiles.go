@@ -132,6 +132,12 @@ func sandboxOf(spec *v1alpha1.AgentProfile) Sandbox {
 	return out
 }
 
+// ResolvesChildInterrupts implements engine.ChildInterruptPolicy.
+func (p *Profiles) ResolvesChildInterrupts(name string) bool {
+	spec, ok := p.spec(name)
+	return ok && spec.Spec.Orchestration != nil && spec.Spec.Orchestration.ResolveChildInterrupts
+}
+
 // UsesWorkspace reports whether a profile works on a repository: one
 // without Hands does not.
 func (p *Profiles) UsesWorkspace(name string) bool {
@@ -185,8 +191,8 @@ func (p *Profiles) convert(in *v1alpha1.AgentProfile) api.Profile {
 	case !p.poolExists(sandbox.WarmPool):
 		out.Problems = append(out.Problems, fmt.Sprintf("warm pool %q does not exist in namespace %s", sandbox.WarmPool, p.sandboxNamespace))
 	}
-	if out.Orchestration.AllowSpawn {
-		out.Warnings = append(out.Warnings, "spawning child sessions is not available yet")
+	if o := out.Orchestration; o.AllowSpawn && len(o.AllowedChildProfiles) == 0 {
+		out.Warnings = append(out.Warnings, "spec.orchestration.allowSpawn is set but allowedChildProfiles is empty")
 	}
 	out.Runnable = len(out.Problems) == 0
 	return out

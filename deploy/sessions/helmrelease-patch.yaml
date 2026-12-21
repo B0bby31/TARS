@@ -19,6 +19,8 @@ spec:
               # Never exposed outside the cluster.
               TARS_INTERNAL_ADDR: ":8081"
               TARS_WORKSPACES_FILE: /etc/tars/workspaces/workspaces.json
+              # Where agents that delegate reach /mcp: this release's Service.
+              TARS_CONTROL_URL: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080/mcp
               TARS_MAX_ACTIVE_SESSIONS: "4"
               TARS_MAX_QUEUED_SESSIONS: "16"
             probes:

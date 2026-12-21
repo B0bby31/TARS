@@ -40,7 +40,7 @@ The orchestrator gains read access to those Secrets. Minting short-lived tokens 
 
 ## `/mcp` token
 
-An opaque random value minted per Meta-Orchestrator session and sent in ACP `session/new`. Only its hash is stored. See [control-plane MCP](../protocols/control-plane-mcp.md#authentication).
+An opaque value minted per Meta-Orchestrator session, 256 random bits behind the session's id, and sent in ACP `session/new`. Only its SHA-256 is stored, on the session row; a new attach replaces it and the end of the session clears it. See [control-plane MCP](../protocols/control-plane-mcp.md#authentication).
 
 ## Viewer token
 

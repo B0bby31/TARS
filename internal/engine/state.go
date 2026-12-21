@@ -132,6 +132,18 @@ func (t *txn) fleetRun(run *store.Run) {
 	})
 }
 
+// orphan sees to the children of a session that is ending, however it
+// ends: they are closed once the change has committed. Close does this
+// itself when asked to cascade, so that it can report failures.
+func (t *txn) orphan() {
+	t.s.ControlTokenHash = ""
+	if _, ok := maySpawn(t.s); !ok || t.keepChildren {
+		return
+	}
+	id, e := t.s.ID, t.e
+	t.later(func() { go e.closeChildren(id) })
+}
+
 // openInterrupt records a pending interrupt and announces it.
 func (t *txn) openInterrupt(i *store.Interrupt) {
 	t.tx.PutInterrupt(i)
@@ -407,6 +419,7 @@ func (t *txn) closeSession(expired bool) error {
 	if err := t.abandonInterrupts(); err != nil {
 		return err
 	}
+	t.orphan()
 	t.setStatus(api.SessionStatusClosed)
 	t.s.ClosedAt = &t.now
 	return t.detach()
@@ -426,6 +439,7 @@ func (t *txn) failSession(code, message string) error {
 	if err := t.abandonInterrupts(); err != nil {
 		return err
 	}
+	t.orphan()
 	t.setStatus(api.SessionStatusError)
 	t.s.ErrorMessage = message
 	return t.detach()

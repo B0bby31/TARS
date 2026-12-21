@@ -61,6 +61,9 @@ type Session struct {
 	TranslatorState json.RawMessage
 	// AgentSessionID is the harness's own session identifier.
 	AgentSessionID string
+	// ControlTokenHash is the SHA-256, in hex, of the token that lets the
+	// session's agent call /mcp. Empty when it has none.
+	ControlTokenHash string
 	// LastCompletedRunID and LastTerminalSeq describe the latest finished run.
 	LastCompletedRunID string
 	LastTerminalSeq    int64
@@ -275,8 +278,11 @@ type SessionTx interface {
 	Idempotency(principal, path, key string) (*IdempotencyRecord, error)
 	PutIdempotency(rec IdempotencyRecord)
 
-	// CountChildren counts sessions whose parent is this one.
-	CountChildren() (int, error)
+	// Parent returns another session and the number of its children that
+	// have not ended, and keeps that session locked until the transaction
+	// ends, so children of one parent are created one at a time. No
+	// transaction on a parent may lock a child.
+	Parent(id string) (*Session, int, error)
 }
 
 // Topics that wake subscribers. A wake-up means "look again" and nothing more.

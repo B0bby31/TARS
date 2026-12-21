@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/runtime/kube"
@@ -129,6 +130,17 @@ func runSessions() int {
 		}
 		if internalAddr = os.Getenv("TARS_INTERNAL_ADDR"); internalAddr == "" {
 			internalAddr = ":8081"
+		}
+	}
+	// Where agents that delegate reach the control plane. In a cluster it
+	// is the API's Service; here it defaults to this process.
+	if cfg.ControlURL = os.Getenv("TARS_CONTROL_URL"); cfg.ControlURL == "" && cfg.Kube == nil {
+		host, port, err := net.SplitHostPort(addr)
+		if err == nil {
+			if host == "" || host == "0.0.0.0" || host == "::" {
+				host = "127.0.0.1"
+			}
+			cfg.ControlURL = "http://" + net.JoinHostPort(host, port) + controlmcp.Path
 		}
 	}
 	a := app.New(cfg)

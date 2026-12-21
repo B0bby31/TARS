@@ -15,6 +15,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/b0bby31/tars/internal/acp"
 	"github.com/b0bby31/tars/internal/acplink"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/relay"
@@ -34,6 +35,9 @@ type Backend interface {
 	Setup(ctx context.Context, sessionID string) (Setup, error)
 }
 
+// Servers returns MCP servers a session gets besides those of its runtime.
+type Servers func(ctx context.Context, sessionID string) ([]acp.MCPServer, error)
+
 // Identity names an authenticated relay; its meaning is the Backend's.
 type Identity string
 
@@ -46,6 +50,8 @@ type Setup struct {
 // Server is the attach listener: it accepts relays, sets their harness up
 // over ACP and hands the resulting link to the engine.
 type Server struct {
+	// Servers, when set, adds MCP servers to every session's setup.
+	Servers Servers
 	Backend Backend
 	// Attach is engine.Engine.Attach.
 	Attach func(ctx context.Context, sessionID string, link engine.Link) error
@@ -151,6 +157,14 @@ func (s *Server) serve(who Identity, ws *websocket.Conn) {
 	if err != nil {
 		fail(err)
 		return
+	}
+	if s.Servers != nil {
+		more, err := s.Servers(ctx, sessionID)
+		if err != nil {
+			fail(err)
+			return
+		}
+		setup.ACP.MCPServers = append(setup.ACP.MCPServers, more...)
 	}
 	if err := t.write(relay.Frame{Start: &setup.Start}); err != nil {
 		fail(err)

@@ -71,6 +71,7 @@ None blocks a phase. TARS's behaviour is stated for each.
 - **Malformed parameters and bodies.** `openapi.yaml` documents `422` for `GET /sessions` and `POST /sessions` only. A bad `limit`, `cursor`, `afterSeq`, `Last-Event-ID`, `compact`, `cascade`, `tail` or `follow`, or a malformed `POST .../cancel` body, has no documented response. TARS answers `422 INVALID_INPUT` everywhere (`400` for unparseable JSON), following [api-spec.md §2.6](../api/api-spec.md).
 - **Unknown profile or workspace.** §2.6 lists a missing profile under `404 NOT_FOUND`, but `POST /sessions` documents no `404`. TARS answers `422 INVALID_INPUT` for both, and for a workspace on a profile that takes none.
 - **Resume.** An unknown `interruptId` has no documented `404` on `POST /sessions`; TARS answers `422`. A resuming run that also adds messages is not addressed; TARS answers `422`, since the agent's turn is waiting and takes no prompt. A resume `payload` that does not match `responseSchema` is `422` as well.
+- **Session trees.** The API has no way to create a child; children come from `/mcp` only. `?cascade` is specified for `POST .../close` alone; TARS also closes the children of a parent that ends by itself. `maxChildren` is read as a limit on open children, which is what `429 CONCURRENCY_LIMIT` suggests. Whether a profile lets a parent answer its children's interrupts is not in `Profile`.
 - **Log stream format.** The SSE form of `GET .../logs` has no schema. TARS sends `event: log` with the line as a JSON string.
 - **Workspace token.** `Workspace` has no field saying whether a repository is private. TARS exposes nothing about its token.
 - **A run with nothing new.** A request whose `messages` only repeats the history, with no `resume`, is not addressed. TARS answers `422 INVALID_INPUT`.
@@ -89,6 +90,7 @@ Not done, and all of it is in phase 4's "done when" and "verify first":
 - The Cilium policies in `deploy/sessions/`. `ingress: [{}]` as a deny-all is from Cilium's documentation.
 - Clone time for a real repository.
 - CI builds no `session-brain` image: workflow files could not be changed in this work.
+- The `lead` sandbox (phase 6): a Brain-only pod reaching `/mcp` on the API's port, and a real harness accepting an HTTP MCP server with an `Authorization` header from `session/new`.
 
 ## Deferred
 

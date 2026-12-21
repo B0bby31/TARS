@@ -130,6 +130,15 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) getTree(w http.ResponseWriter, r *http.Request) error {
+	tree, err := s.Engine.Tree(r.Context(), r.PathValue("sessionId"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, tree)
+	return nil
+}
+
 func (s *Server) listInterrupts(w http.ResponseWriter, r *http.Request) error {
 	p, err := page(r)
 	if err != nil {

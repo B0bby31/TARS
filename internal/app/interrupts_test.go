@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/fakeharness"
 	"github.com/b0bby31/tars/internal/store/postgres/pgtest"
@@ -21,9 +22,10 @@ func memoryReplica(t *testing.T, tune func(*engine.Config)) *replica {
 	if tune != nil {
 		tune(&cfg)
 	}
-	a := app.New(app.Config{Token: token, Engine: cfg, Stream: stream.Options{Keepalive: 100 * time.Millisecond}})
+	a := app.New(app.Config{Token: token, Profiles: testProfiles(), Engine: cfg, Stream: stream.Options{Keepalive: 100 * time.Millisecond}})
 	a.Start()
 	srv := httptest.NewServer(a.Handler)
+	a.SetControlURL(srv.URL + controlmcp.Path)
 	t.Cleanup(func() {
 		srv.CloseClientConnections()
 		srv.Close()

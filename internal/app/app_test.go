@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/internal/store/postgres/pgtest"
@@ -31,6 +32,7 @@ func conform(t *testing.T, st store.Store) {
 	a := app.New(app.Config{Token: "test-token", Store: st, Engine: fast(), Stream: stream.Options{Keepalive: 100 * time.Millisecond}})
 	a.Start()
 	srv := httptest.NewServer(a.Handler)
+	a.SetControlURL(srv.URL + controlmcp.Path)
 	t.Cleanup(func() {
 		srv.CloseClientConnections()
 		srv.Close()

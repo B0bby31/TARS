@@ -22,6 +22,8 @@ const workspace = "/workspace"
 
 // Runtime starts one fake harness per session.
 type Runtime struct {
+	// Servers, when set, returns the MCP servers of a session.
+	Servers func(ctx context.Context, sessionID string) ([]acp.MCPServer, error)
 	// Attach receives each agent's link; it is engine.Engine.Attach.
 	Attach func(ctx context.Context, sessionID string, link engine.Link) error
 	// StartDelay postpones each attach, for tests of the starting state.
@@ -70,7 +72,16 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 		_ = fakeharness.Run(run, fakeharness.Options{In: toHarness, Out: fromHarness, ExpectCwd: workspace, Exit: func(int) { stopAll() }})
 		stopAll()
 	}()
-	link, err := acplink.Open(ctx, acp.NewLineTransport(clientIn, clientOut, all), acplink.Setup{Cwd: workspace})
+	setup := acplink.Setup{Cwd: workspace}
+	if r.Servers != nil {
+		servers, err := r.Servers(ctx, s.ID)
+		if err != nil {
+			stopAll()
+			return err
+		}
+		setup.MCPServers = servers
+	}
+	link, err := acplink.Open(ctx, acp.NewLineTransport(clientIn, clientOut, all), setup)
 	if err != nil {
 		stopAll()
 		return err

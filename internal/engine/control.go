@@ -49,7 +49,8 @@ func (e *Engine) Cancel(ctx context.Context, sessionID, runID string) (*store.Se
 	return s, run, nil
 }
 
-// Close ends the session for good. Closing a closed session changes nothing.
+// Close ends the session for good, and with cascade its children. Closing
+// a closed session changes nothing about it.
 func (e *Engine) Close(ctx context.Context, sessionID string, cascade bool) (*store.Session, error) {
 	var s *store.Session
 	err := e.update(ctx, sessionID, func(t *txn) error {
@@ -57,10 +58,18 @@ func (e *Engine) Close(ctx context.Context, sessionID string, cascade bool) (*st
 			return NotFound("session", sessionID)
 		}
 		s = t.s
+		t.keepChildren = true // done below, where failures can be seen
 		return t.closeSession(false)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if cascade && s.Status == api.SessionStatusClosed {
+		// Also when the session was closed already: an earlier cascade may
+		// not have finished.
+		if _, ok := maySpawn(s); ok {
+			e.closeChildren(sessionID)
+		}
 	}
 	return s, nil
 }

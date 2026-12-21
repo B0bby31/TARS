@@ -26,6 +26,11 @@ patches:
       name: tars-session-readonly
     path: sandbox-template-patch.yaml
   - target:
+      group: extensions.agents.x-k8s.io
+      kind: SandboxTemplate
+      name: tars-session-lead
+    path: lead-template-patch.yaml
+  - target:
       kind: ConfigMap
       name: tars-workspaces
     path: workspaces-patch.yaml

@@ -278,6 +278,8 @@ type txn struct {
 	red   *bridge.Reducer
 	// after runs once the change has committed.
 	after []func()
+	// keepChildren stops the end of this session from ending its children.
+	keepChildren bool
 }
 
 // update runs fn as one state change. fn sees a nil session when it does not

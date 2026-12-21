@@ -164,6 +164,8 @@ If pod identity fails, fall back to a cold start with a per-session Secret.
 
 **Done when** a Meta-Orchestrator spawns two workers, waits for both and reports their results, and the guardrail tests pass.
 
+**Status:** done with scripted agents: as local relay and harness processes for the delegation itself, in memory for the guardrails, on PostgreSQL across two replicas for the child count. Not run on a cluster or with a real harness.
+
 ## Phase 7: Multi-replica hardening
 
 **Build**

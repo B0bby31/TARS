@@ -314,13 +314,20 @@ func (t *sessionTx) PutIdempotency(rec store.IdempotencyRecord) {
 		rec.Principal, rec.Path, rec.Key, rec.RequestHash, rec.SessionID, rec.RunID, rec.ExpiresAt)
 }
 
-func (t *sessionTx) CountChildren() (int, error) {
+func (t *sessionTx) Parent(id string) (*store.Session, int, error) {
 	if t.err != nil {
-		return 0, t.err
+		return nil, 0, t.err
+	}
+	parent, err := scanSession(t.tx.QueryRow(t.ctx, `SELECT `+sessionColumns+` FROM sessions WHERE session_id = $1 FOR UPDATE`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, err
 	}
 	var n int
-	err := t.tx.QueryRow(t.ctx, `SELECT count(*) FROM sessions WHERE parent_session_id = $1`, t.id).Scan(&n)
-	return n, err
+	err = t.tx.QueryRow(t.ctx, `SELECT count(*) FROM sessions WHERE parent_session_id = $1 AND status NOT IN ('closed', 'error')`, id).Scan(&n)
+	return parent, n, err
 }
 
 // commit writes the session, the events and the fleet events, and returns

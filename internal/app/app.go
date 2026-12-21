@@ -6,8 +6,11 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync"
 
+	"github.com/b0bby31/tars/internal/acp"
 	"github.com/b0bby31/tars/internal/attach"
+	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/httpapi"
 	"github.com/b0bby31/tars/internal/relay"
@@ -40,9 +43,13 @@ type Config struct {
 	Local *LocalAgents
 	// Kube, when set, runs agents in Kubernetes session sandboxes. Its
 	// Sessions field is filled in here.
-	Kube   *kube.Runtime
-	Stream stream.Options
-	Logger *slog.Logger
+	Kube *kube.Runtime
+	// ControlURL is where agents reach this deployment's control plane:
+	// the API's address followed by controlmcp.Path. Empty, sessions get
+	// no control plane and cannot spawn. SetControlURL changes it.
+	ControlURL string
+	Stream     stream.Options
+	Logger     *slog.Logger
 }
 
 // App is a running replica.
@@ -56,11 +63,54 @@ type App struct {
 	Runtime *inprocess.Runtime
 	local   *local.Runtime
 	store   store.Store
+
+	mu         sync.Mutex
+	controlURL string
 }
 
-// DevProfiles are the profiles of a deployment without a cluster: a default
-// profile, and one that cannot run.
-func DevProfiles() engine.StaticProfiles {
+// SetControlURL says where agents reach the control plane, for a listener
+// whose address is known only once it is up.
+func (a *App) SetControlURL(url string) {
+	a.mu.Lock()
+	a.controlURL = url
+	a.mu.Unlock()
+}
+
+// controlServers gives a session that may spawn its entry for the control
+// plane, with a token of its own. Other sessions get nothing.
+func (a *App) controlServers(ctx context.Context, sessionID string) ([]acp.MCPServer, error) {
+	a.mu.Lock()
+	url := a.controlURL
+	a.mu.Unlock()
+	if url == "" {
+		return nil, nil
+	}
+	token, err := a.Engine.ControlToken(ctx, sessionID)
+	if err != nil || token == "" {
+		return nil, err
+	}
+	return []acp.MCPServer{{
+		Type: "http", Name: controlmcp.ServerName, URL: url,
+		Headers: []acp.NameValue{{Name: "Authorization", Value: "Bearer " + token}},
+	}}, nil
+}
+
+// DevSet is a list of profiles of which LeadProfile may answer its
+// children's interrupts, which the public profile cannot say.
+type DevSet struct{ engine.StaticProfiles }
+
+// ResolvesChildInterrupts implements engine.ChildInterruptPolicy.
+func (DevSet) ResolvesChildInterrupts(profile string) bool { return profile == LeadProfile }
+
+// LeadProfile is the development profile that delegates.
+const LeadProfile = "lead"
+
+// DevProfiles are the profiles of a deployment without a cluster.
+func DevProfiles() DevSet { return DevSet{devStatic()} }
+
+// devStatic is a default profile, one that delegates to it, and one that
+// cannot run.
+func devStatic() engine.StaticProfiles {
 	limits := api.ProfileLimits{
 		DefaultRunTimeoutSeconds: 900, MaxRunTimeoutSeconds: 3600,
 		DefaultIdleTTLSeconds: 300, MaxIdleTTLSeconds: 1800, MaxLifetimeSeconds: 14400,
@@ -76,6 +126,11 @@ func DevProfiles() engine.StaticProfiles {
 			Name: engine.DefaultProfile, Description: "A scripted agent that runs inside the orchestrator.",
 			Runnable: true, Capabilities: caps(engine.DefaultProfile), Limits: limits,
 			Orchestration: api.ProfileOrchestration{AllowedChildProfiles: []string{}},
+		},
+		{
+			Name: LeadProfile, Description: "A scripted agent that delegates to child sessions and may answer their interrupts.",
+			Runnable: true, Capabilities: caps(LeadProfile), Limits: limits,
+			Orchestration: api.ProfileOrchestration{AllowSpawn: true, AllowedChildProfiles: []string{engine.DefaultProfile}, MaxChildren: 2},
 		},
 		{
 			Name: "unavailable", Description: "A profile that cannot run, for exercising clients.",
@@ -121,10 +176,11 @@ func New(cfg Config) *App {
 	}
 	// Every agent here speaks ACP, whose permission requests are interrupts.
 	cfg.Engine.Capabilities.Interrupts = true
+	cfg.Engine.Capabilities.SessionTrees = true
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}
-	a := &App{store: st}
+	a := &App{store: st, controlURL: cfg.ControlURL}
 	internal := http.NewServeMux()
 	// Probes go to the internal port: the API's port answers only the API.
 	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }
@@ -147,7 +203,7 @@ func New(cfg Config) *App {
 	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
 	serveAttach := func(backend attach.Backend) {
 		internal.Handle("GET "+relay.AttachPath, &attach.Server{
-			Backend: backend, Attach: a.Engine.Attach, Failed: a.Engine.StartupFailed, Logger: cfg.Logger,
+			Backend: backend, Servers: a.controlServers, Attach: a.Engine.Attach, Failed: a.Engine.StartupFailed, Logger: cfg.Logger,
 		})
 	}
 	switch {
@@ -162,7 +218,10 @@ func New(cfg Config) *App {
 		api.Logs = k.Logs
 	default:
 		a.Runtime.Attach = a.Engine.Attach
+		a.Runtime.Servers = a.controlServers
 	}
+	control := &controlmcp.Server{Engine: a.Engine, Logs: api.Logs, Version: Version}
+	api.Control, api.ControlPath = control.Handler(), controlmcp.Path
 	a.Handler, a.Internal = api.Handler(), internal
 	return a
 }
