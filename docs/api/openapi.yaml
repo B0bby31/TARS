@@ -4,7 +4,7 @@ jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: Agent Orchestration API
   version: 1.0.0
-  summary: Machine-readable contract for docs/api-spec.md (v1).
+  summary: Machine-readable contract for docs/api/api-spec.md (v1).
   description: |
     This document is the machine-readable companion of [api-spec.md](./api-spec.md).
     When the two disagree, api-spec.md is authoritative and this file has a bug.
@@ -118,6 +118,7 @@ paths:
                 $ref: "#/components/schemas/PendingInterruptList"
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
 
   /events:
     get:
@@ -317,6 +318,7 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
 
   /sessions/{sessionId}/messages:
     parameters:
@@ -1155,7 +1157,7 @@ components:
     # Live views & artifacts
     # ------------------------------------------------------------------
     LiveViewKind:
-      description: Extensible. Known values are `vnc` and `terminal_pty` (see `docs/live-views.md` for wire protocols).
+      description: Extensible. Known values are `vnc` and `terminal_pty` (see `docs/api/live-views.md` for wire protocols).
       type: string
       examples: [vnc, terminal_pty]
 

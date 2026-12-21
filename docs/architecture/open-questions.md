@@ -1,0 +1,60 @@
+# Open Questions
+
+What the design does not settle, and which [phase](./implementation-plan.md) each affects.
+
+| # | Question | Affects |
+| --- | --- | --- |
+| 1 | [Harness verification](#1-harness-verification) | Phase 3, then per harness |
+| 2 | [Workspace changes are not in the API](#2-workspace-changes-are-not-in-the-api) | A specification gap |
+| 3 | [Sandbox egress](#3-sandbox-egress) | Hardening |
+| 4 | [User identity](#4-user-identity) | Multi-tenant use |
+| 5 | [Specification gaps](#5-specification-gaps) | Nothing |
+
+## 1. Harness verification
+
+TARS supports two harnesses for now: `agy` and Claude. Checked on 2026-12-21 against their documentation and source. **Nothing was run**, so every "yes" still needs a hands-on test in phase 3.
+
+| Check | `agy` 1.5.30 | Claude (`claude-agent-acp` 0.118.1) |
+| --- | --- | --- |
+| ACP: prompt, cancel, permissions, `session/load` | Yes | Yes |
+| Runs without shell or runtime | Single binary; startup needs untested | Yes: two glibc binaries, no Node |
+| Read on, write and execute off | Yes, by deny rules | Yes: `tools: [Read, Grep, Glob]` |
+| Ignores project configuration | **No documented switch** | Yes: `settingSources: []`, `strictMcpConfig` |
+| Refuses symlinks out of the workspace | Undocumented for the workspace check | Yes: `blockReadsOutsideWorkingDirectories` checks the resolved path |
+| HTTP MCP servers with headers in `session/new` | Yes | Yes |
+| Session store in its own directory, so a volume can be mounted on it alone | Yes: `conversations/` | Yes: `projects/` |
+
+What this means:
+
+- **Claude fits the design as written.** It is the strongest candidate on paper.
+- **`agy`, the current harness, has two gaps.** It must be 1.5.30 or later, since earlier versions ignored deny rules under ACP. And it loads rules, MCP server lists and hooks from `.agents/` in the workspace. Hooks need `sh` and so cannot run in the Brain image; whether a workspace MCP list is honoured under ACP is the first thing to test.
+- **Hibernation works by mounting the harness-state volume on the session subdirectory only,** leaving the rest of `$HOME`, credentials included, on the `emptyDir`.
+
+OpenCode and Codex were also checked and set aside: OpenCode does not resolve symlinks, and Codex has no native file reading and needs Node.
+
+Still to do, hands-on, per harness: start in the distroless image with a read-only root; confirm the model sees no write or execute tool; plant the symlink; plant hostile project configuration; confirm `session/load` replay.
+
+## 2. Workspace changes are not in the API
+
+A client cannot ask what a session changed: no changed-files view, no diff, no commit or pull-request reference. This needs a specification revision. Additive candidates:
+
+- A reserved activity type for file changes in the stream.
+- A capability-gated `GET /v1/sessions/{sessionId}/changes`, plus commit and pull-request references on `Run`.
+
+On TARS the data must originate in Hands and travel through tool results, since the orchestrator cannot ask Hands.
+
+## 3. Sandbox egress
+
+Sandboxes have `world:443` and a repository token, so the repository can be exfiltrated. A per-profile FQDN allowlist (registries, the git host, the model provider) would close most of it.
+
+## 4. User identity
+
+Authentication is one shared token, and clients choose `threadId`. Multi-tenant use needs an identity source (OIDC), ownership on sessions, and authorisation on every session-scoped endpoint, the fleet feed and the interrupt inbox.
+
+## 5. Specification gaps
+
+One remains: `GET .../logs` has no stated behaviour once the execution environment is gone, and no `501`. TARS returns an empty snapshot.
+
+## Deferred
+
+Decided, work postponed: native editing in the Brain ([ADR 0008](./decisions/0008-brain-reads-natively.md)); Meta-Orchestrator network hardening; `specVersion` in capabilities ([ADR 0006](./decisions/0006-api-versioning.md)); an A2A adapter; interactive live views; history editing.

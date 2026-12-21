@@ -123,7 +123,7 @@ Canonical error codes:
 | `401` | `UNAUTHENTICATED` | Missing or invalid Bearer token. |
 | `403` | `FORBIDDEN` | Caller lacks permission for the target session (including a `threadId` that belongs to another principal's session), profile, or child spawn rule. |
 | `404` | `NOT_FOUND` | Session, run, profile, workspace, interrupt, view, or artifact not found. |
-| `409` | `SESSION_CLOSED` | Attempted to start a run, cancel, or attach a view on a `closed` session. |
+| `409` | `SESSION_CLOSED` | Attempted to start a run, cancel, or attach a view on a session that is `closed` or in `error`. |
 | `409` | `RUN_ALREADY_ACTIVE` | Attempted `POST /v1/sessions` while another run in the session is `queued` or `running`. |
 | `409` | `RUN_NOT_ACTIVE` | Attempted `POST /cancel` when no run is active (e.g., `idle` or `awaiting_interrupt`) or the specified `runId` is not active. |
 | `409` | `RUN_ID_CONFLICT` | Client-supplied `runId` already exists in this session with a different request body. |
@@ -349,7 +349,7 @@ Three explicit clocks govern session longevity without ambiguity:
 | `awaiting_interrupt` | Latest run ended with AG-UI `outcome.type == "interrupt"`; waiting for a resuming run. |
 | `hibernated` | Execution compute released; conversation state persisted and resumed by the next run. |
 | `closed` | Permanently terminated (`closedAt` set). |
-| `error` | Unrecoverable startup or backend failure (`errorMessage` set). |
+| `error` | Unrecoverable startup or backend failure (`errorMessage` set). Terminal: no further runs are accepted; the session can only be closed. |
 
 ### 3.5 `Run` (`GET /v1/sessions/{sessionId}/runs/{runId}`)
 
@@ -605,7 +605,7 @@ Strict **AG-UI 1.0 `RunAgentInput`** endpoint that creates a session (if `thread
 - **Session options (`forwardedProps.session`):** `forwardedProps` is AG-UI's application-defined channel, so this API reads only the single reserved key `session` (`{ profile?, workspace?, lifecycle? }`) and never interprets any other key; the whole of `forwardedProps` is still passed through to the agent untouched.
 - **Upsert-by-`threadId` & default fallback rules:**
   - `threadId` MUST match `^[A-Za-z0-9._-]{1,128}$` (`422 INVALID_INPUT` otherwise) and becomes the session's `sessionId`.
-  - **New `threadId`:** Auto-creates the `Session` (`sessionId = threadId`) and starts `runId`. Any of `forwardedProps`, `forwardedProps.session`, or its `profile`, `workspace`, or `lifecycle` members that is omitted or `null` falls back to the backend's configured defaults (`default` profile, default workspace, and default lifecycle).
+  - **New `threadId`:** Auto-creates the `Session` (`sessionId = threadId`) and starts `runId`. An omitted `forwardedProps`, or a `forwardedProps.session` or any of its `profile`, `workspace`, or `lifecycle` members that is omitted or `null`, falls back to the backend's configured defaults (`default` profile, default workspace, and default lifecycle). `forwardedProps` itself MUST NOT be `null` (AG-UI 1.0 forbids it; `422 INVALID_INPUT`).
   - **Existing `threadId`:** Starts `runId` as the next run on the existing session (or resumes an interrupted run when `resume` is present); see the validation rules below. Session options are fixed at creation: supplying a different `profile`, `workspace`, or `lifecycle` in `forwardedProps.session` on an already-existing session returns `422 INVALID_INPUT` (omitting them or repeating the original values is allowed, so a stock client configured with a static `forwardedProps.session` works on every turn). A `threadId` that belongs to a session the caller may not access returns `403 FORBIDDEN`; clients SHOULD generate unguessable IDs (UUID or ULID).
 - **Content negotiation (`Accept`):**
   - **`Accept: text/event-stream`** (AG-UI 1.0 HTTP-SSE binding): Returns **`200 OK`** with `Content-Type: text/event-stream`, LF (`\n`) line endings, and one AG-UI 1.0 JSON event per `data:` frame (with `id: <seq>`), closing cleanly after `RUN_FINISHED` or `RUN_ERROR`.
@@ -619,9 +619,9 @@ Strict **AG-UI 1.0 `RunAgentInput`** endpoint that creates a session (if `thread
   - Dropping the `POST` SSE connection is a truncation — the run continues executing on the backend.
   - Replaying an `Idempotency-Key` (or identical `threadId` + `runId` + body) attaches to that existing run's stream (replaying from its `RUN_STARTED`, and continuing live if still active) rather than starting a second run.
 - **Validation on an existing session:**
-  - If `status == "closed"` → `409 SESSION_CLOSED`.
+  - If `status == "closed"` or `status == "error"` → `409 SESSION_CLOSED`.
   - If another run is currently `queued` or `running` → `409 RUN_ALREADY_ACTIVE`.
-  - If `status == "hibernated"` → wakes the session automatically before starting the run.
+  - If `status == "hibernated"` → wakes the session automatically before starting the run. Waking is subject to the same admission as a new session: the session passes through `queued` (if no capacity is free) and `starting` before `running`.
   - `runId` uniqueness: re-submitting the same `runId` with an identical request body is an idempotent replay (even without `Idempotency-Key`); reusing an existing `runId` with a different request body returns `409 RUN_ID_CONFLICT`.
   - `messages` prefix validation: in v1 (`capabilities.historyEditing` is `false`), if `RunAgentInput.messages` diverges from the session's persisted message prefix, the backend rejects the request with `409 HISTORY_MISMATCH`. The comparison is by message `id` and order only (not content), using the IDs the backend emitted on the event stream, so a stock AG-UI client that received every prior run in full always passes. A client that missed part of a run (truncated stream) recovers the canonical history from `GET /v1/sessions/{sessionId}/messages`.
   - Resume: when the session is `awaiting_interrupt`, `resume` MUST cover every pending interrupt (`422 INVALID_INPUT` otherwise); `"resolved"` against an expired interrupt returns `410 INTERRUPT_EXPIRED`. Example resuming request (same `threadId`, new `runId`, full `messages` history):
@@ -697,7 +697,7 @@ Returns the canonical persisted AG-UI 1.0 `messages` history for a session (alre
 #### `POST /v1/sessions/{sessionId}/cancel`
 Requests graceful cancellation of the currently active run **without closing the session** (unless `idleTtlSeconds == 0`, in which case idle expiry closes the session once cancellation completes).
 - Optional request body: `{ "runId": "run_01JQ8X7M99Z11111" }`. When provided, cancellation applies only if `runId` is the currently active run (returning `409 RUN_NOT_ACTIVE` if it already finished or another run is active).
-- If the session has no active run (`idle`, `hibernated`, or `awaiting_interrupt`) → returns `409 RUN_NOT_ACTIVE`. (To abandon an open interrupt, send `POST /v1/sessions` with `resume` `status: "cancelled"`.) If `closed` → `409 SESSION_CLOSED`.
+- If the session has no active run (`idle`, `hibernated`, or `awaiting_interrupt`) → returns `409 RUN_NOT_ACTIVE`. (To abandon an open interrupt, send `POST /v1/sessions` with `resume` `status: "cancelled"`.) If `closed` or `error` → `409 SESSION_CLOSED`.
 - Behavior by run state:
   - **Active run is `queued`** (not yet started): the backend emits `RUN_STARTED` immediately followed by `RUN_FINISHED` (`outcome: { "type": "cancelled" }`) — a complete, valid AG-UI run — plus `run.updated` on `GET /v1/events` (and `session.updated` if `idleTtlSeconds == 0` closes the session). A client waiting on the `POST` SSE response therefore sees a clean cancelled outcome.
   - **Active run is `running`** (`RUN_STARTED` already emitted): the backend stops execution asynchronously, closes open AG-UI messages/tool calls/subagents in order, and emits `RUN_FINISHED` (`outcome: { "type": "cancelled" }`) on `/events` (plus fleet updates).
@@ -705,6 +705,7 @@ Requests graceful cancellation of the currently active run **without closing the
 
 #### `POST /v1/sessions/{sessionId}/close`
 Permanently closes the session (`?cascade=true` by default to close any child sessions as well), cancels any active run (following the same `queued` vs. `running` semantics as `POST /cancel`), emits `interrupt.resolved` (`status: "cancelled"`) on `GET /v1/events` for any pending interrupts, and tears down execution resources.
+- Idempotent: closing a session that is already `closed` returns `200` with the unchanged `Session`. A session in `error` can be closed.
 - Returns `200 Session`.
 
 #### `GET /v1/sessions/{sessionId}/events`

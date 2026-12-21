@@ -8,7 +8,7 @@ import (
 )
 
 // Deterministic guardrails enforced inside the execution boundary, regardless
-// of what a Brain harness sends (docs/TARS_V2_PLAN.md §3.3).
+// of what a Brain harness sends.
 //
 // PROTECTED_PATHS only constrains the file tools (write_file, edit_file).
 // run_command can still write anywhere in the workspace, so it is a guard

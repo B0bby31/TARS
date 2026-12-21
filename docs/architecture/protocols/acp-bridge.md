@@ -1,0 +1,101 @@
+# ACP Bridge
+
+The orchestrator drives every harness through the Agent Client Protocol, acting as the ACP client ([ADR 0002](../decisions/0002-acp-harness-protocol.md)). This covers the transport and how ACP maps onto AG-UI runs.
+
+**Today:** none of this exists; the Brain runs one headless turn and the orchestrator reads its logs. That path is removed.
+
+## Transport
+
+```text
+tars-orchestrator (ACP client)
+        ▲  outbound WebSocket to /internal/acp/attach
+tars-brain-runner relay
+        ▲  stdin / stdout, raw ACP JSON-RPC
+harness in ACP mode
+```
+
+- The relay dials out; the orchestrator never connects into a sandbox ([ADR 0004](../decisions/0004-outbound-relay.md)).
+- The attach endpoint is on the orchestrator's internal port, separate from `/v1/*` and `/mcp`.
+- The relay authenticates as its pod ([credentials](../security/credentials.md#attach-credential)). The session is derived from that identity, not stated by the relay.
+- All translation happens in the orchestrator. Brain images contain no AG-UI logic.
+
+**Envelope** around each ACP message, so delivery can be made reliable without touching the payload:
+
+| Direction | Field | Meaning |
+| --- | --- | --- |
+| Brain → orchestrator | `seq`, `payload` | The relay's counter for harness output. |
+| Brain → orchestrator | `seq`, `result` | A [structured result](#structured-results) handed in through `submit_result`. |
+| Orchestrator → Brain | `ack` | Highest `seq` whose events are committed. |
+| Orchestrator → Brain | `payload` | An ACP message for the harness. |
+| Orchestrator → Brain | `start` | Sent once a warm sandbox is claimed: repository, ref and branch. The runner prepares the workspace, then starts the harness. |
+| Both, on attach | `lastAckedSeq` | Where to resume. |
+
+## Session setup
+
+Nothing from the API client reaches these calls.
+
+1. `initialize`, advertising **no** `fs` and no `terminal` client capabilities. The harness reads the workspace itself; edits and commands go to Hands.
+2. `session/new` with `cwd` set to the workspace and `mcpServers` from the profile (plus the `/mcp` token for a Meta-Orchestrator, and the result tool when the profile has an `outputSchema`). For a rehydrated session, `session/load` is tried first.
+
+## Runs and prompt turns
+
+AG-UI sends the full `messages` history with every run; a live ACP session wants only the new content. The orchestrator keeps the canonical message list in PostgreSQL and validates each request against it by id and order.
+
+| Case | Behaviour |
+| --- | --- |
+| Continuation | Forward only the new trailing user message(s) as `session/prompt`. |
+| Resume of an interrupted run | No new prompt; answer the pending permission request(s). |
+| Diverged history | `409 HISTORY_MISMATCH`. |
+| Brain restarted, or waking from hibernation | Rehydrate, then continue. |
+
+**Rehydration** uses `session/load`, or failing that a fresh ACP session seeded with the stored conversation.
+
+- `session/load` is optional in ACP and reads the harness's own session store, which must therefore be on the harness-state volume.
+- On load the agent replays the whole conversation as `session/update`. The orchestrator must discard that replay, or history is duplicated in the event log.
+- The seeded fallback is lossy: tool results and internal context are gone.
+
+## Translating updates
+
+| ACP | AG-UI |
+| --- | --- |
+| Agent message chunks | `TEXT_MESSAGE_*` |
+| Agent thought chunks | `REASONING_*` |
+| `tool_call`, `tool_call_update` | `TOOL_CALL_START` / `ARGS` / `END` / `RESULT` |
+| Plan | `ACTIVITY_SNAPSHOT` |
+| Prompt response | `RUN_FINISHED` or `RUN_ERROR` |
+| Usage, when reported | `Run.usage`, `Session.usage` |
+
+The translator tracks open messages and tool calls so it can close them in order on cancel, timeout or failure. That state is persisted with the events, so another replica can take over mid-message.
+
+ACP can carry file diffs, but harnesses emit them only for their own edit tools. While edits are MCP calls to Hands, no diffs arrive ([open questions](../open-questions.md#2-workspace-changes-are-not-in-the-api)).
+
+## Permissions and interrupts
+
+`session/request_permission` becomes an AG-UI interrupt: the orchestrator holds the ACP request open, ends the run with `RUN_FINISHED (outcome: interrupt)`, and answers the request when the resuming run arrives.
+
+- **One ACP turn spans several AG-UI runs.** `runTimeoutSeconds` applies per run.
+- **Updates can arrive with no run open.** They are buffered and emitted at the start of the resuming run.
+- **The pending request exists only in harness memory.** So the sandbox stays up while `awaiting_interrupt` ([ADR 0009](../decisions/0009-no-hibernation-while-awaiting-interrupt.md)). The mapping from interrupt to JSON-RPC request id is stored, so any replica can answer.
+- **Answers.** `responseSchema` is generated from the ACP `options`. `resolved` selects an `optionId`; `cancelled` maps to ACP's `cancelled` outcome.
+
+## Cancellation
+
+| Run state | Behaviour |
+| --- | --- |
+| `queued` | Never reaches the Brain. `RUN_STARTED` then `RUN_FINISHED (cancelled)` are appended. |
+| `running` | Send `session/cancel`, close open messages and tool calls, append `RUN_FINISHED (cancelled)`. After a grace period the run is closed regardless and late updates are dropped. |
+
+`POST .../close` cancels any active run, then deletes the sandbox claim.
+
+## Structured results
+
+There is no separate one-shot path. A one-shot worker is an ordinary session with `idleTtlSeconds: 0`.
+
+When a profile defines `outputSchema`, the agent hands in its result by calling a tool, `submit_result`, whose input schema is the `outputSchema`:
+
+- The tool is a small MCP server built into the runner (`tars-brain-runner result-tool`). The orchestrator lists it in `session/new` as a **stdio** server, so the harness starts it as a child process and the Brain still listens on nothing.
+- It validates the arguments against the schema. On a mismatch it returns the validation error to the agent, which can correct and call again.
+- A valid result goes to the relay, which sends it to the orchestrator in a `result` frame. The orchestrator validates it once more and stores it as `Run.result`.
+- A run that ends without a result fails with `RUN_ERROR`.
+
+The same mechanism serves workers and Meta-Orchestrators, since it needs no Hands.

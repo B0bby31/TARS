@@ -15,7 +15,7 @@ All live views stream over **WebSocket (`wss://`)** for the following reasons:
 
 - **Full-duplex binary framing over HTTPS/443:** Even for view-only streams, VNC's RFB protocol requires client-to-server negotiation and update requests (`SetPixelFormat`, `SetEncodings`, `FramebufferUpdateRequest`). WebSocket carries bidirectional binary and text frames over a single TLS connection that traverses corporate firewalls and Kubernetes Ingress without UDP, STUN, or TURN infrastructure.
 - **Native fit for standard clients:** `noVNC` and `xterm.js` speak directly over WebSocket without custom framing layers.
-- **Stateless zero-privilege proxying:** A lightweight proxy (such as `tars-stream-proxy` in [tars-api-implementation.md](./tars-api-implementation.md#25-liveview--zero-trust-network-isolation)) can verify a short-lived token at upgrade time and forward frames without understanding agent state.
+- **Stateless zero-privilege proxying:** A lightweight proxy (such as `tars-stream-proxy` in [stream-proxy.md](../architecture/components/stream-proxy.md)) can verify a short-lived token at upgrade time and forward frames without understanding agent state.
 - **Forward compatibility:** Keeps the transport unchanged if interactive mode is added in a future specification revision.
 
 ### Connection & Authentication
