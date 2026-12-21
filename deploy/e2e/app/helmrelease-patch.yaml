@@ -16,10 +16,7 @@ spec:
               tag: e2e
               pullPolicy: IfNotPresent
             env:
-              BRAIN_IMAGE: ghcr.io/b0bby31/tars/agy-brain:e2e
-              LOG_LEVEL: DEBUG
-              MAX_CONCURRENT_TASKS: "2"
-              POLL_INTERVAL_SECONDS: "0.5"
-              SAFETY_TTL_BUFFER_SECONDS: "30"
-              SANDBOX_READY_TIMEOUT_SECONDS: "120"
-              TASK_TIMEOUT_SECONDS: "120"
+              TARS_LOG_LEVEL: DEBUG
+              TARS_MAX_ACTIVE_SESSIONS: "2"
+              # The fixture repository is served over git://.
+              TARS_INSECURE_WORKSPACES: "true"

@@ -96,8 +96,8 @@ func seedHome(cfg seedConfig) error {
 	return nil
 }
 
-// seededSettingsPath is where seed-home writes the task's agy settings; run
-// passes it to agy via --settings.
+// seededSettingsPath is where seed-home writes the agy settings rendered
+// from the profile's capabilities.
 func seededSettingsPath(homeDir string) string {
 	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json")
 }

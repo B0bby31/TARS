@@ -1,5 +1,7 @@
 # Pass 3 of the e2e deploy: TARS itself, built from the production manifests
-# with e2e patches. Flux's helm-controller reconciles the real HelmRelease.
+# with e2e patches: the scripted fake harness, no Kata, and the fixture
+# repository of the in-cluster git server as the only workspace. Flux's
+# helm-controller reconciles the real HelmRelease.
 #
 # Render with: kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/e2e/app
 # (the production manifests live outside this directory and have no kustomization.yaml).
@@ -7,11 +9,12 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../limits/agent-sandboxes-limits.yaml
-  - ../../profiles/default-profiles.yaml
-  - ../../sandboxes/sandbox-template.yaml
   - ../../helmrelease/orchestrator.yaml
+  - ../../rbac/rbac.yaml
+  - ../../workspaces/workspaces.yaml
+  - ../../sandboxes/sandboxes.yaml
+  - ../../profiles/profiles.yaml
   - oci-repository.yaml
-  - secrets.yaml
 patches:
   - target:
       group: helm.toolkit.fluxcd.io
@@ -21,10 +24,19 @@ patches:
   - target:
       group: extensions.agents.x-k8s.io
       kind: SandboxTemplate
-      name: agy-cluster-dev-template
+      name: tars-session-worker
     path: sandbox-template-patch.yaml
   - target:
       group: extensions.agents.x-k8s.io
       kind: SandboxTemplate
-      name: agy-cluster-dev-template-ro
+      name: tars-session-readonly
     path: sandbox-template-patch.yaml
+  - target:
+      group: extensions.agents.x-k8s.io
+      kind: SandboxTemplate
+      name: tars-session-lead
+    path: lead-template-patch.yaml
+  - target:
+      kind: ConfigMap
+      name: tars-workspaces
+    path: workspaces-patch.yaml

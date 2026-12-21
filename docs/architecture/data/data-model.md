@@ -2,7 +2,7 @@
 
 PostgreSQL is the only durable store: resources, the per-session event log, the fleet feed, and the command queue between replicas ([ADR 0005](../decisions/0005-postgres-event-log.md)).
 
-**Today:** `internal/store/postgres` holds this schema as its own `goose` series (version table `tars_schema_version`), used when `TARS_MODE=sessions` has a `DATABASE_URL`. The task API keeps its `tasks` table until cutover; no data is carried over.
+**Today:** `internal/store/postgres` holds this schema as a `goose` series (version table `tars_schema_version`), used when `DATABASE_URL` is set. The task API's `tasks` table is not read or migrated; drop it by hand.
 
 Only columns that carry design weight are listed. The rest mirror [api-spec.md §3](../../api/api-spec.md).
 

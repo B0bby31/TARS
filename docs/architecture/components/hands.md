@@ -2,7 +2,7 @@
 
 The container in a [session sandbox](./session-sandbox.md) where repository code is changed and executed. It holds the repository token and is treated as untrusted.
 
-**Today:** `internal/hands` is a Go MCP server in a hardened image with `git`, `gh`, `kubectl`, `helm`, `jq` and `ripgrep`, run as its own sandbox behind `sandbox-router`. The server and guardrails are reused unchanged. With `HANDS_PREPARE=true` it starts as described below; the task API still uses the bootstrap clone.
+**Today:** `internal/hands` is a Go MCP server in a hardened image with `git`, `gh`, `kubectl`, `helm`, `jq` and `ripgrep`. The session templates run it with `HANDS_PREPARE=true`, as described below. Without that it still clones one configured repository at start, with `GH_TOKEN` from its environment; nothing deployed uses that.
 
 ## The container
 
@@ -12,8 +12,6 @@ The container in a [session sandbox](./session-sandbox.md) where repository code
 - Writes group-readable files (umask `002`, a shared `fsGroup`), since the Brain reads them as another user.
 
 ## Preparing the workspace
-
-**Today** Hands clones one configured repository at bootstrap, with `GH_TOKEN` from a mounted Secret.
 
 Once a sandbox is claimed, the runner posts `{repository, ref, branch}` to `/prepare` on Hands, before the harness starts. It is plain HTTP on the MCP port, not an MCP tool, so it is never among the tools an agent is offered. Hands then:
 

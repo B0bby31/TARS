@@ -2,7 +2,7 @@
 
 How TARS implements the contract in [`../api/`](../api/api-spec.md) on Kubernetes, and the order it gets built in.
 
-> **Status:** target design for a contract-first rebuild. The code in this repository is the earlier task-based implementation (`/v1/tasks`). Text marked **Today** describes that code; everything else is to be built.
+> **Status:** the design of a contract-first rebuild, part built. The earlier task API (`/v1/tasks`) is gone. Text marked **Today** says how far the code has got; the [plan](./implementation-plan.md) says what is left and what has not been verified.
 
 ## Reading order
 

@@ -1,3 +1,6 @@
+# The orchestrator. Its internal port takes session sandboxes and nothing
+# else; its API port also takes the sandboxes of agents that delegate.
+# Nothing in its egress leads towards a sandbox.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -8,19 +11,29 @@ spec:
     matchLabels:
       app.kubernetes.io/name: tars-orchestrator
   ingress:
+    # Kubelet probes, and whatever the cluster puts in front of the API.
     - fromEntities:
         - host
     - fromEndpoints:
         - matchLabels:
-            role: orchestrator
-            depth: "0"
+            k8s:io.kubernetes.pod.namespace: monitoring
       toPorts:
         - ports:
             - port: "8080"
               protocol: TCP
     - fromEndpoints:
         - matchLabels:
-            k8s:io.kubernetes.pod.namespace: monitoring
+            k8s:io.kubernetes.pod.namespace: agent-sandboxes
+            tars.io/role: session-sandbox
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-sandboxes
+            tars.io/role: session-sandbox
+            tars.io/control-plane: "true"
       toPorts:
         - ports:
             - port: "8080"
@@ -46,103 +59,33 @@ spec:
             - port: "5432"
               protocol: TCP
 ---
+# Anything in agent-sandboxes that no other policy selects gets no access,
+# so a mislabelled pod is cut off instead of unrestricted.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
-  name: tars-brain-worker
-  namespace: agent-orchestrator
+  name: default-deny
+  namespace: agent-sandboxes
 spec:
-  endpointSelector:
-    matchLabels:
-      role: brain
-  ingress: []
+  endpointSelector: {}
+  ingress:
+    - {}
   egress:
-    - toEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: kube-system
-            k8s-app: kube-dns
-      toPorts:
-        - ports:
-            - port: "53"
-              protocol: UDP
-            - port: "53"
-              protocol: TCP
-    - toEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: agent-sandbox-system
-            app.kubernetes.io/name: sandbox-router
-      toPorts:
-        - ports:
-            - port: "8080"
-              protocol: TCP
-    - toEntities:
-        - world
-      toPorts:
-        - ports:
-            - port: "443"
-              protocol: TCP
+    - {}
 ---
+# Session sandboxes: nothing in; out to DNS, the internet over TLS, and the
+# orchestrator's internal port.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
-  name: tars-brain-orchestrator
-  namespace: agent-orchestrator
-spec:
-  endpointSelector:
-    matchLabels:
-      role: orchestrator
-      depth: "0"
-  ingress: []
-  egress:
-    - toEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: kube-system
-            k8s-app: kube-dns
-      toPorts:
-        - ports:
-            - port: "53"
-              protocol: UDP
-            - port: "53"
-              protocol: TCP
-    - toEndpoints:
-        - matchLabels:
-            app.kubernetes.io/name: tars-orchestrator
-      toPorts:
-        - ports:
-            - port: "8080"
-              protocol: TCP
-    - toEntities:
-        - world
-      toPorts:
-        - ports:
-            - port: "443"
-              protocol: TCP
----
-apiVersion: cilium.io/v2
-kind: CiliumNetworkPolicy
-metadata:
-  name: tars-hands
+  name: tars-session-sandbox
   namespace: agent-sandboxes
 spec:
   endpointSelector:
     matchLabels:
-      role: hands
+      tars.io/role: session-sandbox
   ingress:
-    - fromEntities:
-        - host
-      toPorts:
-        - ports:
-            - port: "8000"
-              protocol: TCP
-    - fromEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: agent-sandbox-system
-            app.kubernetes.io/name: sandbox-router
-            app.kubernetes.io/component: sandbox-router
-      toPorts:
-        - ports:
-            - port: "8000"
-              protocol: TCP
+    - {}
   egress:
     - toEndpoints:
         - matchLabels:
@@ -159,4 +102,34 @@ spec:
       toPorts:
         - ports:
             - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+---
+# Sandboxes of agents that delegate also reach the API's port, for /mcp.
+# Their sessions' tokens are good for that endpoint only.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-session-control-plane
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/control-plane: "true"
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8080"
               protocol: TCP
