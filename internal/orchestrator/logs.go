@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/b0bby31/tars/internal/store"
+	store "github.com/b0bby31/tars/internal/taskstore"
 )
 
 const maxSSELogLineBytes = 1 << 20 // 1 MiB chunk limit for extraordinarily long lines

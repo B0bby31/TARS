@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/b0bby31/tars/internal/mcpserver"
-	"github.com/b0bby31/tars/internal/store"
+	store "github.com/b0bby31/tars/internal/taskstore"
 )
 
 var (
