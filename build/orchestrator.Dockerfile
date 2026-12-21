@@ -8,9 +8,7 @@ RUN go mod download
 
 COPY cmd/tars-orchestrator/ ./cmd/tars-orchestrator/
 COPY pkg/ ./pkg/
-COPY internal/orchestrator/ ./internal/orchestrator/
-COPY internal/taskstore/ ./internal/taskstore/
-COPY internal/mcpserver/ ./internal/mcpserver/
+COPY internal/ ./internal/
 
 ARG TARGETARCH
 

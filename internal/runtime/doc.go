@@ -1,2 +1,3 @@
-// Package runtime provisions, suspends and releases the sandbox a session runs in.
+// Package runtime holds the places a session's agent can run. Each
+// subpackage implements engine.Runtime.
 package runtime

@@ -1,0 +1,229 @@
+package engine
+
+import (
+	"context"
+
+	"github.com/b0bby31/tars/internal/ids"
+	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/pkg/api"
+)
+
+// Cancel asks for the session's active run to be cancelled. A queued run is
+// cancelled at once; a running one is stopped by whoever holds the agent.
+func (e *Engine) Cancel(ctx context.Context, sessionID, runID string) (*store.Session, *store.Run, error) {
+	var run *store.Run
+	var s *store.Session
+	err := e.update(ctx, sessionID, func(t *txn) error {
+		switch {
+		case t.s == nil:
+			return NotFound("session", sessionID)
+		case t.s.Status == api.SessionStatusClosed || t.s.Status == api.SessionStatusError:
+			return conflict(api.CodeSessionClosed, "Session %q is %s.", sessionID, t.s.Status)
+		case t.s.ActiveRunID == "":
+			return conflict(api.CodeRunNotActive, "Session %q has no active run.", sessionID)
+		case runID != "" && runID != t.s.ActiveRunID:
+			return conflict(api.CodeRunNotActive, "Run %q is not the active run.", runID)
+		}
+		var err error
+		if run, err = t.activeRun(); err != nil {
+			return err
+		}
+		s = t.s
+		if run.Status == api.RunStatusQueued {
+			if err := t.endRun(run, cancelled()); err != nil {
+				return err
+			}
+			return t.settle()
+		}
+		if run.CancelRequestedAt == nil {
+			run.CancelRequestedAt = &t.now
+			t.tx.PutRun(run)
+			t.tx.PutCommand(store.Command{ID: ids.New("cmd"), SessionID: sessionID, Kind: store.CommandCancel, RunID: run.ID, CreatedAt: t.now})
+			t.touch()
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return s, run, nil
+}
+
+// Close ends the session for good. Closing a closed session changes nothing.
+func (e *Engine) Close(ctx context.Context, sessionID string, cascade bool) (*store.Session, error) {
+	var s *store.Session
+	err := e.update(ctx, sessionID, func(t *txn) error {
+		if t.s == nil {
+			return NotFound("session", sessionID)
+		}
+		s = t.s
+		return t.closeSession(false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// admit moves queued sessions to starting while capacity allows, oldest
+// first, and provisions them.
+func (e *Engine) admit(ctx context.Context) {
+	var admitted []*store.Session
+	err := e.store.WithAdmission(ctx, func() error {
+		admitted = nil
+		for {
+			if limit := e.cfg.MaxActiveSessions; limit > 0 {
+				holding, err := e.store.CountSessions(ctx, api.SessionStatusStarting, api.SessionStatusRunning,
+					api.SessionStatusIdle, api.SessionStatusAwaitingInterrupt)
+				if err != nil {
+					return err
+				}
+				if holding >= limit {
+					return nil
+				}
+			}
+			queued, err := e.store.QueuedSessions(ctx, 1)
+			if err != nil || len(queued) == 0 {
+				return err
+			}
+			err = e.update(ctx, queued[0], func(t *txn) error {
+				if t.s == nil || t.s.Status != api.SessionStatusQueued {
+					return nil
+				}
+				t.setStatus(api.SessionStatusStarting)
+				s := t.s
+				t.later(func() { admitted = append(admitted, s) })
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+	})
+	if err != nil && ctx.Err() == nil {
+		e.log.Error("admission", "error", err)
+	}
+	for _, s := range admitted {
+		e.mu.Lock()
+		if e.stopped {
+			e.mu.Unlock()
+			return
+		}
+		e.wg.Add(1)
+		e.mu.Unlock()
+		go func() {
+			defer e.wg.Done()
+			if err := e.runtime.Provision(e.ctx, s); err != nil {
+				e.failStartup(s.ID, err)
+			}
+		}()
+	}
+}
+
+// failStartup puts a session that could not start into error.
+func (e *Engine) failStartup(sessionID string, cause error) {
+	err := e.update(context.WithoutCancel(e.ctx), sessionID, func(t *txn) error {
+		if t.s == nil || t.s.Status != api.SessionStatusStarting {
+			return nil
+		}
+		return t.failSession(RunErrorStartupFailed, "The session could not start: "+cause.Error())
+	})
+	if err != nil {
+		e.log.Error("fail startup", "session", sessionID, "error", err)
+	}
+}
+
+// reap enforces the lifecycle clocks of every session that is due.
+func (e *Engine) reap(ctx context.Context) {
+	due, err := e.store.DueSessions(ctx, e.now(), 200)
+	if err != nil {
+		if ctx.Err() == nil {
+			e.log.Error("reaper", "error", err)
+		}
+		return
+	}
+	for _, id := range due {
+		if err := e.update(ctx, id, func(t *txn) error { return t.enforce() }); err != nil && ctx.Err() == nil {
+			e.log.Error("reaper", "session", id, "error", err)
+		}
+	}
+}
+
+// enforce applies whichever clock has run out. It re-checks everything under
+// the lock, so running it twice or on two replicas is harmless.
+func (t *txn) enforce() error {
+	if t.s == nil {
+		return nil
+	}
+	t.touch() // the deadline is recomputed even when nothing else changes
+	s, cfg := t.s, t.e.cfg
+	if s.Status == api.SessionStatusClosed {
+		return nil
+	}
+	if s.ExpiresAt != nil && !s.ExpiresAt.After(t.now) {
+		return t.closeSession(true)
+	}
+	switch s.Status {
+	case api.SessionStatusIdle:
+		if s.IdleSince != nil && !s.IdleSince.Add(seconds(s.Lifecycle.IdleTTLSeconds)).After(t.now) {
+			// Hibernation, when a session asks for it, is the runtime's to do.
+			return t.idleExpired()
+		}
+	case api.SessionStatusStarting:
+		if s.StartingAt != nil && !s.StartingAt.Add(cfg.StartupTimeout).After(t.now) {
+			return t.failSession(RunErrorStartupFailed, "The session did not start in time.")
+		}
+	}
+	run, err := t.activeRun()
+	if err != nil || run == nil || run.Status != api.RunStatusRunning {
+		return err
+	}
+	// These are backstops: the worker acts first when it is alive.
+	if run.DeadlineAt != nil && !run.DeadlineAt.Add(backstopMargin).After(t.now) {
+		if err := t.endRun(run, failed(api.RunErrorTimeout, "The run exceeded its time limit.")); err != nil {
+			return err
+		}
+		return t.failSession(RunErrorAgentLost, "The agent stopped responding.")
+	}
+	if run.CancelRequestedAt != nil && !run.CancelRequestedAt.Add(cfg.CancelGrace+backstopMargin).After(t.now) {
+		if err := t.endRun(run, cancelled()); err != nil {
+			return err
+		}
+		return t.failSession(RunErrorAgentLost, "The agent stopped responding.")
+	}
+	return nil
+}
+
+// idleExpired applies onIdle.
+func (t *txn) idleExpired() error {
+	return t.closeSession(false)
+}
+
+// Messages returns the canonical conversation with the boundary it reflects:
+// the end of the last run, or just before the run that is running.
+func (e *Engine) Messages(ctx context.Context, sessionID string) (api.MessagesSnapshot, error) {
+	out := api.MessagesSnapshot{SessionID: sessionID}
+	err := e.update(ctx, sessionID, func(t *txn) error {
+		if t.s == nil {
+			return NotFound("session", sessionID)
+		}
+		out.LatestRunID, out.Seq, out.Messages = strPtr(t.s.LastCompletedRunID), t.s.LastTerminalSeq, nil
+		before := int64(0)
+		if run, err := t.activeRun(); err != nil {
+			return err
+		} else if run != nil && run.Status == api.RunStatusRunning {
+			before, out.Seq = run.StartSeq, run.StartSeq-1
+		}
+		messages, err := t.tx.Messages()
+		if err != nil {
+			return err
+		}
+		for _, m := range messages {
+			if before == 0 || m.Seq < before {
+				out.Messages = append(out.Messages, m.Message)
+			}
+		}
+		return nil
+	})
+	return out, err
+}

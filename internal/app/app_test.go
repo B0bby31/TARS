@@ -1,0 +1,35 @@
+package app_test
+
+import (
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/stream"
+	"github.com/b0bby31/tars/test/conformance"
+)
+
+// fast makes the engine's clocks tick quickly enough for tests.
+func fast() engine.Config {
+	return engine.Config{
+		CancelGrace: 300 * time.Millisecond, StopTimeout: time.Second,
+		ReapInterval: 50 * time.Millisecond, PollInterval: 200 * time.Millisecond, FlushInterval: 5 * time.Millisecond,
+	}
+}
+
+// TestConformance runs the contract suite against the in-memory backend.
+func TestConformance(t *testing.T) {
+	a := app.New(app.Config{Token: "test-token", Engine: fast(), Stream: stream.Options{Keepalive: 100 * time.Millisecond}})
+	a.Start()
+	srv := httptest.NewServer(a.Handler)
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+		a.Close()
+	})
+	t.Run("suite", func(t *testing.T) {
+		conformance.Run(t, conformance.Config{BaseURL: srv.URL, Token: "test-token", Scripted: true, Patience: 10 * time.Second})
+	})
+}

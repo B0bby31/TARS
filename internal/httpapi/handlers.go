@@ -1,0 +1,291 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/internal/stream"
+	"github.com/b0bby31/tars/pkg/agui"
+	"github.com/b0bby31/tars/pkg/api"
+)
+
+func (s *Server) getCapabilities(w http.ResponseWriter, _ *http.Request) error {
+	caps := s.Engine.Capabilities()
+	views := caps.LiveViews
+	if views == nil {
+		views = []string{}
+	}
+	writeJSON(w, http.StatusOK, api.CapabilitiesResponse{
+		Backend: s.Backend, Version: s.Version, EventProtocol: "ag-ui/" + agui.ProtocolVersion,
+		Capabilities: api.CapabilitiesResponseCapabilities{
+			Sessions: true, SessionTrees: caps.SessionTrees, Hibernation: caps.Hibernation, Interrupts: caps.Interrupts,
+			Workspaces: caps.Workspaces, Artifacts: caps.Artifacts, HistoryEditing: false, LiveViews: views,
+		},
+	})
+	return nil
+}
+
+func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	after := ""
+	if p.Cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(p.Cursor)
+		if err != nil || len(raw) == 0 {
+			return store.ErrInvalidCursor
+		}
+		after = string(raw)
+	}
+	out := api.ProfileList{Items: []api.Profile{}}
+	for _, profile := range s.Engine.Profiles().List() {
+		if profile.Name <= after && after != "" {
+			continue
+		}
+		if len(out.Items) == p.Limit {
+			out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(out.Items[len(out.Items)-1].Name))
+			break
+		}
+		out.Items = append(out.Items, profile)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+var sessionStatuses = map[api.SessionStatus]bool{
+	api.SessionStatusQueued: true, api.SessionStatusStarting: true, api.SessionStatusIdle: true, api.SessionStatusRunning: true,
+	api.SessionStatusAwaitingInterrupt: true, api.SessionStatusHibernated: true, api.SessionStatusClosed: true, api.SessionStatusError: true,
+}
+
+func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	q := r.URL.Query()
+	f := store.SessionFilter{Profile: q.Get("profile"), ParentID: q.Get("parentSessionId"), WorkspaceID: q.Get("workspaceId")}
+	if q.Has("status") {
+		for _, raw := range strings.Split(q.Get("status"), ",") {
+			status := api.SessionStatus(strings.TrimSpace(raw))
+			if !sessionStatuses[status] {
+				return invalid("status %q is not a session status", raw)
+			}
+			f.Statuses = append(f.Statuses, status)
+		}
+	}
+	if q.Has("depth") {
+		depth, err := strconv.Atoi(q.Get("depth"))
+		if err != nil || depth < 0 {
+			return invalid("depth must be a non-negative integer")
+		}
+		f.Depth = &depth
+	}
+	items, fleetSeq, next, err := s.store().ListSessions(r.Context(), f, p)
+	if err != nil {
+		return err
+	}
+	out := api.SessionList{Items: make([]api.Session, len(items)), FleetSeq: fleetSeq, NextCursor: next}
+	for i, item := range items {
+		out.Items[i] = engine.SessionView(item)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *Server) postSession(w http.ResponseWriter, r *http.Request) error {
+	body, err := readBody(w, r)
+	if err != nil {
+		return err
+	}
+	req, err := engine.ParseRequest(body)
+	if err != nil {
+		return err
+	}
+	sub, err := s.Engine.Submit(r.Context(), s.principal(r), r.Header.Get("Idempotency-Key"), req)
+	if err != nil {
+		return err
+	}
+	if accepts(r, "text/event-stream") {
+		stream.ServeSession(r.Context(), w, s.store(), stream.SessionRequest{
+			SessionID: sub.Session.ID, AfterSeq: sub.AfterSeq, RunID: sub.Run.ID,
+		}, s.Stream)
+		return nil
+	}
+	writeJSON(w, http.StatusAccepted, api.SessionAndRun{Session: engine.SessionView(sub.Session), Run: engine.RunView(sub.Run)})
+	return nil
+}
+
+// session loads the addressed session or fails with 404.
+func (s *Server) session(r *http.Request) (*store.Session, error) {
+	id := r.PathValue("sessionId")
+	sess, err := s.store().GetSession(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, engine.NotFound("session", id)
+	}
+	return sess, err
+}
+
+func (s *Server) getSession(w http.ResponseWriter, r *http.Request) error {
+	sess, err := s.session(r)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, engine.SessionView(sess))
+	return nil
+}
+
+func (s *Server) getMessages(w http.ResponseWriter, r *http.Request) error {
+	snapshot, err := s.Engine.Messages(r.Context(), r.PathValue("sessionId"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, snapshot)
+	return nil
+}
+
+func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	if _, err := s.session(r); err != nil {
+		return err
+	}
+	items, next, err := s.store().ListRuns(r.Context(), r.PathValue("sessionId"), p)
+	if err != nil {
+		return err
+	}
+	out := api.RunList{Items: make([]api.Run, len(items)), NextCursor: next}
+	for i, item := range items {
+		out.Items[i] = engine.RunView(item)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *Server) getRun(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.session(r); err != nil {
+		return err
+	}
+	run, err := s.store().GetRun(r.Context(), r.PathValue("sessionId"), r.PathValue("runId"))
+	if errors.Is(err, store.ErrNotFound) {
+		return engine.NotFound("run", r.PathValue("runId"))
+	}
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, engine.RunView(run))
+	return nil
+}
+
+func (s *Server) postCancel(w http.ResponseWriter, r *http.Request) error {
+	body, err := readBody(w, r)
+	if err != nil {
+		return err
+	}
+	var req api.CancelRequest
+	if len(bytes.TrimSpace(body)) > 0 {
+		if !json.Valid(body) {
+			return engine.Errorf(http.StatusBadRequest, api.CodeInvalidInput, "the request body is not valid JSON")
+		}
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(body, &raw) != nil || raw == nil || json.Unmarshal(body, &req) != nil {
+			return invalid("the request body must be an object with an optional string runId")
+		}
+		if id, ok := raw["runId"]; ok && (req.RunID == "" || string(bytes.TrimSpace(id)) == "null") {
+			return invalid("runId must be a non-empty string")
+		}
+	}
+	sess, run, err := s.Engine.Cancel(r.Context(), r.PathValue("sessionId"), req.RunID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusAccepted, api.SessionAndRun{Session: engine.SessionView(sess), Run: engine.RunView(run)})
+	return nil
+}
+
+func (s *Server) postClose(w http.ResponseWriter, r *http.Request) error {
+	cascade, err := boolParam(r, "cascade", true)
+	if err != nil {
+		return err
+	}
+	sess, err := s.Engine.Close(r.Context(), r.PathValue("sessionId"), cascade)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, engine.SessionView(sess))
+	return nil
+}
+
+func (s *Server) sessionEvents(w http.ResponseWriter, r *http.Request) error {
+	after, _, err := cursorParam(r)
+	if err != nil {
+		return err
+	}
+	// Only a cold attach is compacted, and only unless the client declines.
+	compact, err := boolParam(r, "compact", true)
+	if err != nil {
+		return err
+	}
+	sess, err := s.session(r)
+	if err != nil {
+		return err
+	}
+	if after > 0 && after < sess.PrunedThroughSeq {
+		return cursorExpired(sess.PrunedThroughSeq)
+	}
+	stream.ServeSession(r.Context(), w, s.store(), stream.SessionRequest{
+		SessionID: sess.ID, AfterSeq: after, Compact: compact && after == 0,
+	}, s.Stream)
+	return nil
+}
+
+func (s *Server) fleetEvents(w http.ResponseWriter, r *http.Request) error {
+	after, given, err := cursorParam(r)
+	if err != nil {
+		return err
+	}
+	head, pruned, err := s.store().FleetWatermark(r.Context())
+	if err != nil {
+		return err
+	}
+	switch {
+	case !given:
+		after = head // live updates only
+	case after > 0 && after < pruned:
+		return cursorExpired(pruned)
+	}
+	stream.ServeFleet(r.Context(), w, s.store(), after, s.Stream)
+	return nil
+}
+
+func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) error {
+	follow, err := boolParam(r, "follow", false)
+	if err != nil {
+		return err
+	}
+	if raw := r.URL.Query().Get("tail"); r.URL.Query().Has("tail") {
+		if n, err := strconv.Atoi(raw); err != nil || n < 0 {
+			return invalid("tail must be a non-negative integer")
+		}
+	}
+	if _, err := s.session(r); err != nil {
+		return err
+	}
+	if follow || accepts(r, "text/event-stream") {
+		stream.ServeIdle(r.Context(), w, s.Stream)
+		return nil
+	}
+	// A session without a sandbox has no logs.
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
