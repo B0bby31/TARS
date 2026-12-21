@@ -47,8 +47,6 @@ Enforced in Hands, whatever the Brain sends:
 | --- | --- |
 | Changed files in the result of mutating tools | After core |
 | Workspace summary: changed files, diff, commits, branch | After core; see [open questions](../open-questions.md#2-workspace-changes-are-not-in-the-api) |
-| [Artifact upload](#artifacts) | Artifacts |
-| Graphical variant (`Xvfb`, `TigerVNC`) and PTY streaming | Live views |
 
 ## Artifacts
 
@@ -63,6 +61,15 @@ The tool's result carries the artifact id and its download path, which is how an
 Hands is not trusted with what it announces: a name is a file name without path or control characters, a session keeps at most 200 artifacts of at most `TARS_ARTIFACT_MAX_BYTES` (1 GiB) each, and a session that is over takes no more. On download only a short list of types (images other than SVG, PDF, plain text, MP4, WebM) is served inline; everything else is an attachment, and other `text/*` is served as `text/plain`, so HTML from a sandbox never renders from the store's origin.
 
 Sandboxes need egress to the object store: `world:443` covers an external one, an in-cluster store needs one more network rule.
+
+## Views
+
+With `HANDS_VIEW_PORT` set, Hands serves what can be watched on a second port, as WebSockets for the [stream proxy](./stream-proxy.md):
+
+- `/views/terminal_pty`: every `run_command` line and its output as it is produced, after a 256 KiB scrollback. A record, not a PTY ([ADR 0015](../decisions/0015-live-views.md)).
+- `/views/vnc`, in the `hands-desktop` image with `HANDS_DESKTOP=true`: Hands keeps `Xvnc` and a window manager (`HANDS_DESKTOP_SESSION`, `openbox`) running at `HANDS_DESKTOP_GEOMETRY` (`1280x800`), sets `DISPLAY` for commands, and bridges the VNC port to the WebSocket. The image adds Chromium.
+
+The port authenticates nobody: the network policy admits only the sandbox router, and the proxy decides what a viewer may send.
 
 ## Limits
 

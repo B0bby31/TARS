@@ -288,6 +288,32 @@ func (t *sessionTx) Interrupts(status string) ([]*store.Interrupt, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.Interrupt, error) { return scanInterrupt(row) })
 }
 
+func (t *sessionTx) PutView(v *store.View) {
+	var metadata []byte
+	if v.Metadata != nil {
+		var err error
+		if metadata, err = json.Marshal(v.Metadata); err != nil {
+			t.fail(err)
+			return
+		}
+	}
+	t.exec(`
+		INSERT INTO views (`+viewColumns+`) VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (session_id, view_id) DO UPDATE SET status = EXCLUDED.status, metadata = EXCLUDED.metadata, announced = EXCLUDED.announced`,
+		t.id, v.ID, v.Kind, v.Status, metadata, v.Announced, v.CreatedAt)
+}
+
+func (t *sessionTx) Views() ([]*store.View, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	rows, err := t.tx.Query(t.ctx, `SELECT `+viewColumns+` FROM views WHERE session_id = $1 ORDER BY created_at, view_id`, t.id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.View, error) { return scanView(row) })
+}
+
 func (t *sessionTx) PutArtifact(a *store.Artifact) {
 	t.exec(`
 		INSERT INTO artifacts (`+artifactColumns+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)

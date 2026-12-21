@@ -60,6 +60,7 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"WakeUps":              wakeUps,
 		"Prune":                prune,
 		"Artifacts":            artifacts,
+		"Views":                views,
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -825,5 +826,56 @@ func artifacts(t *testing.T, st store.Store) {
 	}
 	if items, _, err := st.ListArtifacts(ctx, "s1", store.Page{}); err != nil || len(items) != 4 || items[0].ID != "a4" {
 		t.Fatalf("after confirming: %d artifacts, %v", len(items), err)
+	}
+}
+
+func views(t *testing.T, st store.Store) {
+	if _, err := st.ListViews(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("views of a missing session: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	create(t, st, "s1", now, nil)
+	create(t, st, "s2", now, nil)
+	if got, err := st.ListViews(ctx, "s1"); err != nil || len(got) != 0 {
+		t.Fatalf("views of a new session: %v, %v", got, err)
+	}
+	if err := st.WithSession(ctx, "s1", func(tx store.SessionTx) error {
+		tx.PutView(&store.View{ID: "v2", SessionID: "s1", Kind: "vnc", Status: store.ViewActive, Metadata: map[string]any{"width": float64(1280)}, CreatedAt: now.Add(time.Second)})
+		tx.PutView(&store.View{ID: "v1", SessionID: "s1", Kind: "terminal_pty", Status: store.ViewActive, CreatedAt: now})
+		all, err := tx.Views()
+		if err != nil || len(all) != 2 || all[0].ID != "v1" || all[1].ID != "v2" {
+			t.Errorf("the transaction sees %v, %v", all, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WithSession(ctx, "s2", func(tx store.SessionTx) error {
+		tx.PutView(&store.View{ID: "v1", SessionID: "s2", Kind: "vnc", Status: store.ViewActive, CreatedAt: now})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Changed in place: status, metadata and the announcement.
+	if err := st.WithSession(ctx, "s1", func(tx store.SessionTx) error {
+		all, err := tx.Views()
+		if err != nil || len(all) != 2 {
+			t.Fatalf("views: %v, %v", all, err)
+		}
+		all[0].Status, all[0].Announced = store.ViewClosed, true
+		tx.PutView(all[0])
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.ListViews(ctx, "s1")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("ListViews = %v, %v", got, err)
+	}
+	if v := got[0]; v.ID != "v1" || v.Kind != "terminal_pty" || v.Status != store.ViewClosed || !v.Announced || v.Metadata != nil || !v.CreatedAt.Equal(now) || v.SessionID != "s1" {
+		t.Errorf("first view: %+v", v)
+	}
+	if v := got[1]; v.ID != "v2" || v.Status != store.ViewActive || v.Announced || v.Metadata["width"] != float64(1280) {
+		t.Errorf("second view: %+v", v)
 	}
 }

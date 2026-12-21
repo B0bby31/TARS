@@ -159,6 +159,14 @@ spec:
                       description: The SandboxWarmPool, in the sandbox namespace, that sessions claim from.
                       type: string
                       minLength: 1
+                    liveViews:
+                      description: The live views the pool's sandboxes serve.
+                      type: array
+                      items:
+                        type: string
+                        enum:
+                          - vnc
+                          - terminal_pty
                 limits:
                   description: Session lifecycle bounds in seconds. What is left out takes the orchestrator's default.
                   type: object

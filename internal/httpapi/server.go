@@ -41,6 +41,9 @@ type Server struct {
 	// Logs, when set, reads a session's sandbox logs; tail limits them to
 	// the last lines and follow keeps reading.
 	Logs func(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error)
+	// Mint signs a viewer token for an active view and says where to
+	// connect with it. It is set when live views are on.
+	Mint func(ctx context.Context, sess *store.Session, v *store.View) (api.LiveViewToken, error)
 	// Download signs a short-lived URL for an artifact's bytes. It is set
 	// when the artifacts capability is on.
 	Download func(a *store.Artifact) (url string, expiresAt time.Time, err error)
@@ -80,10 +83,6 @@ func (s *Server) Handler() http.Handler {
 			return h(w, r)
 		}
 	}
-	unbuilt := func(http.ResponseWriter, *http.Request) error {
-		return engine.Errorf(http.StatusNotImplemented, api.CodeCapabilityUnsupported, "not supported by this backend")
-	}
-
 	route("GET /v1/capabilities", s.getCapabilities)
 	route("GET /v1/profiles", s.listProfiles)
 	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", s.listWorkspaces))
@@ -102,9 +101,9 @@ func (s *Server) Handler() http.Handler {
 	route("GET /v1/sessions/{sessionId}/events", s.sessionEvents)
 	route("GET /v1/sessions/{sessionId}/logs", s.getLogs)
 
-	views := len(caps.LiveViews) > 0
-	route("GET /v1/sessions/{sessionId}/views", gated(views, "liveViews", unbuilt))
-	route("POST /v1/sessions/{sessionId}/views/{viewId}/token", gated(views, "liveViews", unbuilt))
+	views := len(caps.LiveViews) > 0 && s.Mint != nil
+	route("GET /v1/sessions/{sessionId}/views", gated(views, "liveViews", s.listViews))
+	route("POST /v1/sessions/{sessionId}/views/{viewId}/token", gated(views, "liveViews", s.mintViewToken))
 	artifacts := caps.Artifacts && s.Download != nil
 	route("GET /v1/sessions/{sessionId}/artifacts", gated(artifacts, "artifacts", s.listArtifacts))
 	route("GET /v1/sessions/{sessionId}/artifacts/{artifactId}", gated(artifacts, "artifacts", s.getArtifact))

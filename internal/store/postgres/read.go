@@ -267,6 +267,18 @@ func (st *Store) ListInterrupts(ctx context.Context, sessionID string, p store.P
 	return items, fleetSeq, next, nil
 }
 
+// ListViews implements store.Store.
+func (st *Store) ListViews(ctx context.Context, sessionID string) ([]*store.View, error) {
+	if err := st.exists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+	rows, err := st.pool.Query(ctx, `SELECT `+viewColumns+` FROM views WHERE session_id = $1 ORDER BY created_at, view_id`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.View, error) { return scanView(row) })
+}
+
 // GetArtifact implements store.Store.
 func (st *Store) GetArtifact(ctx context.Context, sessionID, artifactID string) (*store.Artifact, error) {
 	a, err := scanArtifact(st.pool.QueryRow(ctx, `SELECT `+artifactColumns+` FROM artifacts WHERE session_id = $1 AND artifact_id = $2`, sessionID, artifactID))

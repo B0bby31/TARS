@@ -67,6 +67,11 @@ spec:
               - secretRef:
                   name: tars-artifact-store
                   optional: true
+              # Live views: TARS_VIEWER_SIGNING_KEY and TARS_STREAM_URL, with
+              # deploy/views. Without it no session has views.
+              - secretRef:
+                  name: tars-live-views
+                  optional: true
             probes:
               liveness:
                 enabled: true

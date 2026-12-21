@@ -47,12 +47,12 @@ The model credential Secret lives in `agent-sandboxes`, and any pod spec there c
 
 ## Network policy
 
-**Today** `deploy/networkpolicies/network-policies.yaml` has the orchestrator, default-deny and session sandbox rows below, including the API port for sandboxes that delegate. They are reviewed by hand and enforced on no cluster yet: kind has no Cilium. The stream proxy rows are not written. Target:
+**Today** `deploy/networkpolicies/network-policies.yaml` has the orchestrator, default-deny and session sandbox rows below, including the API port for sandboxes that delegate. They are reviewed by hand and enforced on no cluster yet: kind has no Cilium. The stream proxy's rows are in `deploy/views/views.yaml`, equally unenforced. Target:
 
 | Pods | Ingress | Egress |
 | --- | --- | --- |
 | `tars-orchestrator` | Public port `8080`: host, monitoring, Meta-Orchestrator sandboxes. Internal port `8081`: all session sandboxes. | Kubernetes API, PostgreSQL, DNS. **Nothing towards sandboxes.** |
-| Session sandbox | None (`sandbox-router` on view ports once live views exist). | DNS, `world:443`, orchestrator `8081`, and the object store when it is in the cluster (rule not written). |
+| Session sandbox | None; with live views, `sandbox-router` on the view port `8001`. | DNS, `world:443`, orchestrator `8081`, and the object store when it is in the cluster (rule not written). |
 | Meta-Orchestrator sandbox | None. | As above, plus orchestrator `8080` for `/mcp`. |
 | `tars-stream-proxy` | Ingress controller. | `sandbox-router`, DNS. |
 | Anything else in `agent-sandboxes` | Denied. | Denied. |

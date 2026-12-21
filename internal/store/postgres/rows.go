@@ -175,6 +175,23 @@ func scanRun(row pgx.Row) (*store.Run, error) {
 	return &r, decode(usage, &r.Usage)
 }
 
+const viewColumns = `session_id, view_id, kind, status, metadata, announced, created_at`
+
+func scanView(row pgx.Row) (*store.View, error) {
+	var v store.View
+	var metadata []byte
+	if err := row.Scan(&v.SessionID, &v.ID, &v.Kind, &v.Status, &metadata, &v.Announced, &v.CreatedAt); err != nil {
+		return nil, err
+	}
+	if len(metadata) > 0 {
+		if err := json.Unmarshal(metadata, &v.Metadata); err != nil {
+			return nil, err
+		}
+	}
+	v.CreatedAt = v.CreatedAt.UTC()
+	return &v, nil
+}
+
 const artifactColumns = `session_id, artifact_id, run_id, name, mime_type, size_bytes, sha256, status, created_at`
 
 func scanArtifact(row pgx.Row) (*store.Artifact, error) {

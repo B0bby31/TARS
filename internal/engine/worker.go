@@ -119,6 +119,10 @@ func (e *Engine) Attach(ctx context.Context, sessionID string, link Link) error 
 				return err
 			}
 			t.s.LastAppliedRelaySeq = at.Seq
+			// The sandbox is there, and with it what can be watched.
+			if err := t.openViews(); err != nil {
+				return err
+			}
 		}
 		t.s.AttachGeneration++
 		t.s.LinkLostAt = nil

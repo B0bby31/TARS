@@ -44,7 +44,7 @@ An opaque value minted per Meta-Orchestrator session, 256 random bits behind the
 
 ## Viewer token
 
-Signed (for example EdDSA), so the stream proxy verifies it without calling the orchestrator. Claims: view, sandbox, kind, expiry. Sent in `Sec-WebSocket-Protocol`, never a query string.
+A JWT signed with Ed25519, so the stream proxy verifies it without calling the orchestrator. Claims: view, session, sandbox, kind, audience, expiry (five minutes; `TARS_VIEW_TOKEN_TTL_SECONDS`). Sent in `Sec-WebSocket-Protocol`, never a query string; a token in a query string is ignored. Generate the key with `openssl genpkey -algorithm ed25519`; the proxy's ConfigMap takes `openssl pkey -pubout`.
 
 ## Model credentials
 

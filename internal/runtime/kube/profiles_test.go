@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 
+	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/pkg/api"
 )
 
@@ -42,7 +44,7 @@ func TestProfiles(t *testing.T) {
 			"brain": map[string]any{"harness": "claude", "image": "brain:1", "sessionMeta": map[string]any{
 				"claudeCode": map[string]any{"options": map[string]any{"tools": []any{"Read"}}},
 			}},
-			"sandbox":      map[string]any{"warmPool": "tars-worker"},
+			"sandbox":      map[string]any{"warmPool": "tars-worker", "liveViews": []any{"terminal_pty", "vnc"}},
 			"limits":       map[string]any{"maxRunTimeoutSeconds": int64(7200), "defaultIdleTtlSeconds": int64(60)},
 			"outputSchema": map[string]any{"type": "object"},
 		}),
@@ -53,6 +55,11 @@ func TestProfiles(t *testing.T) {
 		}),
 		profile("legacy", map[string]any{"hands": map[string]any{"provider": "agent-sandbox", "warmpool": "old-pool"}}),
 		profile("poolless", map[string]any{"sandbox": map[string]any{"warmPool": "missing"}}),
+		profile("bad-views", map[string]any{"sandbox": map[string]any{"warmPool": "tars-worker", "liveViews": []any{"hologram"}}}),
+		profile("blind", map[string]any{
+			"sandbox": map[string]any{"warmPool": "tars-meta", "liveViews": []any{"terminal_pty"}},
+			"hands":   map[string]any{"provider": "none"},
+		}),
 		profile("bad-limits", map[string]any{
 			"sandbox": map[string]any{"warmPool": "tars-worker"},
 			"limits":  map[string]any{"defaultRunTimeoutSeconds": int64(9000)},
@@ -72,7 +79,7 @@ func TestProfiles(t *testing.T) {
 	for _, profile := range p.List() {
 		names = append(names, profile.Name)
 	}
-	if strings.Join(names, ",") != "bad-limits,legacy,meta,poolless,worker" {
+	if strings.Join(names, ",") != "bad-limits,bad-views,blind,legacy,meta,poolless,worker" {
 		t.Fatalf("List = %v", names)
 	}
 	if _, ok := p.Get("foreign"); ok {
@@ -88,7 +95,19 @@ func TestProfiles(t *testing.T) {
 	if sb, _ := p.Sandbox("worker"); sb != (Sandbox{WarmPool: "tars-worker", Hands: true, SessionMeta: `{"claudeCode":{"options":{"tools":["Read"]}}}`}) || !p.UsesWorkspace("worker") {
 		t.Fatalf("worker sandbox = %+v", sb)
 	}
+	if got := engine.ProfileViews(worker); len(got) != 2 || got[0] != "terminal_pty" || got[1] != "vnc" {
+		t.Fatalf("worker's views = %v", got)
+	}
+	// As the engine reads it back from a session's snapshot.
+	var snapshot api.Profile
+	raw, _ := json.Marshal(worker)
+	if err := json.Unmarshal(raw, &snapshot); err != nil || len(engine.ProfileViews(snapshot)) != 2 {
+		t.Fatalf("worker's views after a round trip: %v, %v", engine.ProfileViews(snapshot), err)
+	}
 	meta, _ := p.Get("meta")
+	if len(engine.ProfileViews(meta)) != 0 || meta.Capabilities.Custom != nil {
+		t.Fatalf("meta's views = %v", meta.Capabilities.Custom)
+	}
 	if !meta.Runnable || !meta.Orchestration.AllowSpawn || meta.Orchestration.MaxChildren != 3 ||
 		len(meta.Orchestration.AllowedChildProfiles) != 1 || len(meta.Warnings) != 0 || p.UsesWorkspace("meta") ||
 		p.ResolvesChildInterrupts("worker") {
@@ -98,6 +117,8 @@ func TestProfiles(t *testing.T) {
 		"legacy":     "spec.sandbox.warmPool is not set",
 		"poolless":   `warm pool "missing" does not exist`,
 		"bad-limits": "defaultRunTimeoutSeconds is above",
+		"bad-views":  `"hologram" is not a kind of view`,
+		"blind":      "a profile without Hands has nothing to watch",
 	} {
 		got, _ := p.Get(name)
 		if got.Runnable || len(got.Problems) != 1 || !strings.Contains(got.Problems[0], problem) {

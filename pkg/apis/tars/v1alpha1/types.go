@@ -88,6 +88,9 @@ type SandboxSpec struct {
 	// profile's sessions claim from. The operator creates it and its
 	// template.
 	WarmPool string `json:"warmPool"`
+	// LiveViews are the views the pool's sandboxes serve: "terminal_pty"
+	// where Hands has a view port, "vnc" where it also has a desktop.
+	LiveViews []string `json:"liveViews,omitempty"`
 }
 
 // LimitsSpec bounds the lifecycle of the profile's sessions, in seconds.

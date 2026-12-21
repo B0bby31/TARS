@@ -240,3 +240,86 @@ func TestReleaseRunsReplicas(t *testing.T) {
 		t.Errorf("the role does not let a replica hold the lease %s", leader.LeaseName)
 	}
 }
+
+// TestViewManifests keeps deploy/views, and the view settings of the
+// ordinary sandboxes, in step with Hands and the stream proxy.
+func TestViewManifests(t *testing.T) {
+	env := func(container map[string]any, name string) string {
+		v, _ := named(container["env"], name)["value"].(string)
+		return v
+	}
+	handsOf := func(docs []map[string]any, template string) map[string]any {
+		for _, doc := range docs {
+			if doc["kind"] == "SandboxTemplate" && dig(doc, "metadata", "name") == template {
+				return named(dig(doc, "spec", "podTemplate", "spec", "containers"), "hands")
+			}
+		}
+		t.Fatalf("no template %s", template)
+		return nil
+	}
+	views := documents(t, "views/views.yaml")
+	kinds := map[string]map[string]any{}
+	for _, doc := range views {
+		kinds[doc["kind"].(string)+"/"+dig(doc, "metadata", "name").(string)] = doc
+	}
+
+	// The proxy holds nothing and finds sandboxes through the router.
+	pod := dig(kinds["Deployment/tars-stream-proxy"], "spec", "template", "spec")
+	proxy := named(dig(pod, "containers"), "proxy")
+	if dig(pod, "automountServiceAccountToken") != false || proxy == nil || proxy["envFrom"] != nil {
+		t.Fatalf("the stream proxy's pod: %v", pod)
+	}
+	for _, e := range proxy["env"].([]any) {
+		if e.(map[string]any)["valueFrom"] != nil {
+			t.Errorf("the stream proxy reads %v from somewhere", e)
+		}
+	}
+	for _, v := range dig(pod, "volumes").([]any) {
+		if v.(map[string]any)["secret"] != nil {
+			t.Errorf("the stream proxy mounts a secret: %v", v)
+		}
+	}
+	if !strings.HasPrefix(env(proxy, "TARS_SANDBOX_ROUTER_URL"), "ws://sandbox-router-svc.") || env(proxy, "TARS_SANDBOX_NAMESPACE") != "agent-sandboxes" ||
+		!strings.HasPrefix(env(proxy, "TARS_VIEWER_PUBLIC_KEYS_FILE"), "/etc/tars/viewer/") {
+		t.Errorf("the stream proxy's environment: %v", proxy["env"])
+	}
+
+	// Sandboxes serve views on the port the proxy asks the router for,
+	// and the policy admits the router there and nowhere else.
+	const viewPort = "8001" // tars-stream-proxy's TARS_VIEW_PORT default
+	desktop := handsOf(views, "tars-session-desktop")
+	worker := handsOf(documents(t, "sandboxes/sandboxes.yaml"), "tars-session-worker")
+	for name, c := range map[string]map[string]any{"desktop": desktop, "worker": worker} {
+		if env(c, "HANDS_VIEW_PORT") != viewPort || named(c["ports"], "views")["containerPort"] != float64(8001) {
+			t.Errorf("%s: view port: %v %v", name, env(c, "HANDS_VIEW_PORT"), c["ports"])
+		}
+	}
+	if env(desktop, "HANDS_DESKTOP") != "true" || env(worker, "HANDS_DESKTOP") != "" || !strings.HasSuffix(desktop["image"].(string), "/hands-desktop:latest") {
+		t.Errorf("which sandboxes have a screen: desktop %v, worker %v", desktop["env"], env(worker, "HANDS_DESKTOP"))
+	}
+	if _, _, err := (hands.Desktop{Geometry: env(desktop, "HANDS_DESKTOP_GEOMETRY")}).Size(); err != nil {
+		t.Error(err)
+	}
+	rule := dig(kinds["CiliumNetworkPolicy/tars-session-views"], "spec", "ingress").([]any)
+	if len(rule) != 1 || dig(rule[0], "toPorts").([]any)[0].(map[string]any)["ports"].([]any)[0].(map[string]any)["port"] != viewPort ||
+		dig(rule[0], "fromEndpoints").([]any)[0].(map[string]any)["matchLabels"].(map[string]any)["app.kubernetes.io/name"] != "sandbox-router" {
+		t.Errorf("who reaches the view port: %v", rule)
+	}
+
+	// Profiles declare the views their sandboxes serve.
+	declared := func(docs []map[string]any, profile string) (pool string, views []any) {
+		for _, doc := range docs {
+			if doc["kind"] == "AgentProfile" && dig(doc, "metadata", "name") == profile {
+				pool, _ = dig(doc, "spec", "sandbox", "warmPool").(string)
+				views, _ = dig(doc, "spec", "sandbox", "liveViews").([]any)
+			}
+		}
+		return pool, views
+	}
+	if pool, v := declared(views, "browser"); pool != "tars-session-desktop" || len(v) != 2 || kinds["SandboxWarmPool/tars-session-desktop"] == nil {
+		t.Errorf("the browser profile: pool %q, views %v", pool, v)
+	}
+	if pool, v := declared(documents(t, "profiles/profiles.yaml"), "default"); pool != "tars-session-worker" || len(v) != 1 || v[0] != "terminal_pty" {
+		t.Errorf("the default profile: pool %q, views %v", pool, v)
+	}
+}

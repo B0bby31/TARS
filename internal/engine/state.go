@@ -291,7 +291,7 @@ func (t *txn) startRun(run *store.Run) error {
 	t.tx.PutRun(run)
 	t.fleetRun(run)
 	t.touch()
-	return nil
+	return t.announceViews(run.ID)
 }
 
 // ending is how a run ends: with RUN_FINISHED carrying outcome, or with
@@ -458,6 +458,9 @@ func (t *txn) detach() error {
 	t.s.LinkLostAt = nil
 	id := t.s.ID
 	t.later(func() { t.e.release(id) })
+	if err := t.closeViews(); err != nil {
+		return err
+	}
 	return t.dropCommands("")
 }
 

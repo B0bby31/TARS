@@ -89,9 +89,15 @@ spec:
             # refused there unless the orchestrator has an artifact store.
             - name: TARS_ARTIFACT_URL
               value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/artifacts
+            # The terminal view: what run_command runs, for the stream
+            # proxy to show. Reached through the sandbox router only.
+            - name: HANDS_VIEW_PORT
+              value: "8001"
           ports:
             - containerPort: 8000
               name: mcp
+            - containerPort: 8001
+              name: views
           readinessProbe:
             httpGet:
               path: /healthz
