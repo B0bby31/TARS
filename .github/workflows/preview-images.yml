@@ -1,0 +1,247 @@
+name: Preview Images
+
+# Builds the container images of any branch or pull request and pushes them to
+# GHCR under preview tags, so a branch can be tried before it is merged.
+#
+# Run it from the Actions tab ("Run workflow") or with:
+#
+#   gh workflow run preview-images.yml -f ref=21                        # a pull request
+#   gh workflow run preview-images.yml -f ref=feat/phase-9-artifacts    # a branch, tag or SHA
+#
+# Every Dockerfile under build/ at that ref is built, so a branch that adds an
+# image gets it without a change here. Each image gets two tags:
+#
+#   pr-21            moves with every run for that pull request
+#   pr-21-0a1b2c3    stays on that commit
+#
+# A branch gives preview-<branch> instead of pr-<number>. A Dockerfile with an
+# "e2e" stage is also built at that stage, tagged with the suffix -e2e.
+#
+# The workflow file is always the one on the default branch; only the sources
+# come from the ref. It runs the ref's Dockerfiles with a token that can push
+# packages, so point it only at code you would run yourself.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Pull request number, or a branch, tag or commit SHA
+        required: true
+        type: string
+      platforms:
+        description: Platforms to build for
+        required: true
+        type: choice
+        default: linux/amd64,linux/arm64
+        options:
+          - linux/amd64,linux/arm64
+          - linux/amd64
+          - linux/arm64
+
+env:
+  REGISTRY: ghcr.io
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.ref.outputs.tag }}
+      pinned: ${{ steps.source.outputs.pinned }}
+      repository: ${{ steps.source.outputs.repository }}
+      images: ${{ steps.source.outputs.images }}
+      desktop: ${{ steps.source.outputs.desktop }}
+    steps:
+      - name: Resolve the ref
+        id: ref
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ "${REF}" =~ ^#?([0-9]+)$ ]]; then
+            number="${BASH_REMATCH[1]}"
+            echo "checkout=refs/pull/${number}/head" >> "${GITHUB_OUTPUT}"
+            echo "tag=pr-${number}" >> "${GITHUB_OUTPUT}"
+          else
+            slug="$(printf '%s' "${REF}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^[-.]+//' | cut -c1-100)"
+            if [[ -z "${slug}" ]]; then
+              echo "::error::cannot make an image tag from ref '${REF}'"
+              exit 1
+            fi
+            echo "checkout=${REF}" >> "${GITHUB_OUTPUT}"
+            echo "tag=preview-${slug}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout the ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.checkout }}
+
+      - name: List the images to build
+        id: source
+        env:
+          TAG: ${{ steps.ref.outputs.tag }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          pinned="${TAG}-${sha:0:7}"
+          repository="${REGISTRY}/$(printf '%s' "${OWNER}" | tr '[:upper:]' '[:lower:]')/tars"
+
+          # One entry per image; a Dockerfile with an "e2e" stage gives two.
+          # skillpack needs a staged context and has its own workflow;
+          # hands-desktop is built on top of tars-hands in the next job.
+          shopt -s nullglob
+          entries=()
+          desktop=false
+          for file in build/*.Dockerfile; do
+            base="$(basename "${file}" .Dockerfile)"
+            case "${base}" in
+              skillpack) continue ;;
+              hands-desktop) desktop=true; continue ;;
+              orchestrator) name=tars-orchestrator ;;
+              stream-proxy) name=tars-stream-proxy ;;
+              *) name="${base}" ;;
+            esac
+            entries+=("$(jq -nc --arg name "${name}" --arg file "${file}" \
+              '{name: $name, dockerfile: $file, target: "", suffix: ""}')")
+            if grep -qiE '^FROM[[:space:]].*[[:space:]]AS[[:space:]]+e2e[[:space:]]*$' "${file}"; then
+              entries+=("$(jq -nc --arg name "${name}" --arg file "${file}" \
+                '{name: $name, dockerfile: $file, target: "e2e", suffix: "-e2e"}')")
+            fi
+          done
+          if [[ "${#entries[@]}" -eq 0 ]]; then
+            echo "::error::no Dockerfiles under build/ at ${sha}"
+            exit 1
+          fi
+          images="$(printf '%s\n' "${entries[@]}" | jq -sc .)"
+
+          {
+            echo "sha=${sha}"
+            echo "pinned=${pinned}"
+            echo "repository=${repository}"
+            echo "images=${images}"
+            echo "desktop=${desktop}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Preview images of \`${sha:0:7}\`"
+            echo
+            echo "Tags: \`${TAG}\` (moves) and \`${pinned}\` (stays on this commit)."
+            echo
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  build:
+    name: Build (${{ matrix.image.name }}${{ matrix.image.suffix }})
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - name: Checkout the commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Set up QEMU
+        if: contains(inputs.platforms, ',') || inputs.platforms != 'linux/amd64'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.image.dockerfile }}
+          target: ${{ matrix.image.target }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: |
+            ${{ needs.plan.outputs.repository }}/${{ matrix.image.name }}:${{ needs.plan.outputs.tag }}${{ matrix.image.suffix }}
+            ${{ needs.plan.outputs.repository }}/${{ matrix.image.name }}:${{ needs.plan.outputs.pinned }}${{ matrix.image.suffix }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.sha }}
+          cache-from: |
+            type=gha,scope=preview-${{ matrix.image.name }}${{ matrix.image.suffix }}
+            type=gha,scope=${{ matrix.image.name }}
+          cache-to: type=gha,mode=max,scope=preview-${{ matrix.image.name }}${{ matrix.image.suffix }}
+          provenance: false
+
+      - name: Report
+        env:
+          IMAGE: ${{ needs.plan.outputs.repository }}/${{ matrix.image.name }}:${{ needs.plan.outputs.pinned }}${{ matrix.image.suffix }}
+        run: echo "- \`${IMAGE}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+  desktop:
+    name: Build (hands-desktop)
+    needs: [plan, build]
+    if: needs.plan.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout the commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Set up QEMU
+        if: contains(inputs.platforms, ',') || inputs.platforms != 'linux/amd64'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # On top of the tars-hands image this run just pushed, not :latest.
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: build/hands-desktop.Dockerfile
+          platforms: ${{ inputs.platforms }}
+          push: true
+          build-args: |
+            HANDS_IMAGE=${{ needs.plan.outputs.repository }}/tars-hands:${{ needs.plan.outputs.pinned }}
+          tags: |
+            ${{ needs.plan.outputs.repository }}/hands-desktop:${{ needs.plan.outputs.tag }}
+            ${{ needs.plan.outputs.repository }}/hands-desktop:${{ needs.plan.outputs.pinned }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.sha }}
+          cache-from: type=gha,scope=preview-hands-desktop
+          cache-to: type=gha,mode=max,scope=preview-hands-desktop
+          provenance: false
+
+      - name: Report
+        env:
+          IMAGE: ${{ needs.plan.outputs.repository }}/hands-desktop:${{ needs.plan.outputs.pinned }}
+        run: echo "- \`${IMAGE}\`" >> "${GITHUB_STEP_SUMMARY}"
