@@ -2,7 +2,7 @@
 
 The control plane: a stateless Go service with two or more replicas. It serves the public API, owns every session's state machine, and is the only component that speaks both AG-UI and ACP.
 
-**Today:** serves `/v1/tasks`, `/v1/profiles` and `/mcp` from `internal/orchestrator`. With `TARS_MODE=sessions` the same binary serves the session API of the rebuild instead, as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. Agents are fake harnesses inside the process unless `TARS_HARNESS_COMMAND` names an ACP harness; then each session gets a `tars-brain-runner relay` and that harness as local processes, with no isolation, attached through `TARS_INTERNAL_ADDR` (default `127.0.0.1:8081`). See [what is reused](../implementation-plan.md#what-is-reused).
+**Today:** serves `/v1/tasks`, `/v1/profiles` and `/mcp` from `internal/orchestrator`. With `TARS_MODE=sessions` the same binary serves the session API of the rebuild instead, as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. Agents are fake harnesses inside the process by default. `TARS_HARNESS_COMMAND` runs each session as a `tars-brain-runner relay` and that harness as local processes, with no isolation. `TARS_RUNTIME=kubernetes` runs each session in a [session sandbox](./session-sandbox.md) (`internal/runtime/kube`); the manifests for it are in `deploy/sessions/`, opt-in until cutover, and **have not been run on a cluster**. Relays attach through `TARS_INTERNAL_ADDR`, which also serves `/healthz` and `/readyz`. See [what is reused](../implementation-plan.md#what-is-reused).
 
 ## Structure
 
@@ -41,20 +41,21 @@ flowchart TB
 | --- | --- |
 | Validation, missing skill pack or template | `runnable`, `problems`, `warnings` |
 | Sandbox and harness capabilities | AG-UI `AgentCapabilities` |
-| `spec.limits` (**to be added to the CRD**) | `limits` |
+| `spec.limits`; what is left out takes a default | `limits` |
 | `spec.orchestration` | `orchestration` |
 
 - A request without a profile uses the one named `default`.
 - The profile is snapshotted into the session at creation.
-- Each profile names a sandbox template and warm pool, which the operator creates ([session sandbox](./session-sandbox.md#warm-pools)). Without them the profile is not runnable.
+- Each profile names its warm pool in `spec.sandbox.warmPool`; the operator creates the pool and its template ([session sandbox](./session-sandbox.md#warm-pools)). Without the pool the profile is not runnable.
+- `spec.brain.sessionMeta` is passed to the harness untouched ([ADR 0012](../decisions/0012-harness-options-in-session-meta.md)).
 - Writable profiles should keep `maxIdleTtlSeconds` low, since an idle session holds a sandbox.
 
-**Workspaces.** `GET /v1/workspaces` lists configured repositories, each with a token Secret. Any profile's pool serves any workspace. **Today** there is one repository per deployment.
+**Workspaces.** `GET /v1/workspaces` lists the repositories of the file `TARS_WORKSPACES_FILE` names (a ConfigMap): id, name, `https` location, default ref and, for a private repository, the Secret holding its token. The file may name a default workspace for sessions that ask for none. Any profile's pool serves any workspace; a profile without Hands takes none. The session's branch is its `branchPrefix` (default `tars/`) plus a name derived from the session id.
 
 **`Session.runtime`** exposes Kubernetes names for operators:
 
 ```json
-{ "sandboxNamespace": "agent-sandboxes", "sandboxClaimName": "tars-sess-01jq8x7k2v9m4b6p", "sandboxName": "sandbox-abc123" }
+{ "sandboxNamespace": "agent-sandboxes", "sandboxClaimName": "tars-sess-01jq8x7k2v9m-4b6pc0ffee12", "sandboxName": "sandbox-abc123", "sandboxPod": "sandbox-abc123" }
 ```
 
 A client may supply any `threadId`. It is stored as given; Kubernetes names are derived from a sanitised prefix plus a hash.
@@ -80,11 +81,11 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 
 **Admission.** Concurrency caps apply to sessions holding a sandbox. Sessions over the cap stay `queued`. A run cancelled while its session is `queued` does not close the session: it keeps its place and becomes `idle` once it has a sandbox. A run accepted for a session that has a sandbox but that no replica starts (cancel grace + stop timeout, plus a margin) fails with `AGENT_LOST` and the session goes to `error`.
 
-**Reconciliation.** The leader compares sessions with sandbox claims and repairs both directions.
+**Reconciliation.** Claims whose session is closed, failed or unknown are deleted, a minute after their creation at the earliest. A session that lost its sandbox is noticed through its relay. **Today** every replica does this; it moves to the leader with [leader election](../data/high-availability.md).
 
 ## Logs
 
-`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API, `brain` and `hands` interleaved with a container prefix. No route into the sandbox is needed.
+`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API: `brain`, then `hands`, each line prefixed with its container. Following (`follow=true` or `Accept: text/event-stream`) streams the Brain's lines as SSE `log` events. No route into the sandbox is needed.
 
 - Logs exist only while the pod does: nothing after close, hibernation or eviction. The event log is the durable record.
-- Anything a container writes to stdout or stderr is visible to every API client. The runner and Hands must never log credentials, and the harness's stderr is passed through a redaction filter in the runner.
+- Anything a container writes to stdout or stderr is visible to every API client. The runner and Hands must never log credentials. A redaction filter for the harness's stderr in the runner is **not built yet**.

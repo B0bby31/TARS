@@ -33,7 +33,7 @@ Because Brain and Hands share a network identity, this is the only thing separat
 One token per workspace, stored as Secrets in `agent-orchestrator` and never mounted in a sandbox, so a warm pod holds none.
 
 - After the claim, Hands calls an endpoint on the orchestrator's internal port with its own pod identity token.
-- The orchestrator maps pod → claim → session → workspace and returns that workspace's token, once.
+- The orchestrator validates the token (its audience is Hands' own, so the Brain's token is refused), maps pod → sandbox → claim → session → workspace and returns that workspace's token, once per session. The issue is recorded before the token is sent.
 - A sandbox can therefore obtain only the token of the workspace its session was created for, and an unclaimed sandbox obtains nothing.
 
 The orchestrator gains read access to those Secrets. Minting short-lived tokens instead (a GitHub App) would fit the same endpoint later.

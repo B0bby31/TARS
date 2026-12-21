@@ -1,6 +1,6 @@
 # Deployment
 
-**Today** everything in `deploy/` is applied by Flux. The rebuild extends these manifests; delivery does not change.
+**Today** the task API's manifests in `deploy/` are applied by Flux. The session API's are in `deploy/sessions/`, a kustomization that includes the orchestrator release and switches it to `TARS_MODE=sessions`; it is opt-in until cutover and **has not been applied to a cluster**. `deploy/e2e/sessions/` is its kind overlay.
 
 ## Namespaces
 
@@ -16,12 +16,12 @@ Both TARS namespaces enforce Pod Security `restricted`. Sandboxes run under the 
 
 | Path | Change |
 | --- | --- |
-| `deploy/crds/` | Add `spec.limits` to `AgentProfile`. |
-| `deploy/networkpolicies/` | See [trust boundaries](../security/trust-boundaries.md#network-policy). |
+| `deploy/crds/` | `spec.limits`, `spec.sandbox.warmPool` and `spec.brain.sessionMeta` on `AgentProfile`. Done. |
+| `deploy/networkpolicies/` | See [trust boundaries](../security/trust-boundaries.md#network-policy). The default deny and the session sandbox rules are in `deploy/sessions/`; reviewed by hand, not enforced on any cluster yet. |
 | `deploy/limits/` | Review for two containers plus VM overhead; storage quota for hibernating profiles. |
 | `deploy/helmrelease/` | `replicas >= 2`, internal port, new configuration. A release for the stream proxy. |
-| `deploy/profiles/` | Add `limits`; review which profiles are writable. |
-| `deploy/sandboxes/` | One template and pool per profile, written by the operator: `brain` and `hands` containers, `seed-home`, Kata runtime class, shared group, node pool toleration. |
+| `deploy/profiles/` | Task profiles, removed at cutover. Session profiles are in `deploy/sessions/profiles.yaml`. |
+| `deploy/sandboxes/` | Task sandboxes, removed at cutover. `deploy/sessions/sandboxes.yaml` has one template and pool per profile: `brain` and `hands` containers, Kata runtime class, shared group, node pool selector and toleration, one projected token per container. A test keeps it in step with the runtime. |
 
 ## Orchestrator configuration
 
@@ -29,7 +29,8 @@ Existing environment variables are kept, with task names renamed to sessions; Br
 
 | Setting | Purpose |
 | --- | --- |
-| Internal listen address | Relay attach (`:8081`). |
+| `TARS_INTERNAL_ADDR` | Relay attach, repository tokens and probes (`:8081`). |
+| `TARS_RUNTIME=kubernetes`, `TARS_WORKSPACES_FILE` | Session sandboxes; the list of repositories. |
 | Direct database URL | For `LISTEN`; must bypass a transaction-mode pooler. |
 | Viewer signing key, stream proxy URL | Live views. |
 | Object storage endpoint, bucket, credentials | Artifacts. |
@@ -41,7 +42,7 @@ Existing environment variables are kept, with task names renamed to sessions; Br
 | | Permissions |
 | --- | --- |
 | **Kept** | Read `AgentProfile` and `SkillPack`; manage `SandboxClaim` and read `Sandbox` in `agent-sandboxes`. |
-| **Added** | One `Lease`; create token reviews; read pods and pod logs in `agent-sandboxes`; read repository token Secrets; read `SandboxTemplate` and `SandboxWarmPool` objects. |
+| **Added** | One `Lease`; create token reviews (a `ClusterRole`); read pods and pod logs in `agent-sandboxes`; read repository token Secrets, by name; read `SandboxTemplate` and `SandboxWarmPool` objects. |
 | **Removed** | Jobs, per-task ConfigMaps and Secrets, pods and pod logs in `agent-orchestrator`. |
 
 Sandboxes and the stream proxy have no Kubernetes permissions.
@@ -61,7 +62,7 @@ Sandboxes and the stream proxy have no Kubernetes permissions.
 | Image | Base | Contents |
 | --- | --- | --- |
 | `tars-orchestrator`, `tars-stream-proxy` | `distroless/static` | One static Go binary each. |
-| One Brain image per harness | `distroless/cc` | `tars-brain-runner` and the harness. |
+| One Brain image per harness | `distroless/cc` | `tars-brain-runner` and the harness (`build/session-brain.Dockerfile`: targets `claude` and `e2e`). |
 | `tars-hands` | `debian:trixie-slim` | MCP server, `git`, `gh`, `kubectl`, `helm`, `jq`, `ripgrep`. |
 | Skill packs | OCI artifacts | Mounted as image volumes. |
 

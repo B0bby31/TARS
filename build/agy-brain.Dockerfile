@@ -10,6 +10,8 @@ COPY pkg/contract/ ./pkg/contract/
 # The relay: the envelope, and reading the harness's ACP lines.
 COPY internal/acp/ ./internal/acp/
 COPY internal/relay/ ./internal/relay/
+# The result tool, an MCP server the harness starts.
+COPY internal/resulttool/ ./internal/resulttool/
 
 ARG TARGETARCH
 

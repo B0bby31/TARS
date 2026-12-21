@@ -126,6 +126,9 @@ func sandboxOf(spec *v1alpha1.AgentProfile) Sandbox {
 	if spec.Spec.Sandbox != nil {
 		out.WarmPool = spec.Spec.Sandbox.WarmPool
 	}
+	if meta := spec.Spec.Brain.SessionMeta; len(meta) > 0 && string(meta) != "null" {
+		out.SessionMeta = string(meta)
+	}
 	return out
 }
 

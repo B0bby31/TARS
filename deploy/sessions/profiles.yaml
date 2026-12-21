@@ -1,0 +1,88 @@
+# Profiles of the session API. Each names the warm pool its sandboxes come
+# from; the pool's template fixes the images, so keep the two in step.
+#
+# brain.sessionMeta is sent to the harness as _meta of ACP session/new. For
+# Claude it turns the built-in tools down to reading and searching, loads no
+# settings from the user, the project or the workspace, and adds the policy
+# to the system prompt.
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: default
+  namespace: agent-orchestrator
+spec:
+  description: "Implements a change in the workspace and pushes a branch."
+  brain:
+    harness: claude
+    image: ghcr.io/b0bby31/tars/session-brain:latest
+    sessionMeta:
+      systemPrompt:
+        append: |
+          You work on the repository in the current directory. Read and search it with your own tools.
+          Change files, run commands and use git only through the `hands` MCP tools.
+          Commit your work to the branch that is checked out and push it.
+      claudeCode:
+        options:
+          tools: ["Read", "Grep", "Glob"]
+          settingSources: []
+          strictMcpConfig: true
+  hands:
+    provider: agent-sandbox
+  sandbox:
+    warmPool: tars-session-worker
+  limits:
+    defaultRunTimeoutSeconds: 900
+    maxRunTimeoutSeconds: 3600
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900 # an idle session holds a sandbox
+    maxLifetimeSeconds: 14400
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: reviewer
+  namespace: agent-orchestrator
+spec:
+  description: "Read-only security review of the workspace, with a structured verdict."
+  brain:
+    harness: claude
+    image: ghcr.io/b0bby31/tars/session-brain:latest
+    sessionMeta:
+      systemPrompt:
+        append: |
+          You review the repository in the current directory and change nothing.
+          Report concrete findings with exact file paths, then hand in your verdict with the `submit_result` tool.
+      claudeCode:
+        options:
+          tools: ["Read", "Grep", "Glob"]
+          settingSources: []
+          strictMcpConfig: true
+  hands:
+    provider: agent-sandbox
+    readOnly: true
+  sandbox:
+    warmPool: tars-session-readonly
+  limits:
+    defaultIdleTtlSeconds: 120
+    maxIdleTtlSeconds: 600
+  outputSchema:
+    type: object
+    required: [risk_level, approved, findings]
+    properties:
+      risk_level:
+        type: string
+        enum: [low, medium, high, critical]
+      approved:
+        type: boolean
+      findings:
+        type: array
+        items:
+          type: object
+          required: [severity, file, summary]
+          properties:
+            severity:
+              type: string
+            file:
+              type: string
+            summary:
+              type: string

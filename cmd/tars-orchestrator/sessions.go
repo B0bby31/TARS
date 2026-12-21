@@ -103,7 +103,7 @@ func runSessions() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if path := os.Getenv("TARS_WORKSPACES_FILE"); path != "" {
-		workspaces, secrets, err := app.LoadWorkspaces(path)
+		workspaces, secrets, err := app.LoadWorkspaces(path, os.Getenv("TARS_INSECURE_WORKSPACES") == "true")
 		if err != nil {
 			logger.Error("read the workspaces file", "error", err)
 			return 1

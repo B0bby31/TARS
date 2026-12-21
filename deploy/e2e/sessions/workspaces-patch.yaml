@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-workspaces
+  namespace: agent-orchestrator
+data:
+  workspaces.json: |
+    {
+      "default": "ws_fixture",
+      "workspaces": [
+        {
+          "workspaceId": "ws_fixture",
+          "name": "e2e/fixture",
+          "location": "git://tars-git.tars-e2e.svc.cluster.local:9418/fixture.git",
+          "defaultRef": "main"
+        }
+      ]
+    }

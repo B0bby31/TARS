@@ -1,0 +1,67 @@
+# Lists in a HelmRelease's values are replaced whole by this patch, so the
+# RBAC rules below are the complete set.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: tars-orchestrator
+  namespace: agent-orchestrator
+spec:
+  values:
+    controllers:
+      orchestrator:
+        replicas: 1 # more than one needs the multi-replica hardening phase
+        containers:
+          app:
+            env:
+              TARS_MODE: sessions
+              TARS_RUNTIME: kubernetes
+              # Relays attach and Hands fetches its repository token here.
+              # Never exposed outside the cluster.
+              TARS_INTERNAL_ADDR: ":8081"
+              TARS_WORKSPACES_FILE: /etc/tars/workspaces/workspaces.json
+              TARS_MAX_ACTIVE_SESSIONS: "4"
+              TARS_MAX_QUEUED_SESSIONS: "16"
+            probes:
+              liveness:
+                enabled: true
+                custom: true
+                spec:
+                  httpGet:
+                    path: /healthz
+                    port: 8081
+                  initialDelaySeconds: 5
+                  periodSeconds: 15
+              readiness:
+                enabled: true
+                custom: true
+                spec:
+                  httpGet:
+                    path: /readyz
+                    port: 8081
+                  initialDelaySeconds: 3
+                  periodSeconds: 10
+    service:
+      orchestrator:
+        ports:
+          internal:
+            port: 8081
+    persistence:
+      workspaces:
+        type: configMap
+        name: tars-workspaces
+        globalMounts:
+          - path: /etc/tars/workspaces
+            readOnly: true
+    rbac:
+      roles:
+        orchestrator:
+          rules:
+            - apiGroups: ["tars.io"]
+              resources: ["agentprofiles", "skillpacks"]
+              verbs: ["get", "list", "watch"]
+            # Repository tokens, by name: one entry per tokenSecret in the
+            # workspaces file. No other Secret can be read.
+            - apiGroups: [""]
+              resources: ["secrets"]
+              resourceNames: ["tars-repo-token"]
+              verbs: ["get"]

@@ -132,3 +132,49 @@ func TestStdioMCPServerShape(t *testing.T) {
 		t.Fatalf("MCP servers marshal as %s", raw)
 	}
 }
+
+// TestSessionMetaIsSentAsGiven: a profile's _meta reaches session/new
+// untouched, and is left out when there is none.
+func TestSessionMetaIsSentAsGiven(t *testing.T) {
+	for meta, want := range map[string]string{
+		`{"claudeCode":{"options":{"tools":["Read"]}}}`: `"_meta":{"claudeCode":{"options":{"tools":["Read"]}}}`,
+		"": "",
+	} {
+		toHarness, clientOut := io.Pipe()
+		clientIn, fromHarness := io.Pipe()
+		seen := make(chan string, 1)
+		go func() {
+			dec := json.NewDecoder(toHarness)
+			for {
+				var msg struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if dec.Decode(&msg) != nil {
+					return
+				}
+				result := `{"protocolVersion":1,"agentCapabilities":{}}`
+				if msg.Method == acp.MethodSessionNew {
+					seen <- string(msg.Params)
+					result = `{"sessionId":"s"}`
+				}
+				_, _ = io.WriteString(fromHarness, `{"jsonrpc":"2.0","id":`+string(msg.ID)+`,"result":`+result+"}\n")
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		l, err := acplink.Open(ctx, acp.NewLineTransport(clientIn, clientOut, nil), acplink.Setup{Cwd: "/w", Meta: json.RawMessage(meta)})
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := <-seen
+		if want == "" && strings.Contains(params, "_meta") || !strings.Contains(params, want) {
+			t.Errorf("session/new params %s; want %q", params, want)
+		}
+		l.Close()
+		for _, c := range []io.Closer{toHarness, clientOut, clientIn, fromHarness} {
+			_ = c.Close()
+		}
+	}
+}

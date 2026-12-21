@@ -25,6 +25,9 @@ type Setup struct {
 	MCPServers []acp.MCPServer
 	// ClientVersion is reported to the harness.
 	ClientVersion string
+	// Meta is the profile's _meta for session/new: options of the harness
+	// that ACP has no field for, such as tool restrictions. Opaque here.
+	Meta json.RawMessage
 }
 
 // ResultSource is a transport that also carries structured results, outside
@@ -93,7 +96,7 @@ func (l *Link) handshake(ctx context.Context, setup Setup) error {
 		servers = []acp.MCPServer{}
 	}
 	var created acp.NewSessionResponse
-	if err := l.conn.Call(ctx, acp.MethodSessionNew, acp.SessionRequest{Cwd: setup.Cwd, MCPServers: servers}, &created); err != nil {
+	if err := l.conn.Call(ctx, acp.MethodSessionNew, acp.SessionRequest{Cwd: setup.Cwd, MCPServers: servers, Meta: setup.Meta}, &created); err != nil {
 		return fmt.Errorf("session/new: %w", err)
 	}
 	if created.SessionID == "" {

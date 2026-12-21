@@ -16,7 +16,7 @@ func TestLoadWorkspaces(t *testing.T) {
 	}
 	ws, secrets, err := LoadWorkspaces(write(`{"default":"ws_app","workspaces":[
 		{"workspaceId":"ws_app","name":"acme/app","location":"https://github.com/acme/app.git","defaultRef":"main","tokenSecret":"repo-app"},
-		{"workspaceId":"ws_pub","name":"acme/public","location":"https://github.com/acme/public.git"}]}`))
+		{"workspaceId":"ws_pub","name":"acme/public","location":"https://github.com/acme/public.git"}]}`), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,8 +32,15 @@ func TestLoadWorkspaces(t *testing.T) {
 		"credentials in URL": `{"workspaces":[{"workspaceId":"a","name":"x","location":"https://u:p@example.com/x.git"}]}`,
 		"unknown default":    `{"default":"b","workspaces":[{"workspaceId":"a","name":"x","location":"https://example.com/x.git"}]}`,
 	} {
-		if _, _, err := LoadWorkspaces(write(body)); err == nil {
+		if _, _, err := LoadWorkspaces(write(body), false); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	plain := write(`{"workspaces":[{"workspaceId":"a","name":"x","location":"git://git.test.svc:9418/x.git"}]}`)
+	if _, _, err := LoadWorkspaces(plain, false); err == nil {
+		t.Error("a git:// location was accepted")
+	}
+	if _, _, err := LoadWorkspaces(plain, true); err != nil {
+		t.Errorf("a git:// location with insecure on: %v", err)
 	}
 }

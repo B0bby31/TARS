@@ -145,6 +145,9 @@ type SessionRequest struct {
 	SessionID  string      `json:"sessionId,omitempty"`
 	Cwd        string      `json:"cwd"`
 	MCPServers []MCPServer `json:"mcpServers"`
+	// Meta is passed to the harness as given; ACP reserves it for
+	// extensions, which is where a harness takes its own options.
+	Meta json.RawMessage `json:"_meta,omitempty"`
 }
 
 // NewSessionResponse answers session/new.

@@ -108,6 +108,10 @@ type BrainSpec struct {
 	Model   string         `json:"model,omitempty"`
 	Effort  string         `json:"effort,omitempty"`
 	Skills  []SkillRef     `json:"skills,omitempty"`
+	// SessionMeta is sent to the harness as _meta of ACP session/new: the
+	// harness's own options, such as which built-in tools are on. The
+	// orchestrator passes it through without reading it.
+	SessionMeta json.RawMessage `json:"sessionMeta,omitempty"`
 }
 
 // BrainAuthSpec binds model credentials to a Brain pod.

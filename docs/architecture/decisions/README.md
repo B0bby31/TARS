@@ -15,3 +15,5 @@ Why the design is shaped the way it is. Each record is short: context, decision,
 | [0009](./0009-no-hibernation-while-awaiting-interrupt.md) | A session awaiting an interrupt is not hibernated. |
 | [0010](./0010-contract-first-rebuild.md) | Rebuild against the contract instead of evolving the task API. |
 | [0011](./0011-claude-first-harness.md) | Claude is the first harness. |
+| [0012](./0012-harness-options-in-session-meta.md) | Harness options travel in `session/new`. |
+| [0013](./0013-hands-prepare-endpoint.md) | The workspace is prepared over plain HTTP. |

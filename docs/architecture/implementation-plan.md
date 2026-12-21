@@ -141,6 +141,8 @@ Sizes are relative. Phases 5 to 7 are independent of each other, as are 9 to 12.
 
 If pod identity fails, fall back to a cold start with a per-session Secret.
 
+**Status:** built and tested without a cluster; `workspaces` is on when a workspaces file is configured. None of "done when" or "verify first" has been run: see [open question 6](./open-questions.md#6-the-kubernetes-runtime-has-not-run-on-a-cluster). Session manifests are in `deploy/sessions/`, opt-in until cutover.
+
 ## Phase 5: Interrupts
 
 **Build**
