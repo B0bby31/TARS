@@ -120,6 +120,10 @@ func (e *Engine) admit(ctx context.Context) {
 	}
 }
 
+// StartupFailed tells the engine that a session's agent could not be
+// started, for a runtime that finds out after Provision returned.
+func (e *Engine) StartupFailed(sessionID string, cause error) { e.failStartup(sessionID, cause) }
+
 // failStartup puts a session that could not start into error.
 func (e *Engine) failStartup(sessionID string, cause error) {
 	err := e.update(context.WithoutCancel(e.ctx), sessionID, func(t *txn) error {

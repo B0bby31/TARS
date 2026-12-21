@@ -112,7 +112,7 @@ Sizes are relative. Phases 5 to 7 are independent of each other, as are 9 to 12.
 - The fake harness behind the relay passes the conformance scope of phases 1 and 2.
 - A real harness completes a multi-turn conversation locally.
 
-**Decide first:** which of `agy` and Claude is the first harness. Then run its hands-on [verification](./open-questions.md#1-harness-verification).
+**Decided:** Claude is the first harness ([ADR 0011](./decisions/0011-claude-first-harness.md)). What its hands-on run covered and what is left is under [harness verification](./open-questions.md#run-locally).
 
 ## Phase 4: Kubernetes runtime
 

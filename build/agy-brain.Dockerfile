@@ -7,10 +7,14 @@ COPY go.mod go.su[m] ./
 COPY cmd/tars-brain-runner/ ./cmd/tars-brain-runner/
 # The runner implements the Brain Contract types (stdlib-only package).
 COPY pkg/contract/ ./pkg/contract/
+# The relay: the envelope, and reading the harness's ACP lines.
+COPY internal/acp/ ./internal/acp/
+COPY internal/relay/ ./internal/relay/
 
 ARG TARGETARCH
 
 RUN --mount=type=cache,id=go-build-brain-runner-${TARGETARCH},target=/root/.cache/go-build \
+    --mount=type=cache,id=go-mod-brain-runner,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/tars-brain-runner ./cmd/tars-brain-runner
 

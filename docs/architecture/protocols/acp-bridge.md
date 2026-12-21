@@ -2,7 +2,7 @@
 
 The orchestrator drives every harness through the Agent Client Protocol, acting as the ACP client ([ADR 0002](../decisions/0002-acp-harness-protocol.md)). This covers the transport and how ACP maps onto AG-UI runs.
 
-**Today:** none of this exists; the Brain runs one headless turn and the orchestrator reads its logs. That path is removed.
+**Today:** the client (`internal/acp`), the translator (`internal/bridge`), the link to the engine (`internal/acplink`), the relay (`internal/relay`, `tars-brain-runner relay`) and the attach listener (`internal/attach`) exist and run as local processes. Not yet built: pod identity, `start` preparing a repository, permissions as interrupts (a request is refused), `session/load`, the result tool, and resuming a relay (frames are acknowledged on receipt, and a relay that loses its connection exits).
 
 ## Transport
 
@@ -64,6 +64,14 @@ AG-UI sends the full `messages` history with every run; a live ACP session wants
 | Plan | `ACTIVITY_SNAPSHOT` |
 | Prompt response | `RUN_FINISHED` or `RUN_ERROR` |
 | Usage, when reported | `Run.usage`, `Session.usage` |
+
+Details ACP leaves open:
+
+- **Tool arguments are sent once.** AG-UI arguments can only be appended to, while a harness may revise `rawInput`. `TOOL_CALL_ARGS` and `TOOL_CALL_END` are emitted when the harness fills the input in after announcing the call, when the call starts running with its input known, or when it ends, whichever is first. Later revisions are dropped.
+- **Tool names.** ACP has titles, not names. `toolCallName` is the harness's own name where it gives one, else the title.
+- **Message ids** are the harness's when it names its chunks and has not used the id before; otherwise the orchestrator's.
+- **Only text reaches a message.** Other content blocks in a chunk are dropped; in a tool result, a diff becomes a one-line note.
+- **Stop reasons** other than `cancelled` end the run as `success`. A JSON-RPC error ends it as `RUN_ERROR (AGENT_ERROR)`.
 
 The translator tracks open messages and tool calls so it can close them in order on cancel, timeout or failure. That state is persisted with the events, so another replica can take over mid-message.
 

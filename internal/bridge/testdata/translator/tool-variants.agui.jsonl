@@ -1,0 +1,16 @@
+{"type":"TOOL_CALL_START","toolCallId":"never-announced","toolCallName":"tool"}
+{"type":"TOOL_CALL_ARGS","delta":"{}","toolCallId":"never-announced"}
+{"type":"TOOL_CALL_END","toolCallId":"never-announced"}
+{"type":"TOOL_CALL_RESULT","messageId":"result-never-announced","toolCallId":"never-announced","content":"{\"ok\":true}"}
+{"type":"TOOL_CALL_START","toolCallId":"edit-1","toolCallName":"mcp__hands__edit"}
+{"type":"TOOL_CALL_ARGS","delta":"{\"path\":\"a.txt\"}","toolCallId":"edit-1"}
+{"type":"TOOL_CALL_END","toolCallId":"edit-1"}
+{"type":"TOOL_CALL_START","toolCallId":"par-2","toolCallName":"Parallel"}
+{"type":"TOOL_CALL_RESULT","messageId":"result-edit-1","toolCallId":"edit-1","content":"Edited a.txt\n[a.txt](file:///a.txt)"}
+{"type":"TOOL_CALL_ARGS","delta":"{}","toolCallId":"par-2"}
+{"type":"TOOL_CALL_END","toolCallId":"par-2"}
+{"type":"TOOL_CALL_RESULT","messageId":"result-par-2","toolCallId":"par-2","content":"The tool call failed."}
+{"type":"TOOL_CALL_START","toolCallId":"open-3","toolCallName":"Never finishes"}
+{"type":"TOOL_CALL_ARGS","delta":"{}","toolCallId":"open-3"}
+{"type":"TOOL_CALL_END","toolCallId":"open-3"}
+{"end":"end_turn"}

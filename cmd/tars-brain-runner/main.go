@@ -25,7 +25,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <seed-home|run|auth>")
+		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <seed-home|run|auth|relay>")
 		os.Exit(2)
 	}
 
@@ -37,8 +37,10 @@ func main() {
 		err = runAgyHeadless()
 	case "auth":
 		err = runAgyAuth()
+	case "relay":
+		err = runRelay(os.Args[2:])
 	default:
-		err = fmt.Errorf("unknown subcommand %q (expected seed-home, run, or auth)", os.Args[1])
+		err = fmt.Errorf("unknown subcommand %q (expected seed-home, run, auth or relay)", os.Args[1])
 	}
 
 	if err != nil {

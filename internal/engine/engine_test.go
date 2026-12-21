@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,7 +338,7 @@ func TestCancelClosesWhatIsOpen(t *testing.T) {
 	h.waitRun("s", "r1", api.RunStatusCancelled)
 	equal(t, h.events("s"),
 		"RUN_STARTED", "REASONING_START", "REASONING_MESSAGE_START", "REASONING_MESSAGE_CONTENT", "REASONING_MESSAGE_END", "REASONING_END",
-		"TOOL_CALL_START", "TOOL_CALL_ARGS", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT",
+		"TOOL_CALL_START", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT",
 		"TOOL_CALL_END", "TEXT_MESSAGE_END", "RUN_FINISHED")
 	h.waitStatus("s", api.SessionStatusIdle)
 	var roles []string
@@ -410,17 +411,24 @@ func TestAgentCrashFailsRunAndSession(t *testing.T) {
 }
 
 func TestUsageAndResult(t *testing.T) {
-	h := newHarness(t, nil)
+	tokens := func(in, out int64) []agui.TokenUsage {
+		return []agui.TokenUsage{{Model: "m", InputTokens: &in, OutputTokens: &out, TotalTokens: agui.Ptr(in + out)}}
+	}
+	h := newStubHarness(t, func(engine.Turn) []engine.Signal {
+		return []engine.Signal{
+			{Events: say("m", "ok")},
+			{Usage: tokens(1, 1)},
+			{Usage: tokens(10, 5)}, // replaces the earlier report
+			{Result: json.RawMessage(`{"passed":true}`)},
+			{End: &engine.TurnEnd{}},
+		}
+	})
 	for i, run := range []string{"r1", "r2"} {
 		var history []agui.Message
 		if i > 0 {
 			history = h.messages("s")
 		}
-		h.mustSubmit(body("s", run, prompt(
-			fakeharness.Step{Say: "ok"},
-			fakeharness.Step{Usage: &fakeharness.Usage{Model: "m", InputTokens: 10, OutputTokens: 5}},
-			fakeharness.Step{Result: json.RawMessage(`{"passed":true}`)},
-		), nil, history...))
+		h.mustSubmit(body("s", run, "go", nil, history...))
 		r := h.waitRun("s", run, api.RunStatusSucceeded)
 		if string(r.Result) != `{"passed":true}` || len(r.Usage) != 1 || *r.Usage[0].TotalTokens != 15 {
 			t.Fatalf("run result %s usage %+v", r.Result, r.Usage)
@@ -448,14 +456,73 @@ func TestSecondRunOnStartingSession(t *testing.T) {
 }
 
 func TestInvalidAgentEventsAreDropped(t *testing.T) {
-	h := newHarness(t, nil)
-	// The same message id twice in a row reopens nothing, and a tool call
-	// with a duplicate id is refused rather than stored.
-	h.mustSubmit(body("s", "r1", prompt(
-		fakeharness.Step{Tool: &fakeharness.ToolStep{ID: "dup", Title: "one", Open: true}},
-		fakeharness.Step{Tool: &fakeharness.ToolStep{ID: "dup", Title: "two", Open: true}},
-		fakeharness.Step{Say: "fine"},
-	), nil))
+	// Content for a message that was never started, a second start of an
+	// open tool call, and an event only the backend may write are refused
+	// rather than stored: one bad event breaks every later replay.
+	h := newStubHarness(t, func(turn engine.Turn) []engine.Signal {
+		return []engine.Signal{
+			{Events: []agui.Event{
+				{Type: agui.EventTypeTextMessageContent, MessageID: "ghost", Delta: agui.Text("lost")},
+				{Type: agui.EventTypeToolCallStart, ToolCallID: "dup", ToolCallName: "one"},
+				{Type: agui.EventTypeToolCallStart, ToolCallID: "dup", ToolCallName: "two"},
+				{Type: agui.EventTypeRunFinished, ThreadID: "s", RunID: turn.RunID},
+			}},
+			{Events: say("m-"+turn.RunID, "fine")},
+			{End: &engine.TurnEnd{}},
+		}
+	})
+	h.mustSubmit(body("s", "r1", "go", nil))
 	h.waitRun("s", "r1", api.RunStatusSucceeded)
-	equal(t, h.events("s"), "RUN_STARTED", "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_ARGS", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "TOOL_CALL_END", "RUN_FINISHED")
+	equal(t, h.events("s"), "RUN_STARTED", "TOOL_CALL_START", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "TOOL_CALL_END", "RUN_FINISHED")
+}
+
+// say is a complete assistant text message.
+func say(id, text string) []agui.Event {
+	return []agui.Event{
+		{Type: agui.EventTypeTextMessageStart, MessageID: id, Role: "assistant"},
+		{Type: agui.EventTypeTextMessageContent, MessageID: id, Delta: agui.Text(text)},
+		{Type: agui.EventTypeTextMessageEnd, MessageID: id},
+	}
+}
+
+// stubRuntime attaches agents that answer every turn with fixed signals.
+type stubRuntime struct {
+	attach func(ctx context.Context, sessionID string, link engine.Link) error
+	play   func(engine.Turn) []engine.Signal
+}
+
+func (r *stubRuntime) Provision(ctx context.Context, s *store.Session) error {
+	return r.attach(ctx, s.ID, &stubLink{play: r.play, signals: make(chan engine.Signal, 64), closed: make(chan struct{})})
+}
+
+func (r *stubRuntime) Release(context.Context, string) error { return nil }
+
+type stubLink struct {
+	play    func(engine.Turn) []engine.Signal
+	signals chan engine.Signal
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (l *stubLink) StartTurn(_ context.Context, turn engine.Turn) error {
+	for _, sig := range l.play(turn) {
+		l.signals <- sig
+	}
+	return nil
+}
+func (l *stubLink) Cancel(context.Context) error  { return nil }
+func (l *stubLink) Signals() <-chan engine.Signal { return l.signals }
+func (l *stubLink) Close()                        { l.once.Do(func() { close(l.closed) }) }
+
+// newStubHarness is newHarness with stub agents in place of fake harnesses.
+func newStubHarness(t *testing.T, play func(engine.Turn) []engine.Signal) *harness {
+	t.Helper()
+	cfg := engine.Config{ReapInterval: 20 * time.Millisecond, PollInterval: 100 * time.Millisecond, FlushInterval: 2 * time.Millisecond}
+	rt := &stubRuntime{play: play}
+	st := memory.New()
+	e := engine.New(st, profiles(), rt, cfg)
+	rt.attach = e.Attach
+	e.Start()
+	t.Cleanup(e.Stop)
+	return &harness{t: t, e: e, st: st, ctx: context.Background()}
 }
