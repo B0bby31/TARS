@@ -1,0 +1,72 @@
+# Credentials
+
+Every credential, who holds it, and what it can do.
+
+| Credential | Held by | Scope | Lifetime |
+| --- | --- | --- | --- |
+| API bearer token | API clients | The public API. | Until rotated. |
+| Model OAuth bundle or API key | `brain` containers | The model provider account. Should carry a spend limit. | Until rotated. |
+| Repository token | The `hands` container of a session on that workspace | One repository, fine-grained. | Until rotated. |
+| Pod identity tokens | A sandbox's relay, and its Hands | Attach as that pod; fetch that session's repository token. | Short; rotated by the kubelet. |
+| `/mcp` token | A Meta-Orchestrator's harness | `/mcp`, as that parent session. | The session. |
+| Viewer token | The requesting client | One view, view-only. | Minutes. |
+| Viewer signing key | Orchestrator (private), stream proxy (public) | Signs viewer tokens. | Rotated with overlap. |
+| Artifact presigned URL | The requesting client (download), or a session's Hands (upload) | One object, one operation. | Minutes. |
+| Object storage credentials | Orchestrator | Presigning for the artifact bucket. | Until rotated. |
+
+## Rules
+
+Tokens never appear in a URL, an event, a database row (hashes only), a log, or `forwardedProps`. Token responses carry `Cache-Control: no-store`.
+
+## Attach credential
+
+A sandbox's relay proves which pod it is; the orchestrator derives the session from that.
+
+- The `brain` container mounts a projected service account token with an audience specific to the attach endpoint. The account has no permissions. The token in `hands` has a different audience and is refused here.
+- The orchestrator validates it with a Kubernetes token review, then maps pod → claim → session.
+- Assume the harness can read it. It is valid for one pod and one endpoint, expires quickly, and lets its holder impersonate only the relay of a session it already controls.
+
+Because Brain and Hands share a network identity, this is the only thing separating the relay from repository code calling the attach port. Fallback if pod-bound validation does not work out: a per-session Secret and a cold start per session.
+
+## Repository token
+
+One token per workspace, stored as Secrets in `agent-orchestrator` and never mounted in a sandbox, so a warm pod holds none.
+
+- After the claim, Hands calls an endpoint on the orchestrator's internal port with its own pod identity token.
+- The orchestrator maps pod → claim → session → workspace and returns that workspace's token, once.
+- A sandbox can therefore obtain only the token of the workspace its session was created for, and an unclaimed sandbox obtains nothing.
+
+The orchestrator gains read access to those Secrets. Minting short-lived tokens instead (a GitHub App) would fit the same endpoint later.
+
+## `/mcp` token
+
+An opaque random value minted per Meta-Orchestrator session and sent in ACP `session/new`. Only its hash is stored. See [control-plane MCP](../protocols/control-plane-mcp.md#authentication).
+
+## Viewer token
+
+Signed (for example EdDSA), so the stream proxy verifies it without calling the orchestrator. Claims: view, sandbox, kind, expiry. Sent in `Sec-WebSocket-Protocol`, never a query string.
+
+## Model credentials
+
+`seed-home` copies them from the Secret into an `emptyDir` `$HOME` in the Brain. The Secret itself is mounted on `seed-home` only. They never touch a persistent volume.
+
+### The symlink path
+
+Hands writes the workspace; the Brain reads it. Code in Hands can plant a symlink pointing at the Brain's credential file, and a harness that follows it hands the content to the model, which can be told to write it back through a tool call.
+
+- **Required:** the harness confines reads to the resolved workspace path. Tested per harness before it is enabled. On paper Claude does, and `agy` is undocumented ([open question 1](../open-questions.md#1-harness-verification)).
+- **Preferred:** file-based credentials over environment variables, which stay readable at `/proc/self/environ`.
+
+Two stronger measures, neither designed yet:
+
+- **Short-lived tokens only.** The runner keeps the long-lived credential in memory, refreshes it, and gives the harness only an access token.
+- **Credential outside the pod,** injected by a proxy. This would also remove the guest-kernel exposure. It cannot be a `localhost` proxy, which Hands shares.
+
+## Rotation
+
+| Credential | Procedure |
+| --- | --- |
+| API token | Replace the Secret, restart the orchestrator. |
+| Model credentials | Replace the Secret. New sandboxes pick it up; warm pools roll. |
+| Repository token | Replace the Secret. New sessions get the new value. |
+| Viewer signing key | Publish the new public key to the proxy, switch the signing key, retire the old key after the token lifetime. |

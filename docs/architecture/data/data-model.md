@@ -1,0 +1,56 @@
+# Data Model
+
+PostgreSQL is the only durable store: resources, the per-session event log, the fleet feed, and the command queue between replicas ([ADR 0005](../decisions/0005-postgres-event-log.md)).
+
+**Today:** one `tasks` table, via `pgx/v5` and embedded `goose` migrations. The tooling is kept; the schema is new and no data is carried over.
+
+Only columns that carry design weight are listed. The rest mirror [api-spec.md §3](../../api/api-spec.md).
+
+## Tables
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `sessions` | `session_id` | `Session`, plus the internal columns below. |
+| `runs` | `(session_id, run_id)` | `Run`, plus `request_hash` (idempotent replay versus `RUN_ID_CONFLICT`), `start_seq`, `deadline_at`. |
+| `session_events` | `(session_id, seq)` | The append-only AG-UI log: `run_id`, `type`, `payload` as `GET .../events` sends it. |
+| `session_messages` | `(session_id, position)` | The canonical conversation. Serves `GET .../messages` and prefix validation. |
+| `session_commands` | `command_id` | Work for the replica holding a session's relay: `kind` (`prompt`, `resume`, `cancel`, `close`), `payload`, `state`, `claimed_generation`. |
+| `interrupts` | `interrupt_id` | `Interrupt`, plus `acp_request_id` and `status`. |
+| `fleet_events` | `seq` | The log behind `GET /v1/events`. |
+| `fleet_counter` | single row | The next fleet sequence number. |
+| `idempotency_keys` | `(principal, key)` | Request hash and stored response, 24-hour expiry. |
+| `views`, `artifacts` | id | `LiveView` and `Artifact`. Bytes are never stored here. |
+
+Internal columns on `sessions`:
+
+| Column | Purpose |
+| --- | --- |
+| `profile_snapshot` | The profile as it was at creation. |
+| `next_seq` | Counter for this session's events. |
+| `pruned_through_seq` | Highest sequence removed by retention. |
+| `attach_generation` | Incremented on every relay attach; fences stale connections. |
+| `last_applied_relay_seq` | Deduplicates replayed relay frames. |
+| `translator_state` | Open message and tool-call ids, buffered updates. |
+| `acp_session_id` | The harness's own session id. |
+| `idle_since`, `expires_at` | Inputs to the reaper. |
+
+## Rules
+
+- **The session row is the lock** for everything ordered within a session: appending events, changing status, claiming commands.
+- **One transaction per state change.** A run's terminal event, the run, the session and the fleet event commit together.
+- **Sequence numbers come from counters under lock,** not PostgreSQL sequences ([events and replay](./events-and-replay.md#sequence-numbers)).
+- **Derived tables are maintained in the write transaction.** `session_messages` is never rebuilt by replaying the log on the request path.
+- **No secrets are stored.** Only hashes of opaque tokens. `RUN_STARTED.input` is stored and visible to all viewers.
+- **Notifications are hints.** Every one is paired with rows that polling finds.
+
+## Retention
+
+| Data | Policy |
+| --- | --- |
+| `session_events` | Pruned by age for closed sessions; advances `pruned_through_seq`. |
+| `fleet_events` | Hours. Clients that fall behind re-list. |
+| `session_commands` | Deleted when done. |
+| `idempotency_keys` | Deleted at expiry. |
+| Everything else | Kept until a configured age after `closedAt`. |
+
+Pruning runs on the leader.

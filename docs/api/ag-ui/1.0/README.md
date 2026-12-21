@@ -7,4 +7,4 @@
 - Retrieved: 2026-12-17
 - SHA-256: `4b5c93226838a0e72d88e6c5df20633c686c49fcb75d9be2815c6cbf9e48e71a`
 
-It is pinned here so that `docs/openapi.yaml` resolves its AG-UI references offline and an upstream edit cannot change this API's contract silently. Do not edit it by hand. To update, replace the file, update the date and hash above, and re-run the contract tests.
+It is pinned here so that `docs/api/openapi.yaml` resolves its AG-UI references offline and an upstream edit cannot change this API's contract silently. Do not edit it by hand. To update, replace the file, update the date and hash above, and re-run the contract tests.
