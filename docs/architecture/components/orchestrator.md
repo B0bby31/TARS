@@ -2,7 +2,7 @@
 
 The control plane: a stateless Go service with two or more replicas. It serves the public API, owns every session's state machine, and is the only component that speaks both AG-UI and ACP.
 
-**Today:** serves `/v1/tasks`, `/v1/profiles` and `/mcp` from `internal/orchestrator`. With `TARS_MODE=sessions` the same binary serves the session API of the rebuild instead, as far as the [plan](../implementation-plan.md) has got. See [what is reused](../implementation-plan.md#what-is-reused).
+**Today:** serves `/v1/tasks`, `/v1/profiles` and `/mcp` from `internal/orchestrator`. With `TARS_MODE=sessions` the same binary serves the session API of the rebuild instead, as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. See [what is reused](../implementation-plan.md#what-is-reused).
 
 ## Structure
 
@@ -66,7 +66,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 | Transition | Cause |
 | --- | --- |
 | → `queued` | `POST /v1/sessions` with a new `threadId`. |
-| `queued` → `starting` | Admission: a replica claims the session (`FOR UPDATE SKIP LOCKED`) and creates a `SandboxClaim`. |
+| `queued` → `starting` | Admission: a replica counts the sessions holding a sandbox and claims the oldest queued one, under one advisory lock so the cap holds across replicas, and creates a `SandboxClaim`. |
 | `starting` → `running` | The claimed sandbox's relay is attached; workspace prepared; ACP handshake; first prompt sent. |
 | `running` → `idle` / `closed` | The prompt turn ends. With `idleTtlSeconds: 0` the session closes. |
 | `running` → `awaiting_interrupt` | A permission request arrives. |
@@ -78,7 +78,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 
 **Clocks.** `runTimeoutSeconds` is enforced by the replica holding the relay, with the reaper as backstop. `idleTtlSeconds` and `maxLifetimeSeconds` are enforced by the reaper from database timestamps. The sandbox's `shutdownTime` is a last resort if the orchestrator is down.
 
-**Admission.** Concurrency caps apply to sessions holding a sandbox. Sessions over the cap stay `queued`. A run cancelled while its session is `queued` does not close the session: it keeps its place and becomes `idle` once it has a sandbox.
+**Admission.** Concurrency caps apply to sessions holding a sandbox. Sessions over the cap stay `queued`. A run cancelled while its session is `queued` does not close the session: it keeps its place and becomes `idle` once it has a sandbox. A run accepted for a session that has a sandbox but that no replica starts (cancel grace + stop timeout, plus a margin) fails with `AGENT_LOST` and the session goes to `error`.
 
 **Reconciliation.** The leader compares sessions with sandbox claims and repairs both directions.
 
