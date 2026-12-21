@@ -91,6 +91,10 @@ type SandboxSpec struct {
 	// LiveViews are the views the pool's sandboxes serve: "terminal_pty"
 	// where Hands has a view port, "vnc" where it also has a desktop.
 	LiveViews []string `json:"liveViews,omitempty"`
+	// Hibernate says the pool's sandboxes keep the workspace and the
+	// harness's sessions on volume claims, so a session can give up its
+	// pod while idle and go on later.
+	Hibernate bool `json:"hibernate,omitempty"`
 }
 
 // LimitsSpec bounds the lifecycle of the profile's sessions, in seconds.

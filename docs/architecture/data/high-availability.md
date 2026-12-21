@@ -31,7 +31,7 @@ The relay keeps the harness alive across orchestrator restarts and makes deliver
 - **The close code says what next.** `1012`: attach again. `1000` or `1011`: the session is over; stop the harness. Anything else is a lost connection: retry with backoff for 10 minutes, then give up.
 - **A lost link has a grace period.** The session row records when its link dropped. If no relay attaches within `TARS_RELAY_GRACE_SECONDS` (60), the reaper fails the session with `AGENT_LOST`.
 
-This covers orchestrator failure. If the `brain` container dies, the buffer and the in-flight turn are lost: the run ends with `RUN_ERROR`. A relay that attaches with no harness for a session that had one fails it at once. Until [hibernation](../implementation-plan.md) lands the session ends in `error` instead of rehydrating.
+This covers orchestrator failure. If the `brain` container dies, the buffer and the in-flight turn are lost: the run ends with `RUN_ERROR`. A relay that attaches with no harness for a session that had one fails it at once. The session ends in `error`: only a session waking from hibernation is [rehydrated](../protocols/acp-bridge.md#runs-and-prompt-turns).
 
 ## Leader-only work
 

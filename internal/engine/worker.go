@@ -103,6 +103,11 @@ func (e *Engine) Attach(ctx context.Context, sessionID string, link Link) error 
 			return NotFound("session", sessionID)
 		case t.s.Status == api.SessionStatusClosed || t.s.Status == api.SessionStatusError:
 			return conflict(api.CodeSessionClosed, "Session %q is %s.", sessionID, t.s.Status)
+		case t.s.Status == api.SessionStatusHibernated || t.s.Status == api.SessionStatusQueued:
+			// The agent of a session that went to sleep, even if a run
+			// already waits to wake it: its compute is on its way out. A
+			// session queued for the first time has no agent at all.
+			return conflict(api.CodeSessionClosed, "Session %q is %s.", sessionID, t.s.Status)
 		}
 		if at.Resumed {
 			// The checkpoint was read before this change; a worker that

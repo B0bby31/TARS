@@ -47,6 +47,10 @@ type Step struct {
 	Permission *PermissionStep `json:"permission,omitempty"`
 	// Usage reports cumulative token usage.
 	Usage *Usage `json:"usage,omitempty"`
+	// Recall says what the harness remembers: how many turns came before
+	// this one, what it answered in them, and how many blocks this
+	// prompt has.
+	Recall bool `json:"recall,omitempty"`
 	// SleepMs waits; a cancel ends the wait.
 	SleepMs int `json:"sleepMs,omitempty"`
 	// Hang waits until cancelled.

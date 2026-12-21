@@ -133,6 +133,9 @@ type Config struct {
 	Leader func() bool
 	// StartupTimeout is how long a session may stay in starting.
 	StartupTimeout time.Duration
+	// SuspendRetry is how long after a suspension that did not happen it
+	// is asked for again.
+	SuspendRetry time.Duration
 	// ReapInterval is how often lifecycle deadlines are checked.
 	ReapInterval time.Duration
 	// PollInterval is the backstop for missed wake-ups.
@@ -173,6 +176,7 @@ func (c *Config) defaults() {
 	}
 	def(&c.RelayGrace, time.Minute)
 	def(&c.StartupTimeout, 5*time.Minute)
+	def(&c.SuspendRetry, 30*time.Second)
 	def(&c.ReapInterval, time.Second)
 	def(&c.PollInterval, 2*time.Second)
 	def(&c.FlushInterval, 20*time.Millisecond)
@@ -207,6 +211,9 @@ type Engine struct {
 // New builds an engine. Call Start to run its loops.
 func New(st store.Store, profiles Profiles, rt Runtime, cfg Config) *Engine {
 	cfg.defaults()
+	// Sessions hibernate where the runtime can take compute away and
+	// bring it back.
+	_, cfg.Capabilities.Hibernation = rt.(Suspender)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{cfg: cfg, store: st, profiles: profiles, runtime: rt, log: cfg.Logger,
 		workers: map[string]*worker{}, ctx: ctx, cancel: cancel}

@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -34,8 +35,9 @@ import (
 )
 
 var (
-	claimGVR = schema.GroupVersionResource{Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxclaims"}
-	poolGVR  = schema.GroupVersionResource{Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxwarmpools"}
+	claimGVR   = schema.GroupVersionResource{Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxclaims"}
+	sandboxGVR = schema.GroupVersionResource{Group: "agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxes"}
+	poolGVR    = schema.GroupVersionResource{Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxwarmpools"}
 )
 
 const (
@@ -166,10 +168,55 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 		},
 		"spec": spec,
 	}}
-	if _, err := r.claims().Create(ctx, claim, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	_, err := r.claims().Create(ctx, claim, metav1.CreateOptions{})
+	switch {
+	case apierrors.IsAlreadyExists(err):
+		// The session had a sandbox before; if it was suspended, it runs
+		// again, with the volumes it kept.
+		if err := r.operate(ctx, s.ID, modeRunning); err != nil {
+			return err
+		}
+	case err != nil:
 		return fmt.Errorf("create sandbox claim: %w", err)
 	}
 	return r.Sessions.Annotate(ctx, s.ID, map[string]any{"sandboxNamespace": r.Namespace, "sandboxClaimName": name})
+}
+
+// A Sandbox's operating modes.
+const (
+	modeRunning   = "Running"
+	modeSuspended = "Suspended"
+)
+
+// operate sets the operating mode of the sandbox bound to a session's
+// claim. A session without a claim, or whose claim is not bound yet, has no
+// sandbox to set it on.
+func (r *Runtime) operate(ctx context.Context, sessionID, mode string) error {
+	claim, err := r.claims().Get(ctx, ClaimName(sessionID), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read sandbox claim: %w", err)
+	}
+	name, _, _ := unstructured.NestedString(claim.Object, "status", "sandbox", "name")
+	if name == "" {
+		return nil
+	}
+	patch, _ := json.Marshal(map[string]any{"spec": map[string]any{"operatingMode": mode}})
+	_, err = r.Dynamic.Resource(sandboxGVR).Namespace(r.Namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("set sandbox %s to %s: %w", name, mode, err)
+	}
+	return nil
+}
+
+// Suspend implements engine.Suspender: the sandbox's pod is terminated,
+// and the sandbox, its claim and its volume claims stay. What is on an
+// emptyDir is gone; a profile hibernates only when its template keeps the
+// workspace and the harness's sessions on volume claim templates.
+func (r *Runtime) Suspend(ctx context.Context, sessionID string) error {
+	return r.operate(ctx, sessionID, modeSuspended)
 }
 
 // Release implements engine.Runtime: deleting the claim deletes the sandbox

@@ -203,6 +203,11 @@ func (t *txn) createSession(principal string, req *Request) error {
 	if lerr != nil {
 		return lerr
 	}
+	if lifecycle.OnIdle == api.OnIdleHibernate && !ProfileHibernates(profile) {
+		e := invalid("profile %q does not hibernate; lifecycle.onIdle must be \"close\"", name)
+		e.Details = map[string]any{"profile": name}
+		return e
+	}
 	snapshot, err := t.e.snapshotOf(profile)
 	if err != nil {
 		return err

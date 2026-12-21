@@ -29,6 +29,13 @@ type Setup struct {
 	// Meta is the profile's _meta for session/new: options of the harness
 	// that ACP has no field for, such as tool restrictions. Opaque here.
 	Meta json.RawMessage
+	// Rehydrate is the state of the link the session had before it
+	// hibernated. With it the harness is asked to load the session it had
+	// then, instead of starting a new one.
+	Rehydrate json.RawMessage
+	// Seed is the conversation so far as text, given to a harness that
+	// could not load its own record of it, ahead of its first prompt.
+	Seed string
 }
 
 // ResultSource is a transport that also carries structured results, outside
@@ -77,6 +84,10 @@ type Link struct {
 	first engine.Checkpoint
 	// handshakeSeq is the sequence number of the answer to session/new.
 	handshakeSeq int64
+	// seed is prepended to the next prompt; Loaded says whether the
+	// harness loaded the session it had before.
+	seed   string
+	Loaded bool
 	// tr belongs to the connection's reading goroutine.
 	tr bridge.Translator
 }
@@ -88,7 +99,10 @@ var _ engine.Link = (*Link)(nil)
 const (
 	idInitialize = "tars-initialize"
 	idSessionNew = "tars-session-new"
-	idPrompt     = "tars-prompt:"
+	// A link loads at most once: a session that wakes again does so with
+	// a new relay, which has seen none of these.
+	idSessionLoad = "tars-session-load"
+	idPrompt      = "tars-prompt:"
 )
 
 // state is a link between two messages, as one replica hands it to another.
@@ -100,6 +114,9 @@ type state struct {
 	Asked      map[string][]acp.PermissionOption `json:"asked,omitempty"`
 	Answered   map[string]acp.PermissionOutcome  `json:"answered,omitempty"`
 	Translator json.RawMessage                   `json:"translator,omitempty"`
+	// Seed is the conversation still to be handed to a harness that
+	// started without it.
+	Seed string `json:"seed,omitempty"`
 }
 
 func newLink(t acp.Transport) *Link {
@@ -155,7 +172,7 @@ func Resume(t acp.Transport, at engine.Checkpoint) (*Link, error) {
 	l := newLink(t)
 	l.resumed = true
 	l.session, l.caps, l.Agent = st.Session, st.Caps, st.Agent
-	l.turn, l.asked, l.answered = st.Turn, st.Asked, st.Answered
+	l.turn, l.asked, l.answered, l.seed = st.Turn, st.Asked, st.Answered, st.Seed
 	if err := l.tr.Restore(st.Translator); err != nil {
 		return nil, err
 	}
@@ -172,7 +189,7 @@ func Resume(t acp.Transport, at engine.Checkpoint) (*Link, error) {
 func (l *Link) snapshot() json.RawMessage {
 	raw, _ := json.Marshal(state{
 		Session: l.session, Caps: l.caps, Agent: l.Agent, Turn: l.turn,
-		Asked: l.asked, Answered: l.answered, Translator: l.tr.State(),
+		Asked: l.asked, Answered: l.answered, Translator: l.tr.State(), Seed: l.seed,
 	})
 	return raw
 }
@@ -231,32 +248,63 @@ func (l *Link) handshake(ctx context.Context, setup Setup) error {
 	if servers == nil {
 		servers = []acp.MCPServer{}
 	}
-	var created acp.NewSessionResponse
-	done := make(chan error, 1)
-	err = l.conn.GoAs(idSessionNew, acp.MethodSessionNew, acp.SessionRequest{Cwd: setup.Cwd, MCPServers: servers, Meta: setup.Meta},
-		func(raw json.RawMessage, err error) {
-			if err == nil && len(raw) > 0 && string(raw) != "null" {
-				err = json.Unmarshal(raw, &created)
+	// request makes a session request and waits for its answer, noting
+	// where in the relay's numbering that answer is.
+	request := func(id, method string, params acp.SessionRequest, result any) error {
+		done := make(chan error, 1)
+		err := l.conn.GoAs(id, method, params, func(raw json.RawMessage, err error) {
+			if err == nil && result != nil && len(raw) > 0 && string(raw) != "null" {
+				err = json.Unmarshal(raw, result)
 			}
 			if l.rt != nil {
 				l.handshakeSeq = l.rt.Seq() // this is the reading goroutine
 			}
 			done <- err
 		})
-	if err == nil {
+		if err != nil {
+			return err
+		}
 		select {
 		case err = <-done:
+			return err
 		case <-ctx.Done():
-			err = ctx.Err()
+			return ctx.Err()
 		}
 	}
-	if err != nil {
+
+	// A session that had a harness before is loaded from that harness's
+	// own record. While it loads the harness replays the conversation as
+	// updates; they are dropped like any update outside a turn, because the
+	// event log has them already.
+	var before state
+	if len(setup.Rehydrate) > 0 {
+		_ = json.Unmarshal(setup.Rehydrate, &before)
+	}
+	if before.Session != "" && l.caps.LoadSession {
+		err := request(idSessionLoad, acp.MethodSessionLoad,
+			acp.SessionRequest{SessionID: before.Session, Cwd: setup.Cwd, MCPServers: servers, Meta: setup.Meta}, nil)
+		var refused *acp.Error
+		switch {
+		case err == nil:
+			l.session, l.Loaded = before.Session, true
+			return nil
+		case !errors.As(err, &refused):
+			return fmt.Errorf("session/load: %w", err)
+		}
+		// The harness does not have the session any more. It gets a new
+		// one and is told what was said.
+	}
+	var created acp.NewSessionResponse
+	if err := request(idSessionNew, acp.MethodSessionNew, acp.SessionRequest{Cwd: setup.Cwd, MCPServers: servers, Meta: setup.Meta}, &created); err != nil {
 		return fmt.Errorf("session/new: %w", err)
 	}
 	if created.SessionID == "" {
 		return errors.New("session/new returned no session id")
 	}
 	l.session = created.SessionID
+	if len(setup.Rehydrate) > 0 {
+		l.seed = setup.Seed
+	}
 	return nil
 }
 
@@ -299,6 +347,11 @@ func (l *Link) StartTurn(_ context.Context, turn engine.Turn) error {
 	}
 	fresh := l.turn == ""
 	l.turn = turn.RunID
+	if l.seed != "" {
+		// Once: the harness remembers it from here on. A prompt sent
+		// twice carries it twice under one id, which a relay forwards once.
+		prompt = append([]acp.ContentBlock{{Type: "text", Text: l.seed}}, prompt...)
+	}
 	l.mu.Unlock()
 	err = l.conn.GoAs(idPrompt+turn.RunID, acp.MethodSessionPrompt, acp.PromptRequest{SessionID: l.session, Prompt: prompt}, l.turnEnded)
 	if err != nil && fresh {
@@ -333,6 +386,9 @@ func (l *Link) turnEnded(raw json.RawMessage, err error) {
 	l.mu.Lock()
 	l.turn = ""
 	l.asked, l.answered = nil, nil // a question dies with its turn
+	if rpc == nil {
+		l.seed = "" // the harness has it now
+	}
 	l.mu.Unlock()
 	l.send(sig)
 }
@@ -494,3 +550,27 @@ func refuse(options []acp.PermissionOption) acp.PermissionOutcome {
 	}
 	return acp.PermissionOutcome{Outcome: "cancelled"}
 }
+
+// Seed renders a conversation as text for a harness that starts without
+// it. It is a poor substitute for the harness's own record: tool results
+// and whatever the harness kept to itself are not in it.
+func Seed(messages []agui.Message) string {
+	var b strings.Builder
+	for _, m := range messages {
+		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		var text string
+		if json.Unmarshal(m.Content, &text) != nil || strings.TrimSpace(text) == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "[%s]\n%s\n\n", m.Role, text)
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return SeedPreamble + "\n\n" + b.String() + "The conversation continues with the next message."
+}
+
+// SeedPreamble opens a seed.
+const SeedPreamble = "This session was restored without your earlier context. The conversation so far, without tool calls and their results:"

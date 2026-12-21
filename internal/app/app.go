@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/acp"
+	"github.com/b0bby31/tars/internal/acplink"
 	"github.com/b0bby31/tars/internal/artifacts"
 	"github.com/b0bby31/tars/internal/attach"
 	"github.com/b0bby31/tars/internal/blob"
@@ -177,6 +178,8 @@ func devStatic() engine.StaticProfiles {
 		return agui.AgentCapabilities{
 			Identity:  &agui.IdentityCapabilities{Name: name, Type: "scripted-agent"},
 			Transport: &agui.TransportCapabilities{Streaming: agui.Ptr(true)},
+			// The scripted harness keeps its sessions, so these hibernate.
+			Custom: map[string]any{"hibernation": true},
 		}
 	}
 	return engine.StaticProfiles{
@@ -268,7 +271,7 @@ func New(cfg Config) *App {
 	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
 	serveAttach := func(backend attach.Backend) {
 		internal.Handle("GET "+relay.AttachPath, &attach.Server{
-			Backend: backend, Servers: a.controlServers, Attach: a.Engine.Attach, Resume: a.Engine.Checkpoint,
+			Backend: waking{Backend: backend, engine: a.Engine}, Servers: a.controlServers, Attach: a.Engine.Attach, Resume: a.Engine.Checkpoint,
 			Failed: a.Engine.StartupFailed, Lost: a.Engine.AgentLost, Logger: cfg.Logger,
 		})
 	}
@@ -284,6 +287,7 @@ func New(cfg Config) *App {
 		api.Logs = k.Logs
 	default:
 		a.Runtime.Attach = a.Engine.Attach
+		a.Runtime.Rehydrate = a.Engine.Rehydrate
 		a.Runtime.Servers = a.controlServers
 	}
 	if cfg.Blobs != nil {
@@ -303,6 +307,29 @@ func New(cfg Config) *App {
 	api.Control, api.ControlPath = control.Handler(), controlmcp.Path
 	a.Handler, a.Internal = api.Handler(), internal
 	return a
+}
+
+// waking adds to a backend's setup what a session that hibernated brings
+// to its new harness: the session to load, and the conversation in case
+// the harness cannot load it.
+type waking struct {
+	attach.Backend
+	engine *engine.Engine
+}
+
+func (w waking) Setup(ctx context.Context, sessionID string) (attach.Setup, error) {
+	setup, err := w.Backend.Setup(ctx, sessionID)
+	if err != nil {
+		return setup, err
+	}
+	before, err := w.engine.Rehydrate(ctx, sessionID)
+	if err != nil {
+		return setup, err
+	}
+	if before != nil {
+		setup.ACP.Rehydrate, setup.ACP.Seed = before.Link, acplink.Seed(before.Messages)
+	}
+	return setup, nil
 }
 
 // sessions is what the Kubernetes runtime sees of the engine.

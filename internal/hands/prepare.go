@@ -133,6 +133,21 @@ func (p *Preparer) prepare(ctx context.Context, req PrepareRequest) error {
 	if err := os.MkdirAll(dir, 0o775); err != nil {
 		return err
 	}
+	// A workspace on a volume outlives the pod: a session that hibernated
+	// comes back to the checkout it left, uncommitted changes included.
+	// Only the credentials above, which were in the old pod's home, had
+	// to be set up again.
+	marker := filepath.Join(dir, ".git", preparedMarker)
+	if was, err := os.ReadFile(marker); err == nil {
+		if string(was) != req.Repository {
+			return errors.New("the workspace holds another repository")
+		}
+		slog.Info("workspace kept from before", "branch", req.Branch)
+		return nil
+	}
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 && !onlyLostAndFound(entries) {
+		return errors.New("the workspace is not empty and was not prepared for this session")
+	}
 	ref := req.Ref
 	if ref == "" {
 		ref = "HEAD"
@@ -153,7 +168,26 @@ func (p *Preparer) prepare(ctx context.Context, req PrepareRequest) error {
 			return err
 		}
 	}
+	// Best effort: where git was not really run there is nothing to mark.
+	_ = os.WriteFile(marker, []byte(req.Repository), 0o644)
+	if _, err := os.Lstat(filepath.Join(dir, "lost+found")); err == nil {
+		// The volume's, not the repository's.
+		if f, err := os.OpenFile(filepath.Join(dir, ".git", "info", "exclude"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			_, _ = f.WriteString("/lost+found\n")
+			_ = f.Close()
+		}
+	}
 	return nil
+}
+
+// preparedMarker, in the checkout's .git, names the repository a workspace
+// was prepared from.
+const preparedMarker = "tars-prepared"
+
+// onlyLostAndFound reports whether a directory holds nothing but what a
+// freshly made filesystem does.
+func onlyLostAndFound(entries []os.DirEntry) bool {
+	return len(entries) == 1 && entries[0].Name() == "lost+found"
 }
 
 // token asks the orchestrator for the session's repository token,

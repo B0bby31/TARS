@@ -69,6 +69,9 @@ type agent struct {
 	schema json.RawMessage // the profile's outputSchema, if any
 	token  string          // hash
 	done   chan struct{}
+	// kept is set when the agent is stopped for a suspension: its
+	// workspace stays for the agent that comes next.
+	kept bool
 }
 
 var _ attach.Backend = (*Runtime)(nil)
@@ -79,6 +82,20 @@ func hash(token string) string {
 }
 
 // safeName makes a session id usable as a directory name.
+// EnvHarnessState names, to a harness, a directory of its own that lasts as
+// long as its session's workspace does: where it keeps what it must find
+// again after a suspension.
+const EnvHarnessState = "TARS_HARNESS_STATE_DIR"
+
+// stateOf is the harness's directory for the session whose workspace is dir.
+func stateOf(dir string) string { return dir + ".state" }
+
+// scrub removes a session's workspace and what its harness kept.
+func scrub(dir string) {
+	_ = os.RemoveAll(dir)
+	_ = os.RemoveAll(stateOf(dir))
+}
+
 func safeName(id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return hex.EncodeToString(sum[:8])
@@ -89,7 +106,9 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	if len(r.Runner) == 0 || len(r.Harness) == 0 {
 		return errors.New("no runner or harness command is configured")
 	}
-	_ = r.Release(ctx, s.ID)
+	// An agent still there is replaced; its workspace, or the one a
+	// suspension kept, is the new agent's.
+	_ = r.Suspend(ctx, s.ID)
 	dir := filepath.Join(r.Root, safeName(s.ID))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -119,6 +138,7 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), r.Env...),
 		"TARS_ATTACH_URL="+r.AttachURL, "TARS_ATTACH_TOKEN="+token, "TARS_WORKSPACE_DIR="+dir,
+		EnvHarnessState+"="+stateOf(dir),
 		resulttool.EnvSocket+"="+socket)
 	cmd.Stderr = r.Stderr
 	if cmd.Stderr == nil {
@@ -136,7 +156,7 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	}
 	if err := cmd.Start(); err != nil {
 		r.mu.Unlock()
-		_ = os.RemoveAll(dir)
+		scrub(dir)
 		_ = os.RemoveAll(tmp)
 		return fmt.Errorf("start the relay: %w", err)
 	}
@@ -170,20 +190,44 @@ func (r *Runtime) forget(sessionID string, a *agent) bool {
 		delete(r.agents, sessionID)
 	}
 	delete(r.tokens, a.token)
+	kept := a.kept
 	r.mu.Unlock()
 	if current {
-		_ = os.RemoveAll(a.dir)
+		if !kept {
+			scrub(a.dir)
+		}
 		_ = os.RemoveAll(a.tmp)
 	}
 	return current
 }
 
+// Suspend implements engine.Suspender: the relay and its harness stop, the
+// session's directory stays.
+func (r *Runtime) Suspend(_ context.Context, sessionID string) error {
+	return r.stop(sessionID, true)
+}
+
 // Release implements engine.Runtime.
 func (r *Runtime) Release(_ context.Context, sessionID string) error {
+	return r.stop(sessionID, false)
+}
+
+func (r *Runtime) stop(sessionID string, keep bool) error {
 	r.mu.Lock()
 	a := r.agents[sessionID]
+	if a != nil {
+		a.kept = keep
+	}
 	r.mu.Unlock()
 	if a == nil {
+		if !keep && r.Root != "" {
+			// What a suspension left behind.
+			dir := filepath.Join(r.Root, safeName(sessionID))
+			if real, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = real
+			}
+			scrub(dir)
+		}
 		return nil
 	}
 	r.forget(sessionID, a)

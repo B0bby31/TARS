@@ -50,7 +50,7 @@ Each runs a scripted session while injecting one failure, then asserts: sequence
 - Pause the database; drop the `LISTEN` connection.
 - Kill the `brain` container; kill the sandbox pod (expect `RUN_ERROR`, then rehydration).
 
-**Today** these are Go tests (`internal/app/chaos_test.go`): two replicas on one PostgreSQL share a fake Kubernetes API, and each sandbox is a relay process with the scripted harness, reaching the replicas through one address. A killed replica is one whose links are cut without a word and that stores nothing. The pause makes every write fail. Killing a sandbox expects `RUN_ERROR` and a failed session; rehydration waits for hibernation. Relay replay, backpressure and close codes have unit tests of their own. Nothing here runs on kind yet.
+**Today** these are Go tests (`internal/app/chaos_test.go`): two replicas on one PostgreSQL share a fake Kubernetes API, and each sandbox is a relay process with the scripted harness, reaching the replicas through one address. A killed replica is one whose links are cut without a word and that stores nothing. The pause makes every write fail. Killing a sandbox expects `RUN_ERROR` and a failed session: only waking from hibernation rehydrates. Relay replay, backpressure and close codes have unit tests of their own. Nothing here runs on kind yet.
 
 ## Security tests
 

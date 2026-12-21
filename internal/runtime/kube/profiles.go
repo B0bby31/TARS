@@ -201,6 +201,12 @@ func (p *Profiles) convert(in *v1alpha1.AgentProfile) api.Profile {
 		}
 		out.Capabilities.Custom = map[string]any{"liveViews": views}
 	}
+	if s := spec.Sandbox; s != nil && s.Hibernate {
+		if out.Capabilities.Custom == nil {
+			out.Capabilities.Custom = map[string]any{}
+		}
+		out.Capabilities.Custom["hibernation"] = true
+	}
 	switch sandbox := sandboxOf(in); {
 	case sandbox.WarmPool == "":
 		out.Problems = append(out.Problems, "spec.sandbox.warmPool is not set")
