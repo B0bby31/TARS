@@ -42,6 +42,9 @@ type Options struct {
 	ExpectLocalMCP string
 	// StateDir, when set, persists sessions so session/load works across restarts.
 	StateDir string
+	// Memory, when set, persists sessions there instead: for harnesses
+	// that are goroutines of one process.
+	Memory *Memory
 	// Exit ends the process for a Crash step. Defaults to os.Exit.
 	Exit func(code int)
 }
@@ -71,6 +74,46 @@ type mcpServer struct {
 	} `json:"env,omitempty"`
 }
 
+// Memory keeps sessions between harnesses of one process.
+type Memory struct {
+	mu       sync.Mutex
+	sessions map[string][]byte
+}
+
+func (m *Memory) load(id string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, ok := m.sessions[id]
+	return raw, ok
+}
+
+func (m *Memory) save(id string, raw []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions == nil {
+		m.sessions = map[string][]byte{}
+	}
+	m.sessions[id] = raw
+}
+
+// Forget drops a session, as losing the harness's storage would.
+func (m *Memory) Forget(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.sessions, id)
+}
+
+// Sessions returns the ids of the sessions kept.
+func (m *Memory) Sessions() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id := range m.sessions {
+		out = append(out, id)
+	}
+	return out
+}
+
 type turn struct {
 	Prompt []string `json:"prompt"`
 	Reply  string   `json:"reply"`
@@ -86,6 +129,7 @@ type session struct {
 	active       bool
 	cancelled    chan struct{}
 	ignoreCancel bool
+	blocks       int // of the prompt being answered
 	announced    map[string]bool
 	reply        strings.Builder
 }
@@ -323,8 +367,8 @@ func (h *harness) loadSession(msg rpcMessage) {
 	h.mu.Lock()
 	s := h.sessions[params.SessionID]
 	h.mu.Unlock()
-	if s == nil && h.opts.StateDir != "" && validSessionID(params.SessionID) {
-		if raw, err := os.ReadFile(h.statePath(params.SessionID)); err == nil {
+	if s == nil && validSessionID(params.SessionID) {
+		if raw, ok := h.stored(params.SessionID); ok {
 			loaded := &session{}
 			if json.Unmarshal(raw, loaded) == nil && loaded.ID == params.SessionID {
 				s = loaded
@@ -363,13 +407,29 @@ func (h *harness) statePath(id string) string {
 	return filepath.Join(h.opts.StateDir, id+".json")
 }
 
+// stored reads a persisted session.
+func (h *harness) stored(id string) ([]byte, bool) {
+	switch {
+	case h.opts.Memory != nil:
+		return h.opts.Memory.load(id)
+	case h.opts.StateDir != "":
+		raw, err := os.ReadFile(h.statePath(id))
+		return raw, err == nil
+	}
+	return nil, false
+}
+
 func (h *harness) persist(s *session) {
-	if h.opts.StateDir == "" {
+	if h.opts.StateDir == "" && h.opts.Memory == nil {
 		return
 	}
 	s.mu.Lock()
 	raw, err := json.Marshal(s)
 	s.mu.Unlock()
+	if err == nil && h.opts.Memory != nil {
+		h.opts.Memory.save(s.ID, raw)
+		return
+	}
 	if err == nil {
 		err = os.MkdirAll(h.opts.StateDir, 0o700)
 	}
@@ -454,6 +514,7 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 		h.fail(msg.ID, &RPCError{Code: codeInvalidRequest, Message: "fake harness: a prompt turn is already active"})
 		return
 	}
+	s.blocks = len(blocks)
 	// A continuation carries only what is new. Earlier turns arriving again
 	// ahead of the new message mean the whole history was forwarded.
 	seen := map[string]bool{}
@@ -477,7 +538,14 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 	s.mu.Unlock()
 
 	text := strings.Join(blocks, "\n")
-	script, found, err := Extract(text)
+	// The newest block with a script decides: what comes before it may be
+	// a conversation handed over, with the scripts of turns long done.
+	var script Script
+	var found bool
+	var err error
+	for i := len(blocks) - 1; i >= 0 && !found && err == nil; i-- {
+		script, found, err = Extract(blocks[i])
+	}
 	if err != nil {
 		h.endTurn(s, blocks)
 		h.fail(msg.ID, invalid("%v", err))
@@ -553,6 +621,15 @@ func (h *harness) runStep(ctx context.Context, s *session, step Step) (string, *
 	}
 	if step.Think != "" {
 		h.chunks(s, "agent_thought_chunk", step.Think, step.Chunks, step.MessageID)
+	}
+	if step.Recall {
+		s.mu.Lock()
+		var replies []string
+		for _, t := range s.History {
+			replies = append(replies, t.Reply)
+		}
+		step.Say = fmt.Sprintf("recall turns=%d blocks=%d replies=%s", len(s.History), s.blocks, strings.Join(replies, "|"))
+		s.mu.Unlock()
 	}
 	if step.Say != "" {
 		h.chunks(s, "agent_message_chunk", step.Say, step.Chunks, step.MessageID)

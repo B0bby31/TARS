@@ -168,6 +168,47 @@ func TestPrepareClonesForReal(t *testing.T) {
 	if strings.TrimSpace(string(head)) != "ref: refs/heads/tars/x-1" {
 		t.Fatalf("HEAD = %q", head)
 	}
+
+	// The session hibernates and wakes: a new Hands finds the workspace as
+	// it was left, uncommitted work included, and fetches nothing.
+	if err := os.WriteFile(filepath.Join(dir, "wip.txt"), []byte("half done\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var ran [][]string
+	woken := &Preparer{Config: Config{RepoDir: dir}, Home: os.Getenv("HOME"),
+		Run: func(_ context.Context, name string, args ...string) error {
+			ran = append(ran, append([]string{name}, args...))
+			return nil
+		}}
+	if err := woken.Prepare(ctx, PrepareRequest{Repository: "https://example.com/acme/app.git", Ref: "main", Branch: "tars/x-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ran) != 0 {
+		t.Fatalf("a kept workspace was prepared again: %v", ran)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, "wip.txt")); string(raw) != "half done\n" {
+		t.Fatalf("uncommitted work after waking: %q", raw)
+	}
+	head, _ = os.ReadFile(filepath.Join(dir, ".git", "HEAD"))
+	if strings.TrimSpace(string(head)) != "ref: refs/heads/tars/x-1" {
+		t.Fatalf("HEAD after waking = %q", head)
+	}
+	// A workspace is never another session's.
+	other := &Preparer{Config: Config{RepoDir: dir}, Home: os.Getenv("HOME"), Run: woken.Run}
+	if err := other.Prepare(ctx, PrepareRequest{Repository: "https://example.com/acme/other.git"}); err == nil || len(ran) != 0 {
+		t.Fatalf("a workspace of another repository was taken over: %v %v", err, ran)
+	}
+	stray := filepath.Join(t.TempDir(), "stray")
+	if err := os.MkdirAll(stray, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stray, "leftover"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirty := &Preparer{Config: Config{RepoDir: stray}, Home: os.Getenv("HOME"), Run: woken.Run}
+	if err := dirty.Prepare(ctx, PrepareRequest{Repository: "https://example.com/acme/app.git"}); err == nil || len(ran) != 0 {
+		t.Fatalf("a workspace with something else in it was used: %v %v", err, ran)
+	}
 }
 
 func TestPrepareInsecureRepositories(t *testing.T) {

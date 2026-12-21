@@ -8,7 +8,7 @@ Clients talk to one API: sessions, runs and [AG-UI](docs/api/ag-ui/) event strea
 
 ## Status
 
-A contract-first rebuild against [`docs/api`](docs/api/api-spec.md). The session API, durable replay, the ACP bridge, the Kubernetes runtime, interrupts, session trees, multi-replica operation, artifacts and live views are built and tested without a cluster. **Nothing has been run on Kubernetes yet**, and hibernation reports `501`. The [implementation plan](docs/architecture/implementation-plan.md) and [open questions](docs/architecture/open-questions.md) say exactly what is verified.
+A contract-first rebuild against [`docs/api`](docs/api/api-spec.md). The session API, durable replay, the ACP bridge, the Kubernetes runtime, interrupts, session trees, multi-replica operation, artifacts, live views and hibernation are built and tested without a cluster. **Nothing has been run on Kubernetes yet.** The [implementation plan](docs/architecture/implementation-plan.md) and [open questions](docs/architecture/open-questions.md) say exactly what is verified.
 
 ## Try it
 

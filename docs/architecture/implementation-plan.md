@@ -206,6 +206,8 @@ Remove the task handlers, engine, store, migrations and `fake-agy`. Rename confi
 
 The harness-state volume is mounted on the session subdirectory only, so credentials never reach it ([question 1](./open-questions.md#1-harness-verification)).
 
+**Status:** built, and "done when" met with the scripted harness. In Go tests a session hibernates, its relay and harness processes end, and the processes that come next load the conversation from what the harness kept on disk; the event log has every event once, and the workspace is as it was left. Suspend and resume against Kubernetes are tested with a fake client only. Not done: a cluster, and `session/load` with a real harness. Decisions in [ADR 0016](./decisions/0016-hibernation.md); manifests in `deploy/hibernation/`.
+
 ## Phase 12: Second harness
 
 **Build:** the image for whichever of `agy` and Claude phase 3 did not target, passing [harness verification](./open-questions.md#1-harness-verification). Multiple repositories.

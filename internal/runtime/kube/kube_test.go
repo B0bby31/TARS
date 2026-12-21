@@ -82,7 +82,7 @@ func newRuntime(t *testing.T, ss sessions, tk tokens, objects ...runtime.Object)
 		return true, review, nil
 	})
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-		claimGVR: "SandboxClaimList", poolGVR: "SandboxWarmPoolList",
+		claimGVR: "SandboxClaimList", poolGVR: "SandboxWarmPoolList", sandboxGVR: "SandboxList",
 	})
 	return &Runtime{
 		Client: client, Dynamic: dyn, Namespace: ns, Sessions: ss, SecretNamespace: "agent-orchestrator",
@@ -166,6 +166,78 @@ func TestProvisionAndRelease(t *testing.T) {
 	}
 	if list, _ := r.claims().List(ctx, metav1.ListOptions{}); len(list.Items) != 0 {
 		t.Fatalf("%d claims left after release", len(list.Items))
+	}
+}
+
+// TestSuspendAndResume: a hibernating session's sandbox is suspended and
+// its claim kept; provisioning the session again runs the same sandbox.
+func TestSuspendAndResume(t *testing.T) {
+	ctx := context.Background()
+	ss := sessions{"s1": {ID: "s1", Profile: "worker"}}
+	r := newRuntime(t, ss, nil)
+	sandboxes := r.Dynamic.Resource(sandboxGVR).Namespace(ns)
+	mode := func() string {
+		t.Helper()
+		sb, err := sandboxes.Get(ctx, "sandbox-a", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _, _ := unstructured.NestedString(sb.Object, "spec", "operatingMode")
+		return m
+	}
+	// Nothing to suspend yet: no claim, then a claim bound to nothing.
+	if err := r.Suspend(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Suspend(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sandboxes.Create(ctx, &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "agents.x-k8s.io/v1beta1", "kind": "Sandbox",
+		"metadata": map[string]any{"name": "sandbox-a", "namespace": ns},
+		"spec":     map[string]any{"operatingMode": "Running"},
+	}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sandbox-a")
+
+	for i := 0; i < 2; i++ { // suspending twice is harmless
+		if err := r.Suspend(ctx, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		if got := mode(); got != "Suspended" {
+			t.Fatalf("after suspending the sandbox is %q", got)
+		}
+	}
+	if list, _ := r.claims().List(ctx, metav1.ListOptions{}); len(list.Items) != 1 {
+		t.Fatalf("suspending left %d claims", len(list.Items))
+	}
+	// A claim of a hibernated session is not one to clean up.
+	ss["s1"].Status = api.SessionStatusHibernated
+	if err := r.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := r.claims().List(ctx, metav1.ListOptions{}); len(list.Items) != 1 {
+		t.Fatal("reconciling deleted the claim of a hibernated session")
+	}
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mode(); got != "Running" {
+		t.Fatalf("after waking the sandbox is %q", got)
+	}
+	// A sandbox that is gone does not stand in the way of either.
+	if err := sandboxes.Delete(ctx, "sandbox-a", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Suspend(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Release(ctx, "s1"); err != nil {
+		t.Fatal(err)
 	}
 }
 

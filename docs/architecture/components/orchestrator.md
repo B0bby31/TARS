@@ -72,7 +72,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 | `running` → `idle` / `closed` | The prompt turn ends. With `idleTtlSeconds: 0` the session closes. |
 | `running` → `awaiting_interrupt` | A permission request arrives. |
 | `awaiting_interrupt` / `idle` → `running` | A new or resuming run is accepted. |
-| `idle` → `hibernated` / `closed` | The reaper applies `onIdle`. Hibernating suspends the sandbox. |
+| `idle` → `hibernated` / `closed` | The reaper applies `onIdle`. Hibernating suspends the sandbox, under the admission lock so that a wake cannot overtake it ([ADR 0016](../decisions/0016-hibernation.md)). |
 | `hibernated` → `queued` → `starting` → `running` | A new run arrives. Waking goes through admission like a new session, so hibernation cannot be used to exceed the concurrency caps. |
 | any → `closed` | `POST .../close`, or lifetime exceeded. |
 | `starting` → `error` | Provisioning fails or the relay never attaches. |

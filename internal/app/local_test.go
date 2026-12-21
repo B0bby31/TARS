@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/b0bby31/tars/internal/fakeharness"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/resulttool"
+	"github.com/b0bby31/tars/internal/runtime/local"
 	"github.com/b0bby31/tars/internal/stream"
 	"github.com/b0bby31/tars/pkg/api"
 	"github.com/b0bby31/tars/test/conformance"
@@ -48,6 +51,7 @@ func TestMain(m *testing.M) {
 		case roleHarness:
 			err := fakeharness.Run(context.Background(), fakeharness.Options{
 				In: os.Stdin, Out: os.Stdout, Log: os.Stderr, ExpectCwd: os.Getenv("TARS_WORKSPACE_DIR"),
+				StateDir: os.Getenv(local.EnvHarnessState),
 			})
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "harness:", err)
@@ -68,6 +72,7 @@ func startLocal(t *testing.T) (*app.App, *httptest.Server) {
 		t.Fatal(err)
 	}
 	internal := httptest.NewUnstartedServer(nil)
+	root := t.TempDir()
 	// The development profiles, and one that requires a structured result.
 	profiles := testProfiles()
 	structured := profiles.StaticProfiles[0]
@@ -85,7 +90,7 @@ func startLocal(t *testing.T) (*app.App, *httptest.Server) {
 		}},
 		Local: &app.LocalAgents{
 			Runner: []string{self, roleRelay}, Harness: []string{self, roleHarness}, ResultTool: []string{self, roleResult},
-			AttachURL: "ws://" + internal.Listener.Addr().String() + relay.AttachPath, Root: t.TempDir(),
+			AttachURL: "ws://" + internal.Listener.Addr().String() + relay.AttachPath, Root: root,
 		},
 	})
 	internal.Config.Handler = a.Internal
@@ -100,8 +105,12 @@ func startLocal(t *testing.T) (*app.App, *httptest.Server) {
 		internal.CloseClientConnections()
 		internal.Close()
 	})
+	localRoots.Store(a, root)
 	return a, srv
 }
+
+// localRoots has, by replica, where its sessions' workspaces are.
+var localRoots sync.Map
 
 // TestConformanceLocalProcesses runs the contract suite with every agent a
 // fake harness process behind a relay process and the attach listener.
@@ -129,6 +138,45 @@ func TestHarnessProcessDies(t *testing.T) {
 		t.Fatalf("output before the crash was lost: %q", textOf(fs))
 	}
 	eventually(t, "the session to fail", func() bool { return r.get(t, "/v1/sessions/s-crash")["status"] == "error" })
+}
+
+// TestHibernationLocalProcesses: a hibernating session's relay and harness
+// processes end and its workspace stays; the processes that come next load
+// the conversation from what the harness kept on disk.
+func TestHibernationLocalProcesses(t *testing.T) {
+	a, srv := startLocal(t)
+	r := &replica{srv: srv, app: a}
+	at, _ := localRoots.Load(a)
+	root := at.(string)
+	kept := func() (dirs []string) {
+		entries, _ := os.ReadDir(root)
+		for _, e := range entries {
+			dirs = append(dirs, e.Name())
+		}
+		return dirs
+	}
+	r.stream(t, sleepy("nap", "r1", "m1", fakeharness.Step{Say: "one"}))
+	eventually(t, "the session to hibernate", func() bool { return r.status(t, "nap") == "hibernated" })
+	if got := kept(); len(got) != 2 {
+		t.Fatalf("a hibernated session keeps %v", got)
+	}
+	workspace := filepath.Join(root, kept()[0])
+	if err := os.WriteFile(filepath.Join(workspace, "wip.txt"), []byte("half done"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := r.stream(t, r.next(t, "nap", "r2", "m2", fakeharness.Step{Recall: true}))
+	if got := textOf(fs); got != "recall turns=1 blocks=1 replies=one" {
+		t.Fatalf("after waking the agent says %q", got)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(workspace, "wip.txt")); string(raw) != "half done" {
+		t.Fatalf("the workspace after waking: %q", raw)
+	}
+
+	eventually(t, "the session to hibernate again", func() bool { return r.status(t, "nap") == "hibernated" })
+	res := r.call(t, http.MethodPost, "/v1/sessions/nap/close", nil)
+	res.Body.Close()
+	eventually(t, "a closed session to keep nothing", func() bool { return len(kept()) == 0 })
 }
 
 // TestAttachNeedsItsCredential: the attach endpoint refuses a connection

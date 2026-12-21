@@ -44,7 +44,7 @@ func TestProfiles(t *testing.T) {
 			"brain": map[string]any{"harness": "claude", "image": "brain:1", "sessionMeta": map[string]any{
 				"claudeCode": map[string]any{"options": map[string]any{"tools": []any{"Read"}}},
 			}},
-			"sandbox":      map[string]any{"warmPool": "tars-worker", "liveViews": []any{"terminal_pty", "vnc"}},
+			"sandbox":      map[string]any{"warmPool": "tars-worker", "liveViews": []any{"terminal_pty", "vnc"}, "hibernate": true},
 			"limits":       map[string]any{"maxRunTimeoutSeconds": int64(7200), "defaultIdleTtlSeconds": int64(60)},
 			"outputSchema": map[string]any{"type": "object"},
 		}),
@@ -104,8 +104,11 @@ func TestProfiles(t *testing.T) {
 	if err := json.Unmarshal(raw, &snapshot); err != nil || len(engine.ProfileViews(snapshot)) != 2 {
 		t.Fatalf("worker's views after a round trip: %v, %v", engine.ProfileViews(snapshot), err)
 	}
+	if !engine.ProfileHibernates(worker) || !engine.ProfileHibernates(snapshot) {
+		t.Fatal("worker does not hibernate")
+	}
 	meta, _ := p.Get("meta")
-	if len(engine.ProfileViews(meta)) != 0 || meta.Capabilities.Custom != nil {
+	if len(engine.ProfileViews(meta)) != 0 || meta.Capabilities.Custom != nil || engine.ProfileHibernates(meta) {
 		t.Fatalf("meta's views = %v", meta.Capabilities.Custom)
 	}
 	if !meta.Runnable || !meta.Orchestration.AllowSpawn || meta.Orchestration.MaxChildren != 3 ||

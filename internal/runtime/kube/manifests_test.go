@@ -2,6 +2,7 @@ package kube
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -321,5 +322,77 @@ func TestViewManifests(t *testing.T) {
 	}
 	if pool, v := declared(documents(t, "profiles/profiles.yaml"), "default"); pool != "tars-session-worker" || len(v) != 1 || v[0] != "terminal_pty" {
 		t.Errorf("the default profile: pool %q, views %v", pool, v)
+	}
+}
+
+// TestHibernationManifests: the pool of the profile that hibernates keeps
+// the workspace and the harness's sessions on claims, the harness's
+// sessions are the Brain's alone, and the orchestrator may suspend.
+func TestHibernationManifests(t *testing.T) {
+	docs := documents(t, "hibernation/hibernation.yaml")
+	kinds := map[string]map[string]any{}
+	for _, doc := range docs {
+		kinds[doc["kind"].(string)+"/"+dig(doc, "metadata", "name").(string)] = doc
+	}
+	profile := kinds["AgentProfile/resumable"]
+	pool, _ := dig(profile, "spec", "sandbox", "warmPool").(string)
+	if dig(profile, "spec", "sandbox", "hibernate") != true || kinds["SandboxWarmPool/"+pool] == nil {
+		t.Fatalf("the profile's sandbox: %v", dig(profile, "spec", "sandbox"))
+	}
+	name, _ := dig(kinds["SandboxWarmPool/"+pool], "spec", "sandboxTemplateRef", "name").(string)
+	template := kinds["SandboxTemplate/"+name]
+	if template == nil {
+		t.Fatalf("no template %q", name)
+	}
+	claims := map[string]bool{}
+	for _, c := range dig(template, "spec", "volumeClaimTemplates").([]any) {
+		claims[dig(c.(map[string]any), "metadata", "name").(string)] = true
+	}
+	if !claims["workspace"] || !claims["brain-state"] || len(claims) != 2 {
+		t.Fatalf("volume claim templates: %v", claims)
+	}
+	pod := dig(template, "spec", "podTemplate", "spec")
+	for _, v := range dig(pod, "volumes").([]any) {
+		if claims[v.(map[string]any)["name"].(string)] {
+			t.Errorf("%v is a claim and a pod volume", v)
+		}
+	}
+	mounts := func(container string) map[string]string {
+		out := map[string]string{}
+		for _, m := range named(dig(pod, "containers"), container)["volumeMounts"].([]any) {
+			out[m.(map[string]any)["name"].(string)] = m.(map[string]any)["mountPath"].(string)
+		}
+		return out
+	}
+	brain, hands := mounts("brain"), mounts("hands")
+	if brain["brain-state"] != "/home/brain/.claude/projects" || brain["workspace"] != "/workspace" || hands["workspace"] != "/workspace" {
+		t.Errorf("mounts: brain %v, hands %v", brain, hands)
+	}
+	if _, ok := hands["brain-state"]; ok {
+		t.Error("Hands mounts the harness's sessions")
+	}
+	// The default pools keep nothing: their profiles must not say they do.
+	for _, doc := range documents(t, "profiles/profiles.yaml") {
+		if dig(doc, "spec", "sandbox", "hibernate") == true {
+			t.Errorf("profile %v hibernates on a pool without claims", dig(doc, "metadata", "name"))
+		}
+	}
+	// Suspending is a patch of the Sandbox.
+	allowed := false
+	for _, doc := range documents(t, "helmrelease/orchestrator.yaml") {
+		if doc["kind"] != "Role" && doc["kind"] != "ClusterRole" {
+			continue
+		}
+		rules, _ := doc["rules"].([]any)
+		for _, r := range rules {
+			rule := r.(map[string]any)
+			if fmt.Sprint(rule["apiGroups"]) == "[agents.x-k8s.io]" && strings.Contains(fmt.Sprint(rule["resources"]), "sandboxes") &&
+				strings.Contains(fmt.Sprint(rule["verbs"]), "patch") {
+				allowed = true
+			}
+		}
+	}
+	if !allowed {
+		t.Error("the orchestrator may not patch sandboxes")
 	}
 }

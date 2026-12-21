@@ -122,7 +122,7 @@ func (e *Engine) admit(ctx context.Context) {
 		e.mu.Unlock()
 		go func() {
 			defer e.wg.Done()
-			if err := e.runtime.Provision(e.ctx, s); err != nil {
+			if err := e.provision(e.ctx, s); err != nil {
 				e.failStartup(s.ID, err)
 			}
 		}()
@@ -203,13 +203,16 @@ func (t *txn) enforce() error {
 	switch s.Status {
 	case api.SessionStatusIdle:
 		if s.IdleSince != nil && !s.IdleSince.Add(seconds(s.Lifecycle.IdleTTLSeconds)).After(t.now) {
-			// Hibernation, when a session asks for it, is the runtime's to do.
 			return t.idleExpired()
 		}
 	case api.SessionStatusStarting:
 		if s.StartingAt != nil && !s.StartingAt.Add(cfg.StartupTimeout).After(t.now) {
 			return t.failSession(RunErrorStartupFailed, "The session did not start in time.")
 		}
+	}
+	if since := unsuspended(s); since != nil && !since.Add(cfg.SuspendRetry).After(t.now) {
+		id := s.ID
+		t.later(func() { t.e.hibernateIdle(id) })
 	}
 	if s.LinkLostAt != nil && s.Status != api.SessionStatusError && !s.LinkLostAt.Add(cfg.RelayGrace).After(t.now) {
 		return t.failSession(RunErrorAgentLost, "The agent's connection was lost and it did not come back.")
@@ -258,6 +261,12 @@ func (e *Engine) prune(ctx context.Context) {
 
 // idleExpired applies onIdle.
 func (t *txn) idleExpired() error {
+	if t.s.Lifecycle.OnIdle == api.OnIdleHibernate && t.e.cfg.Capabilities.Hibernation {
+		// Not here: under the admission lock, with the suspension.
+		id := t.s.ID
+		t.later(func() { t.e.hibernateIdle(id) })
+		return nil
+	}
 	return t.closeSession(false)
 }
 

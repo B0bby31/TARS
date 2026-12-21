@@ -159,6 +159,9 @@ spec:
                       description: The SandboxWarmPool, in the sandbox namespace, that sessions claim from.
                       type: string
                       minLength: 1
+                    hibernate:
+                      description: The pool's sandboxes keep the workspace and the harness's sessions on volume claims, so sessions can hibernate.
+                      type: boolean
                     liveViews:
                       description: The live views the pool's sandboxes serve.
                       type: array

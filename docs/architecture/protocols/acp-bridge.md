@@ -48,11 +48,12 @@ AG-UI sends the full `messages` history with every run; a live ACP session wants
 | Diverged history | `409 HISTORY_MISMATCH`. |
 | Brain restarted, or waking from hibernation | Rehydrate, then continue. |
 
-**Rehydration** uses `session/load`, or failing that a fresh ACP session seeded with the stored conversation.
+**Rehydration** uses `session/load`, or failing that a fresh ACP session seeded with the stored conversation ([ADR 0016](../decisions/0016-hibernation.md)).
 
-- `session/load` is optional in ACP and reads the harness's own session store, which must therefore be on the harness-state volume.
-- On load the agent replays the whole conversation as `session/update`. The orchestrator must discard that replay, or history is duplicated in the event log.
-- The seeded fallback is lossy: tool results and internal context are gone.
+- `session/load` is optional in ACP and reads the harness's own session store, which must therefore be on the harness-state volume. The ACP session id comes from the state the last link left on the session.
+- On load the agent replays the whole conversation as `session/update`. The replay is discarded like any update outside a prompt turn, so the event log is not touched.
+- If the harness lacks `loadSession` or refuses the load, it gets a new session, and the conversation's user and assistant text is put ahead of its first prompt, once. This is lossy: tool results and internal context are gone.
+- Only waking from hibernation rehydrates today. A Brain that restarts in a running session still fails it ([high availability](../data/high-availability.md)).
 
 ## Translating updates
 

@@ -67,6 +67,7 @@ Authentication is one shared token, and clients choose `threadId`. Multi-tenant 
 
 None blocks a phase. TARS's behaviour is stated for each.
 
+- **`onIdle: "hibernate"` on a profile that cannot.** `501` is documented for a backend without hibernation, nothing for one where only some profiles hibernate. TARS answers `422 INVALID_INPUT`.
 - **Logs after the sandbox is gone.** `GET .../logs` has no stated behaviour once the execution environment is gone, and no `501`. TARS returns an empty snapshot.
 - **Malformed parameters and bodies.** `openapi.yaml` documents `422` for `GET /sessions` and `POST /sessions` only. A bad `limit`, `cursor`, `afterSeq`, `Last-Event-ID`, `compact`, `cascade`, `tail` or `follow`, or a malformed `POST .../cancel` body, has no documented response. TARS answers `422 INVALID_INPUT` everywhere (`400` for unparseable JSON), following [api-spec.md §2.6](../api/api-spec.md).
 - **Unknown profile or workspace.** §2.6 lists a missing profile under `404 NOT_FOUND`, but `POST /sessions` documents no `404`. TARS answers `422 INVALID_INPUT` for both, and for a workspace on a profile that takes none.
@@ -94,6 +95,7 @@ Not done, and all of it is in phase 4's "done when" and "verify first":
 - Two replicas (phase 7): the rolling update, relays re-attaching through the Service, the `Lease` against a real API server, and the chart values for `strategy`, `terminationGracePeriodSeconds` and `POD_NAME`. A real harness has not been sent string JSON-RPC ids.
 - Artifacts (phase 9): the upload from a sandbox through the network policy, the optional `tars-artifact-store` Secret in the release, and any store other than SeaweedFS. Objects are never deleted by TARS: pruning a session removes its rows, and the bucket needs a lifecycle rule. An upload that is begun and never confirmed stays pending and counts towards the session's 200.
 - Live views (phase 10): the sandbox router between proxy and sandbox (its header contract and WebSocket support are from its README at v1.0.14, and it must be allowed to reach sandboxes on `8001`), the per-sandbox DNS name, `Xvnc` under Kata, the ingress controller's namespace in the proxy's policy, and a browser client. CI builds neither `tars-stream-proxy` nor `hands-desktop`.
+- Hibernation (phase 11): that `operatingMode` may be patched on a claimed `Sandbox` and that the controller starts a new pod on the same volume claims; warm pools of templates with volume claim templates; `fsGroup` on those volumes; the mount on `~/.claude/projects` (a new filesystem's `lost+found` sits beside the sessions); and `session/load` with a real harness, whose replay has not been seen. If a replica dies between marking a session hibernated and suspending it, the pod stays for up to 30 s more.
 - The `lead` sandbox (phase 6): a Brain-only pod reaching `/mcp` on the API's port, and a real harness accepting an HTTP MCP server with an `Authorization` header from `session/new`.
 
 ## Deferred

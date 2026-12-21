@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/b0bby31/tars/internal/bridge"
 	"github.com/b0bby31/tars/internal/store"
@@ -34,6 +35,12 @@ type carry struct {
 	HeldEnd    *TurnEnd     `json:"heldEnd,omitempty"`
 	// Draining is set while the agent finishes a turn whose run has ended.
 	Draining bool `json:"draining,omitempty"`
+	// Rehydrate is the link state of the agent a hibernated session had,
+	// kept for the agent it wakes with. Nothing else is set beside it.
+	Rehydrate json.RawMessage `json:"rehydrate,omitempty"`
+	// Unsuspended is set, beside Rehydrate, until the runtime has taken
+	// the compute away: when that was last asked for.
+	Unsuspended *time.Time `json:"unsuspended,omitempty"`
 }
 
 func loadCarry(s *store.Session) (carry, error) {

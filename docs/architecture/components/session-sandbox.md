@@ -36,12 +36,12 @@ The left column is the trust cost of this design; see [trust boundaries](../secu
 2. **Claim.** On admission the orchestrator creates a `SandboxClaim`, which binds a warm sandbox or starts a cold one.
 3. **Prepare.** The orchestrator sends the session's repository, ref and branch to the runner in the `start` frame; the runner has Hands [prepare the workspace](./hands.md#preparing-the-workspace).
 4. **Start.** The runner starts the harness; the orchestrator performs the ACP handshake.
-5. **Hibernate.** `operatingMode: Suspended` terminates the pod and keeps the sandbox and its volume claims.
+5. **Hibernate.** The orchestrator patches the bound `Sandbox` to `operatingMode: Suspended`, which terminates the pod and keeps the sandbox, its claim and its volume claims. Waking patches it back to `Running`: a new pod's relay attaches, Hands finds the workspace as it was left, and the harness loads its session.
 6. **Close.** The claim is deleted; the sandbox and its volumes go with it. Nothing is reused.
 
 `shutdownTime` expires the sandbox shortly after the session's lifetime limit.
 
-**Volumes.** `emptyDir` is enough for sessions that never hibernate. Profiles that hibernate declare the workspace and harness state as volume claim templates, which survive suspension.
+**Volumes.** `emptyDir` is enough for sessions that never hibernate. Profiles that hibernate (`spec.sandbox.hibernate`) declare the workspace and harness state as volume claim templates, which survive suspension; `deploy/hibernation/` has one such pool and its profile, `resumable`. Every warm sandbox of that pool holds its claims.
 
 ### Warm pools
 

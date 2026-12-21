@@ -30,6 +30,12 @@ type Runtime struct {
 	StartDelay time.Duration
 	// FailStart makes provisioning fail for these session ids.
 	FailStart func(sessionID string) error
+	// Rehydrate, when set, returns what a waking session's harness is set
+	// up from; it is engine.Engine.Rehydrate.
+	Rehydrate func(ctx context.Context, sessionID string) (*engine.Rehydration, error)
+	// Memory is where the harnesses keep their sessions, so that one
+	// started after a suspension can load what the last one had.
+	Memory fakeharness.Memory
 
 	mu     sync.Mutex
 	agents map[string]context.CancelFunc
@@ -69,7 +75,9 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	}
 	go func() {
 		// A scripted crash ends the harness the way a dead process would.
-		_ = fakeharness.Run(run, fakeharness.Options{In: toHarness, Out: fromHarness, ExpectCwd: workspace, Exit: func(int) { stopAll() }})
+		_ = fakeharness.Run(run, fakeharness.Options{
+			In: toHarness, Out: fromHarness, ExpectCwd: workspace, Memory: &r.Memory, Exit: func(int) { stopAll() },
+		})
 		stopAll()
 	}()
 	setup := acplink.Setup{Cwd: workspace}
@@ -80,6 +88,16 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 			return err
 		}
 		setup.MCPServers = servers
+	}
+	if r.Rehydrate != nil {
+		before, err := r.Rehydrate(ctx, s.ID)
+		if err != nil {
+			stopAll()
+			return err
+		}
+		if before != nil {
+			setup.Rehydrate, setup.Seed = before.Link, acplink.Seed(before.Messages)
+		}
 	}
 	link, err := acplink.Open(ctx, acp.NewLineTransport(clientIn, clientOut, all), setup)
 	if err != nil {
@@ -97,6 +115,12 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 		old()
 	}
 	return r.Attach(ctx, s.ID, link)
+}
+
+// Suspend implements engine.Suspender: the harness goes, what it stored of
+// its sessions stays.
+func (r *Runtime) Suspend(ctx context.Context, sessionID string) error {
+	return r.Release(ctx, sessionID)
 }
 
 // Release implements engine.Runtime.

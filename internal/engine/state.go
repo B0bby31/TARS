@@ -89,6 +89,9 @@ func (e *Engine) nextDeadline(s *store.Session, active *store.Run) *time.Time {
 			consider(s.StartingAt.Add(e.cfg.StartupTimeout))
 		}
 	}
+	if since := unsuspended(s); since != nil {
+		consider(since.Add(e.cfg.SuspendRetry))
+	}
 	if active != nil && active.Status == api.RunStatusQueued && s.Status == api.SessionStatusRunning {
 		consider(active.CreatedAt.Add(e.pickupTimeout()))
 	}
