@@ -83,7 +83,7 @@ func utc(t *time.Time) *time.Time {
 const sessionColumns = `session_id, parent_session_id, depth, profile, status, workspace, lifecycle, active_run_id, latest_run_id,
 	pending_interrupt_count, usage, created_by, created_at, started_at, last_activity_at, expires_at, closed_at, error_message,
 	runtime, profile_snapshot, next_seq, pruned_through_seq, attach_generation, last_applied_relay_seq, translator_state,
-	acp_session_id, last_completed_run_id, last_terminal_seq, idle_since, queued_at, starting_at, next_deadline_at, run_ordinal`
+	acp_session_id, last_completed_run_id, last_terminal_seq, idle_since, queued_at, starting_at, next_deadline_at, run_ordinal, control_token_hash`
 
 func scanSession(row pgx.Row) (*store.Session, error) {
 	var s store.Session
@@ -92,7 +92,7 @@ func scanSession(row pgx.Row) (*store.Session, error) {
 	err := row.Scan(&s.ID, &s.ParentID, &s.Depth, &s.Profile, &status, &workspace, &lifecycle, &s.ActiveRunID, &s.LatestRunID,
 		&s.PendingInterruptCount, &usage, &s.CreatedBy, &s.CreatedAt, &s.StartedAt, &s.LastActivityAt, &s.ExpiresAt, &s.ClosedAt, &s.ErrorMessage,
 		&runtime, &snapshot, &s.NextSeq, &s.PrunedThroughSeq, &s.AttachGeneration, &s.LastAppliedRelaySeq, &translator,
-		&s.AgentSessionID, &s.LastCompletedRunID, &s.LastTerminalSeq, &s.IdleSince, &s.QueuedAt, &s.StartingAt, &s.NextDeadlineAt, &s.RunOrdinal)
+		&s.AgentSessionID, &s.LastCompletedRunID, &s.LastTerminalSeq, &s.IdleSince, &s.QueuedAt, &s.StartingAt, &s.NextDeadlineAt, &s.RunOrdinal, &s.ControlTokenHash)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func scanSession(row pgx.Row) (*store.Session, error) {
 func (t *sessionTx) writeSession(s *store.Session) error {
 	_, err := t.tx.Exec(t.ctx, `
 		INSERT INTO sessions (`+sessionColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
 		ON CONFLICT (session_id) DO UPDATE SET
 			parent_session_id = EXCLUDED.parent_session_id, depth = EXCLUDED.depth, profile = EXCLUDED.profile, status = EXCLUDED.status,
 			workspace = EXCLUDED.workspace, lifecycle = EXCLUDED.lifecycle, active_run_id = EXCLUDED.active_run_id,
@@ -135,11 +135,12 @@ func (t *sessionTx) writeSession(s *store.Session) error {
 			last_applied_relay_seq = EXCLUDED.last_applied_relay_seq, translator_state = EXCLUDED.translator_state,
 			acp_session_id = EXCLUDED.acp_session_id, last_completed_run_id = EXCLUDED.last_completed_run_id,
 			last_terminal_seq = EXCLUDED.last_terminal_seq, idle_since = EXCLUDED.idle_since, queued_at = EXCLUDED.queued_at,
-			starting_at = EXCLUDED.starting_at, next_deadline_at = EXCLUDED.next_deadline_at, run_ordinal = EXCLUDED.run_ordinal`,
+			starting_at = EXCLUDED.starting_at, next_deadline_at = EXCLUDED.next_deadline_at, run_ordinal = EXCLUDED.run_ordinal,
+			control_token_hash = EXCLUDED.control_token_hash`,
 		s.ID, s.ParentID, s.Depth, s.Profile, string(s.Status), jsonOrNull(s.Workspace), jsonOrNull(s.Lifecycle), s.ActiveRunID, s.LatestRunID,
 		s.PendingInterruptCount, jsonOrNull(s.Usage), s.CreatedBy, s.CreatedAt, s.StartedAt, s.LastActivityAt, s.ExpiresAt, s.ClosedAt, s.ErrorMessage,
 		jsonOrNull(s.Runtime), rawOrNull(s.ProfileSnapshot), s.NextSeq, s.PrunedThroughSeq, s.AttachGeneration, s.LastAppliedRelaySeq, rawOrNull(s.TranslatorState),
-		s.AgentSessionID, s.LastCompletedRunID, s.LastTerminalSeq, s.IdleSince, s.QueuedAt, s.StartingAt, s.NextDeadlineAt, s.RunOrdinal)
+		s.AgentSessionID, s.LastCompletedRunID, s.LastTerminalSeq, s.IdleSince, s.QueuedAt, s.StartingAt, s.NextDeadlineAt, s.RunOrdinal, s.ControlTokenHash)
 	return err
 }
 

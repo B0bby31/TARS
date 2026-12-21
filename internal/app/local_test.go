@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/fakeharness"
 	"github.com/b0bby31/tars/internal/relay"
@@ -68,8 +69,8 @@ func startLocal(t *testing.T) (*app.App, *httptest.Server) {
 	}
 	internal := httptest.NewUnstartedServer(nil)
 	// The development profiles, and one that requires a structured result.
-	profiles := app.DevProfiles()
-	structured := profiles[0]
+	profiles := testProfiles()
+	structured := profiles.StaticProfiles[0]
 	structured.Name = "structured"
 	structured.OutputSchema = map[string]any{
 		"type": "object", "required": []any{"passed"}, "additionalProperties": false,
@@ -77,7 +78,7 @@ func startLocal(t *testing.T) (*app.App, *httptest.Server) {
 	}
 	a := app.New(app.Config{
 		Token: token, Engine: fast(), Stream: stream.Options{Keepalive: 100 * time.Millisecond},
-		Profiles: append(profiles, structured),
+		Profiles: app.DevSet{StaticProfiles: append(profiles.StaticProfiles, structured)},
 		Workspaces: &engine.Workspaces{Default: "", Items: []api.Workspace{
 			{WorkspaceID: "ws_b", Name: "acme/zeta", Kind: api.WorkspaceKindGitRemote, Location: "https://example.com/acme/zeta.git", DefaultRef: "main"},
 			{WorkspaceID: "ws_a", Name: "acme/alpha", Kind: api.WorkspaceKindGitRemote, Location: "https://example.com/acme/alpha.git", DefaultRef: "main"},
@@ -91,6 +92,7 @@ func startLocal(t *testing.T) (*app.App, *httptest.Server) {
 	internal.Start()
 	a.Start()
 	srv := httptest.NewServer(a.Handler)
+	a.SetControlURL(srv.URL + controlmcp.Path)
 	t.Cleanup(func() {
 		srv.CloseClientConnections()
 		srv.Close()

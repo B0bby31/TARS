@@ -154,9 +154,12 @@ type HandsSpec struct {
 	AllowedTools []string `json:"allowedTools,omitempty"`
 }
 
-// OrchestrationSpec controls whether a profile can spawn child tasks.
+// OrchestrationSpec controls whether a profile can spawn child sessions.
 type OrchestrationSpec struct {
 	AllowSpawn           bool     `json:"allowSpawn,omitempty"`
 	MaxChildren          int      `json:"maxChildren,omitempty"`
 	AllowedChildProfiles []string `json:"allowedChildProfiles,omitempty"`
+	// ResolveChildInterrupts lets the agent answer its children's
+	// interrupts. Off unless set: API clients answer otherwise.
+	ResolveChildInterrupts bool `json:"resolveChildInterrupts,omitempty"`
 }

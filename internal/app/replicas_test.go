@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/b0bby31/tars/internal/app"
+	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/fakeharness"
 	"github.com/b0bby31/tars/internal/store/postgres/pgtest"
@@ -44,6 +45,7 @@ func startReplica(t *testing.T, url, schema string, agents bool, tune func(*engi
 	a := app.New(app.Config{Token: token, Store: pgtest.OpenSchema(t, url, schema), Engine: cfg, Stream: stream.Options{Keepalive: 100 * time.Millisecond}})
 	a.Start()
 	srv := httptest.NewServer(a.Handler)
+	a.SetControlURL(srv.URL + controlmcp.Path)
 	var once sync.Once
 	r := &replica{app: a, srv: srv}
 	r.kill = func() {

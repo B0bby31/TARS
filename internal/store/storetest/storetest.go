@@ -562,15 +562,15 @@ func listsAndFleet(t *testing.T, st store.Store) {
 	if queued, _ := st.QueuedSessions(ctx, 2); fmt.Sprint(queued) != "[s0 s2]" {
 		t.Fatalf("queued, oldest first: %v", queued)
 	}
-	_ = st.WithSession(ctx, "s3", func(tx store.SessionTx) error {
-		if n, _ := tx.CountChildren(); n != 0 {
-			t.Fatalf("s3 has %d children", n)
+	_ = st.WithSession(ctx, "probe", func(tx store.SessionTx) error {
+		if p, n, err := tx.Parent("s3"); err != nil || p.ID != "s3" || n != 0 {
+			t.Fatalf("s3 as a parent: %+v %d %v", p, n, err)
 		}
-		return nil
-	})
-	_ = st.WithSession(ctx, "s0", func(tx store.SessionTx) error {
-		if n, _ := tx.CountChildren(); n != 1 {
-			t.Fatalf("s0 has %d children", n)
+		if p, n, err := tx.Parent("s0"); err != nil || p.ID != "s0" || n != 1 {
+			t.Fatalf("s0 as a parent: %+v %d %v", p, n, err)
+		}
+		if _, _, err := tx.Parent("nobody"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("an unknown parent: %v", err)
 		}
 		return nil
 	})

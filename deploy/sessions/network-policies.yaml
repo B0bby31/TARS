@@ -51,7 +51,30 @@ spec:
             - port: "8081"
               protocol: TCP
 ---
-# The orchestrator's internal port takes session sandboxes and nothing else.
+# Sandboxes of agents that delegate also reach the API's port, for /mcp.
+# Their sessions' tokens are good for that endpoint only.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-session-control-plane
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/control-plane: "true"
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+---
+# The orchestrator's internal port takes session sandboxes and nothing else;
+# its API port also takes the sandboxes of agents that delegate.
 # Its egress, in deploy/networkpolicies, allows nothing towards sandboxes.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -70,6 +93,15 @@ spec:
       toPorts:
         - ports:
             - port: "8081"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-sandboxes
+            tars.io/role: session-sandbox
+            tars.io/control-plane: "true"
+      toPorts:
+        - ports:
+            - port: "8080"
               protocol: TCP
     # Kubelet probes.
     - fromEntities:

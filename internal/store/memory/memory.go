@@ -250,14 +250,18 @@ func (t *tx) Idempotency(principal, path, key string) (*store.IdempotencyRecord,
 
 func (t *tx) PutIdempotency(rec store.IdempotencyRecord) { t.idempotency = append(t.idempotency, rec) }
 
-func (t *tx) CountChildren() (int, error) {
+func (t *tx) Parent(id string) (*store.Session, int, error) {
+	parent := t.st.sessions[id]
+	if parent == nil {
+		return nil, 0, store.ErrNotFound
+	}
 	n := 0
 	for _, d := range t.st.sessions {
-		if d.session.ParentID == t.id {
+		if s := d.session; s.ParentID == id && s.Status != api.SessionStatusClosed && s.Status != api.SessionStatusError {
 			n++
 		}
 	}
-	return n, nil
+	return parent.session.Clone(), n, nil
 }
 
 // WithSession implements store.Store.

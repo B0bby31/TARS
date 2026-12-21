@@ -20,6 +20,9 @@ type Request struct {
 	Options api.SessionOptions
 	// Hash identifies the body, whatever its key order or spacing.
 	Hash string
+	// Parent is the session submitting this for one of its children. It is
+	// never taken from a request body.
+	Parent string
 }
 
 var threadIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)

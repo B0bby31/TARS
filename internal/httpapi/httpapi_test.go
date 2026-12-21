@@ -133,7 +133,7 @@ func TestRoutingAndAuthentication(t *testing.T) {
 	wantError(t, request(t, "GET", base+"/v1/capabilities", "", "Authorization", "Bearer wrong"), http.StatusUnauthorized, api.CodeUnauthenticated)
 	wantError(t, request(t, "GET", base+"/v1/capabilities", "", "Authorization", token), http.StatusUnauthorized, api.CodeUnauthenticated)
 	// A disabled feature answers 501 before it looks anything up.
-	wantError(t, request(t, "GET", base+"/v1/sessions/no-such-session/tree", ""), http.StatusNotImplemented, api.CodeCapabilityUnsupported)
+	wantError(t, request(t, "GET", base+"/v1/sessions/no-such-session/artifacts", ""), http.StatusNotImplemented, api.CodeCapabilityUnsupported)
 
 	// JSON is the default; an event stream must be asked for.
 	for _, accept := range []string{"", "*/*", "application/json"} {

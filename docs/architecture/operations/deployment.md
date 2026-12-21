@@ -35,6 +35,7 @@ Existing environment variables are kept, with task names renamed to sessions; Br
 | Viewer signing key, stream proxy URL | Live views. |
 | Object storage endpoint, bucket, credentials | Artifacts. |
 | Retention windows, grace periods, `TARS_INTERRUPT_TTL_SECONDS` | Pruning, engine deadlines, interrupt expiry. |
+| `TARS_CONTROL_URL` | Where agents that delegate reach `/mcp`: the API's Service. Unset in a cluster, no session can spawn. |
 | Lease name and timings | Leader election. |
 
 ## RBAC

@@ -86,3 +86,41 @@ spec:
               type: string
             summary:
               type: string
+---
+# Splits work and delegates it. It has no Hands: its only tools are the
+# control plane's, with which it spawns `default` and `reviewer` sessions.
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: lead
+  namespace: agent-orchestrator
+spec:
+  description: "Splits a task, delegates the parts to child sessions and reports their results."
+  brain:
+    harness: claude
+    image: ghcr.io/b0bby31/tars/session-brain:latest
+    sessionMeta:
+      systemPrompt:
+        append: |
+          You do no work on repositories yourself. Split the task and delegate it with the `tars` MCP tools:
+          spawn_session for each part, wait_for_runs for the outcomes, then report what the children produced.
+          Close children you no longer need.
+      claudeCode:
+        options:
+          tools: []
+          settingSources: []
+          strictMcpConfig: true
+  hands:
+    provider: none
+  sandbox:
+    warmPool: tars-session-lead
+  orchestration:
+    allowSpawn: true
+    allowedChildProfiles: [default, reviewer]
+    maxChildren: 4
+  limits:
+    defaultRunTimeoutSeconds: 3600 # a run lasts as long as its children's
+    maxRunTimeoutSeconds: 7200
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900
+    maxLifetimeSeconds: 14400

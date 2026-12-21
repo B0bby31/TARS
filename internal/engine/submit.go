@@ -203,7 +203,7 @@ func (t *txn) createSession(principal string, req *Request) error {
 	if lerr != nil {
 		return lerr
 	}
-	snapshot, err := json.Marshal(profile)
+	snapshot, err := t.e.snapshotOf(profile)
 	if err != nil {
 		return err
 	}
@@ -213,12 +213,20 @@ func (t *txn) createSession(principal string, req *Request) error {
 		CreatedBy: principal, CreatedAt: t.now, ExpiresAt: &expires, QueuedAt: &t.now,
 		ProfileSnapshot: snapshot, NextSeq: 1,
 	}
+	if req.Parent != "" {
+		if err := t.adopt(req.Parent, profile); err != nil {
+			return err
+		}
+	}
 	return t.e.placeWorkspace(t.s, profile, req.Options.Workspace)
 }
 
 // checkExisting applies the rules for a run on a session that exists.
 func (t *txn) checkExisting(req *Request) error {
 	s := t.s
+	if req.Parent != "" && s.ParentID != req.Parent {
+		return forbidden("Session %q is not a child of the caller.", s.ID)
+	}
 	switch {
 	case s.Status == api.SessionStatusClosed || s.Status == api.SessionStatusError:
 		return conflict(api.CodeSessionClosed, "Session %q is %s and accepts no further runs.", s.ID, s.Status)

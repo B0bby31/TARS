@@ -85,14 +85,35 @@ func TestSessionManifests(t *testing.T) {
 	for name, tpl := range templates {
 		spec := dig(tpl, "spec", "podTemplate", "spec")
 		brain, hnd := named(dig(spec, "containers"), "brain"), named(dig(spec, "containers"), "hands")
-		if brain == nil || hnd == nil {
-			t.Fatalf("%s: needs a brain and a hands container", name)
+		if brain == nil {
+			t.Fatalf("%s: needs a brain container", name)
 		}
 		if dig(spec, "automountServiceAccountToken") != false || dig(spec, "runtimeClassName") != "kata" {
 			t.Errorf("%s: must run under Kata without an automounted token", name)
 		}
 		if !strings.HasSuffix(env(brain, "TARS_ATTACH_URL"), ":8081"+relay.AttachPath) {
 			t.Errorf("%s: TARS_ATTACH_URL = %q", name, env(brain, "TARS_ATTACH_URL"))
+		}
+		if audience(spec, "attach-token") != AudienceAttach || mount(brain, "attach-token") == nil ||
+			strings.TrimSuffix(env(brain, "TARS_ATTACH_TOKEN_FILE"), "/token") != mount(brain, "attach-token")["mountPath"] {
+			t.Errorf("%s: the brain's attach token does not match the runtime", name)
+		}
+		if w := mount(brain, "workspace"); w["mountPath"] != WorkspaceDir || w["readOnly"] != true {
+			t.Errorf("%s: the brain must mount the workspace read-only at %s", name, WorkspaceDir)
+		}
+		if sc := brain["securityContext"]; brain["envFrom"] == nil || dig(sc, "readOnlyRootFilesystem") != true || dig(sc, "allowPrivilegeEscalation") != false {
+			t.Errorf("%s: the brain takes the model credential and is hardened", name)
+		}
+		control := dig(tpl, "spec", "podTemplate", "metadata", "labels", "tars.io/control-plane") == "true"
+		if hnd == nil {
+			// An agent that delegates: no Hands, and nothing of Hands'.
+			if !control || env(brain, "TARS_HANDS_PREPARE_URL") != "" || named(dig(spec, "volumes"), "workspace-token") != nil {
+				t.Errorf("%s: a sandbox without hands reaches the control plane and holds no workspace token", name)
+			}
+			continue
+		}
+		if control {
+			t.Errorf("%s: a sandbox with hands must not reach the API's port", name)
 		}
 		if env(brain, "TARS_HANDS_PREPARE_URL") != strings.TrimSuffix(HandsURL, "/mcp")+hands.PreparePath {
 			t.Errorf("%s: TARS_HANDS_PREPARE_URL = %q", name, env(brain, "TARS_HANDS_PREPARE_URL"))
@@ -135,6 +156,7 @@ func TestSessionManifests(t *testing.T) {
 		t.Fatal("no profiles")
 	}
 	hasDefault := false
+	spawning, workers := map[string]string{}, map[string]bool{}
 	for _, obj := range profiles {
 		raw, _ := json.Marshal(obj)
 		var p v1alpha1.AgentProfile
@@ -153,7 +175,22 @@ func TestSessionManifests(t *testing.T) {
 			continue
 		}
 		hnd := named(dig(tpl, "spec", "podTemplate", "spec", "containers"), "hands")
-		if want := map[bool]string{true: "true", false: "false"}[p.Spec.Hands.ReadOnly]; env(hnd, "HANDS_READ_ONLY") != want {
+		spawns := p.Spec.Orchestration != nil && p.Spec.Orchestration.AllowSpawn
+		control := dig(tpl, "spec", "podTemplate", "metadata", "labels", "tars.io/control-plane") == "true"
+		if spawns != control || spawns != (hnd == nil) || (hnd == nil) != (p.Spec.Hands.Provider == "none") {
+			t.Errorf("profile %s: a profile spawns exactly when it has no hands and its sandbox reaches the control plane", name)
+		}
+		if spawns {
+			for _, child := range p.Spec.Orchestration.AllowedChildProfiles {
+				spawning[child] = name
+			}
+			if len(p.Spec.Orchestration.AllowedChildProfiles) == 0 {
+				t.Errorf("profile %s spawns but allows no child profile", name)
+			}
+		} else {
+			workers[name] = true
+		}
+		if want := map[bool]string{true: "true", false: "false"}[p.Spec.Hands.ReadOnly]; hnd != nil && env(hnd, "HANDS_READ_ONLY") != want {
 			t.Errorf("profile %s: hands.readOnly is %v but its template sets HANDS_READ_ONLY=%s", name, p.Spec.Hands.ReadOnly, env(hnd, "HANDS_READ_ONLY"))
 		}
 		var meta map[string]any
@@ -166,5 +203,10 @@ func TestSessionManifests(t *testing.T) {
 	}
 	if !hasDefault {
 		t.Error("a request without a profile needs the one named default")
+	}
+	for child, parent := range spawning {
+		if !workers[child] {
+			t.Errorf("profile %s may spawn %q, which is not a profile that can be a child", parent, child)
+		}
 	}
 }

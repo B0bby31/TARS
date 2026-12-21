@@ -90,7 +90,8 @@ func TestProfiles(t *testing.T) {
 	}
 	meta, _ := p.Get("meta")
 	if !meta.Runnable || !meta.Orchestration.AllowSpawn || meta.Orchestration.MaxChildren != 3 ||
-		len(meta.Orchestration.AllowedChildProfiles) != 1 || len(meta.Warnings) != 1 || p.UsesWorkspace("meta") {
+		len(meta.Orchestration.AllowedChildProfiles) != 1 || len(meta.Warnings) != 0 || p.UsesWorkspace("meta") ||
+		p.ResolvesChildInterrupts("worker") {
 		t.Fatalf("meta = %+v", meta)
 	}
 	for name, problem := range map[string]string{

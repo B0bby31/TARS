@@ -39,8 +39,12 @@ type Server struct {
 	Stream  stream.Options
 	// Logs, when set, reads a session's sandbox logs; tail limits them to
 	// the last lines and follow keeps reading.
-	Logs   func(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error)
-	Logger *slog.Logger
+	Logs func(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error)
+	// Control, when set, is served at ControlPath beside the API: the
+	// control-plane MCP server.
+	Control     http.Handler
+	ControlPath string
+	Logger      *slog.Logger
 }
 
 func (s *Server) store() store.Store { return s.Engine.Store() }
@@ -85,7 +89,7 @@ func (s *Server) Handler() http.Handler {
 	route("GET /v1/sessions", s.listSessions)
 	route("POST /v1/sessions", s.postSession)
 	route("GET /v1/sessions/{sessionId}", s.getSession)
-	route("GET /v1/sessions/{sessionId}/tree", gated(caps.SessionTrees, "sessionTrees", unbuilt))
+	route("GET /v1/sessions/{sessionId}/tree", gated(caps.SessionTrees, "sessionTrees", s.getTree))
 	route("GET /v1/sessions/{sessionId}/messages", s.getMessages)
 	route("GET /v1/sessions/{sessionId}/runs", s.listRuns)
 	route("GET /v1/sessions/{sessionId}/runs/{runId}", s.getRun)
@@ -107,6 +111,12 @@ func (s *Server) Handler() http.Handler {
 				s.writeError(w, r, errors.New("panic"))
 			}
 		}()
+		if s.Control != nil && r.URL.Path == s.ControlPath {
+			// The control plane authenticates its callers itself: they are
+			// sessions, not API clients.
+			s.Control.ServeHTTP(w, r)
+			return
+		}
 		if !strings.HasPrefix(r.URL.Path, "/v1/") {
 			s.writeError(w, r, engine.Errorf(http.StatusNotFound, api.CodeNotFound, "no such route"))
 			return

@@ -142,6 +142,8 @@ spec:
                       type: array
                       items:
                         type: string
+                    resolveChildInterrupts:
+                      type: boolean
                 outputSchema:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
