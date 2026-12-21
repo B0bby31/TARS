@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,6 +318,24 @@ func TestStartupTimeout(t *testing.T) {
 	h.mustSubmit(body("s", "r1", "hello", nil))
 	h.waitStatus("s", api.SessionStatusError)
 	equal(t, h.events("s"), "RUN_ERROR")
+}
+
+// TestOnlyTheLeaderReaps: a replica that does not lead leaves the clocks
+// to the one that does.
+func TestOnlyTheLeaderReaps(t *testing.T) {
+	var leading atomic.Bool
+	h := newHarness(t, func(c *engine.Config, rt *inprocess.Runtime) {
+		c.StartupTimeout = 100 * time.Millisecond
+		c.Leader = leading.Load
+		rt.StartDelay = time.Hour
+	})
+	h.mustSubmit(body("s", "r1", "hello", nil))
+	time.Sleep(600 * time.Millisecond)
+	if got := h.session("s").Status; got != api.SessionStatusStarting {
+		t.Fatalf("a replica that does not lead moved the session to %s", got)
+	}
+	leading.Store(true)
+	h.waitStatus("s", api.SessionStatusError)
 }
 
 func TestCancelClosesWhatIsOpen(t *testing.T) {

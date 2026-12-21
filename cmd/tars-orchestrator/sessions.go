@@ -17,6 +17,7 @@ import (
 	"github.com/b0bby31/tars/internal/app"
 	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/leader"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/runtime/kube"
 	"github.com/b0bby31/tars/internal/store/postgres"
@@ -58,6 +59,7 @@ func runSessions() int {
 		SessionRetention:  days("TARS_SESSION_RETENTION_DAYS", 90),
 		FleetRetention:    6 * time.Hour,
 		InterruptTTL:      time.Duration(limit("TARS_INTERRUPT_TTL_SECONDS")) * time.Second,
+		RelayGrace:        time.Duration(limit("TARS_RELAY_GRACE_SECONDS")) * time.Second,
 	}}
 	storeName := "memory"
 	if url := os.Getenv("DATABASE_URL"); url != "" {
@@ -104,6 +106,7 @@ func runSessions() int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var leading func() bool
 	if path := os.Getenv("TARS_WORKSPACES_FILE"); path != "" {
 		workspaces, secrets, err := app.LoadWorkspaces(path, os.Getenv("TARS_INSECURE_WORKSPACES") == "true")
 		if err != nil {
@@ -125,6 +128,9 @@ func runSessions() int {
 			return 1
 		}
 		cfg.Kube, cfg.Profiles, agent = k, profiles, "kubernetes"
+		// One replica at a time reaps, prunes and reconciles claims.
+		leading = leader.Elect(ctx, k.Client, env("ORCHESTRATOR_NAMESPACE", "agent-orchestrator"), identity(), logger)
+		cfg.Engine.Leader = leading
 		if cfg.Workspaces != nil {
 			cfg.Workspaces.Unused = func(p api.Profile) bool { return !profiles.UsesWorkspace(p.Name) }
 		}
@@ -145,16 +151,15 @@ func runSessions() int {
 	}
 	a := app.New(cfg)
 	a.Start()
-	defer a.Close()
 	if cfg.Kube != nil {
-		go cfg.Kube.Run(ctx, time.Minute)
+		go cfg.Kube.Run(ctx, time.Minute, leading)
 	}
 	srv := &http.Server{Addr: addr, Handler: a.Handler, ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 2)
+	var internal *http.Server
 	if internalAddr != "" {
 		// The internal port: relays attach here. It is never the API's port.
-		internal := &http.Server{Addr: internalAddr, Handler: a.Internal, ReadHeaderTimeout: 10 * time.Second}
-		defer internal.Close()
+		internal = &http.Server{Addr: internalAddr, Handler: a.Internal, ReadHeaderTimeout: 10 * time.Second}
 		go func() {
 			if err := internal.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				failed <- err
@@ -167,30 +172,48 @@ func runSessions() int {
 			failed <- err
 		}
 	}()
+	code := 0
 	select {
 	case err := <-failed:
 		logger.Error("server failed", "error", err)
-		return 1
+		code = 1
 	case <-ctx.Done():
 	}
-	// Streams never end by themselves, so shutdown does not wait for them.
+	// In this order: no relay is taken in any more; every session's worker
+	// stores what it has and lets its relay go, to attach to a replica that
+	// stays; then the API stops. Streams never end by themselves, so that
+	// last step does not wait for them: clients reconnect elsewhere.
+	if internal != nil {
+		_ = internal.Close()
+	}
+	a.Close()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdown); err != nil {
 		_ = srv.Close()
 	}
-	return 0
+	return code
+}
+
+// identity names this replica among the others.
+func identity() string {
+	if name := os.Getenv("POD_NAME"); name != "" {
+		return name
+	}
+	host, _ := os.Hostname()
+	return host + "-" + strconv.Itoa(os.Getpid())
+}
+
+func env(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
 }
 
 // kubeRuntime builds the Kubernetes runtime and the profile source it and
 // the engine share.
 func kubeRuntime(ctx context.Context, logger *slog.Logger, workspaceSecrets map[string]string) (*kube.Runtime, *kube.Profiles, error) {
-	env := func(name, def string) string {
-		if v := os.Getenv(name); v != "" {
-			return v
-		}
-		return def
-	}
 	restConfig, err := loadKubeConfig()
 	if err != nil {
 		return nil, nil, err

@@ -2,7 +2,7 @@
 
 The orchestrator runs two or more replicas with no sticky sessions. All state the API requires is in PostgreSQL; replicas hold only connections.
 
-**Today:** one replica, and the worker loop assumes it.
+**Today:** built, and shown by the [chaos tests](../operations/testing.md#chaos-tests) with two replicas on one PostgreSQL. Not yet run on a cluster.
 
 ## What a replica holds
 
@@ -10,7 +10,7 @@ The orchestrator runs two or more replicas with no sticky sessions. All state th
 | --- | --- |
 | Client SSE connections | Client reconnects with `Last-Event-ID` to any replica. |
 | Relay WebSockets | Relay reconnects to any replica and replays. |
-| Translator state | Reloaded from the session row. |
+| Worker state: what is open, the turn's usage and result, held questions, the ACP link's ids | Stored on the session row in every worker transaction, with the relay `seq` it reflects. The next worker starts from it. |
 | Run-timeout timers | The reaper enforces deadlines from the database. |
 
 ## Routing between replicas
@@ -27,9 +27,11 @@ The relay keeps the harness alive across orchestrator restarts and makes deliver
 - It buffers unacknowledged harness output and replays it after reconnecting.
 - **A full buffer means backpressure, never drop:** it stops reading the harness.
 - **Acknowledge after commit.** The orchestrator stores the last applied relay `seq` in the transaction that writes the events, so a replayed frame is recognised and skipped.
-- **Orchestrator → Brain is idempotent.** JSON-RPC ids derive from the command row, and the relay drops an id it has already forwarded.
+- **Orchestrator → Brain is idempotent.** The handshake and each prompt use fixed JSON-RPC ids (`tars-prompt:<runId>`), and the relay drops a request or an answer whose id it has already forwarded. A new worker repeats what the last one may not have sent.
+- **The close code says what next.** `1012`: attach again. `1000` or `1011`: the session is over; stop the harness. Anything else is a lost connection: retry with backoff for 10 minutes, then give up.
+- **A lost link has a grace period.** The session row records when its link dropped. If no relay attaches within `TARS_RELAY_GRACE_SECONDS` (60), the reaper fails the session with `AGENT_LOST`.
 
-This covers orchestrator failure. If the `brain` container dies, the buffer and the in-flight turn are lost: the run ends with `RUN_ERROR` and the session [rehydrates](../protocols/acp-bridge.md#runs-and-prompt-turns).
+This covers orchestrator failure. If the `brain` container dies, the buffer and the in-flight turn are lost: the run ends with `RUN_ERROR`. A relay that attaches with no harness for a session that had one fails it at once. Until [hibernation](../implementation-plan.md) lands the session ends in `error` instead of rehydrating.
 
 ## Leader-only work
 
@@ -37,7 +39,8 @@ One replica, chosen by a Kubernetes `Lease`, runs lifecycle reaping, reconciliat
 
 ## Rolling upgrades
 
-- On `SIGTERM` a replica stops accepting connections, closes relays so they reconnect elsewhere, and flushes client streams.
+- On `SIGTERM` a replica stops accepting relays, then each worker stores its state and closes its relay with `1012` so it attaches elsewhere, then the API stops. Clients reconnect.
+- The release keeps `unavailable: 0`, so a replica is always there to take the relays.
 - Migrations are additive within a release.
 - The relay envelope is versioned separately, since sandboxes started under one orchestrator release keep running under the next.
 

@@ -491,13 +491,16 @@ func (r *Runtime) Reconcile(ctx context.Context) error {
 	return nil
 }
 
-// Run reconciles now and then until ctx is done.
-func (r *Runtime) Run(ctx context.Context, every time.Duration) {
+// Run reconciles now and then until ctx is done. With leading set, only
+// while it says this replica is the one to do so.
+func (r *Runtime) Run(ctx context.Context, every time.Duration, leading func() bool) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		if err := r.Reconcile(ctx); err != nil && ctx.Err() == nil {
-			r.log().Warn("reconcile sandbox claims", "error", err)
+		if leading == nil || leading() {
+			if err := r.Reconcile(ctx); err != nil && ctx.Err() == nil {
+				r.log().Warn("reconcile sandbox claims", "error", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
