@@ -3,7 +3,7 @@ jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 
 info:
   title: Agent Orchestration API
-  version: 1.0.0
+  version: 1.1.0
   summary: Machine-readable contract for docs/api/api-spec.md (v1).
   description: |
     This document is the machine-readable companion of [api-spec.md](./api-spec.md).
@@ -97,6 +97,130 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Discovery]
+      operationId: createWorkspace
+      summary: Register a Git repository.
+      description: Requires the workspaceManagement capability.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WorkspaceCreate" }
+      responses:
+        "201":
+          description: Registered workspace.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Workspace" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /workspaces/{workspaceId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceIdPath"
+    get:
+      tags: [Discovery]
+      operationId: getWorkspace
+      summary: Get a configured or registered workspace.
+      description: Requires the workspaceManagement capability.
+      responses:
+        "200":
+          description: Workspace details.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Workspace" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Discovery]
+      operationId: patchWorkspace
+      summary: Update a registration for future sessions.
+      description: Requires the workspaceManagement capability.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WorkspacePatch" }
+      responses:
+        "200":
+          description: Updated workspace.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Workspace" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Discovery]
+      operationId: deleteWorkspace
+      summary: Unregister a repository for future sessions.
+      description: Requires the workspaceManagement capability.
+      responses:
+        "204":
+          description: Workspace unregistered.
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /workspaces/{workspaceId}/branches:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceIdPath"
+    get:
+      tags: [Discovery]
+      operationId: listWorkspaceBranches
+      summary: List branch names for a registered repository.
+      description: Requires the workspaceManagement capability.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of branch names.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkspaceBranches" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+
+  /workspaces/{workspaceId}/status:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceIdPath"
+    get:
+      tags: [Discovery]
+      operationId: getWorkspaceStatus
+      summary: Check branch access for a registered repository.
+      description: Requires the workspaceManagement capability.
+      responses:
+        "200":
+          description: Repository access status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkspaceStatus" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 
   /interrupts:
     get:
@@ -632,6 +756,11 @@ components:
       scheme: bearer
 
   parameters:
+    WorkspaceIdPath:
+      name: workspaceId
+      in: path
+      required: true
+      schema: { type: string }
     SessionIdPath:
       name: sessionId
       in: path
@@ -717,6 +846,7 @@ components:
         | `UNAUTHENTICATED` | 401 |
         | `FORBIDDEN` | 403 |
         | `NOT_FOUND` | 404 |
+        | `WORKSPACE_EXISTS` | 409 |
         | `SESSION_CLOSED` | 409 |
         | `RUN_ALREADY_ACTIVE` | 409 |
         | `RUN_NOT_ACTIVE` | 409 |
@@ -729,12 +859,14 @@ components:
         | `CONCURRENCY_LIMIT` | 429 |
         | `INTERNAL_ERROR` | 500 |
         | `CAPABILITY_UNSUPPORTED` | 501 |
+        | `REPOSITORY_UNAVAILABLE` | 503 |
       type: string
       examples:
         - INVALID_INPUT
         - UNAUTHENTICATED
         - FORBIDDEN
         - NOT_FOUND
+        - WORKSPACE_EXISTS
         - SESSION_CLOSED
         - RUN_ALREADY_ACTIVE
         - RUN_NOT_ACTIVE
@@ -747,6 +879,7 @@ components:
         - CONCURRENCY_LIMIT
         - INTERNAL_ERROR
         - CAPABILITY_UNSUPPORTED
+        - REPOSITORY_UNAVAILABLE
 
     ErrorEnvelope:
       type: object
@@ -794,6 +927,9 @@ components:
             hibernation: { type: boolean }
             interrupts: { type: boolean }
             workspaces: { type: boolean }
+            workspaceManagement:
+              description: Optional in v1.1. Absent means the registry is read-only.
+              type: boolean
             artifacts: { type: boolean }
             historyEditing:
               description: Reserved; MUST be `false` in v1.
@@ -870,7 +1006,42 @@ components:
           description: Remote repository URL for `git_remote`; absolute path for `local_path`.
           type: string
         defaultRef: { type: string }
+        managed:
+          description: True for API registrations. Configured workspaces omit this field.
+          type: boolean
         metadata: { type: object }
+
+    WorkspaceCreate:
+      type: object
+      additionalProperties: false
+      required: [name, location]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        location: { type: string, format: uri, description: Credential-free HTTPS Git repository URL. }
+        defaultRef: { type: string, minLength: 1, maxLength: 200 }
+
+    WorkspacePatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        defaultRef: { type: string, minLength: 1, maxLength: 200 }
+
+    WorkspaceStatus:
+      type: object
+      required: [accessible]
+      properties:
+        accessible: { type: boolean, description: The backend can list branches with its repository credentials. }
+
+    WorkspaceBranches:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { type: string }
+        nextCursor: { type: string }
 
     WorkspaceList:
       type: object
