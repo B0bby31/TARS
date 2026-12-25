@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -51,6 +52,10 @@ type Runner struct {
 	// Reconnect is how long the relay keeps trying to reach an orchestrator
 	// before it gives up. Zero means DefaultReconnect.
 	Reconnect time.Duration
+	// Linger is how long, once its harness has ended, the relay waits for
+	// an orchestrator that has taken it in to store what the harness said
+	// last. Zero means DefaultLinger.
+	Linger time.Duration
 	// Stderr receives the harness's diagnostics; nil means os.Stderr.
 	Stderr io.Writer
 	// Trace, when set, receives every ACP message, one a line, prefixed
@@ -64,6 +69,13 @@ const (
 	DefaultBufferBytes = 32 << 20
 	// DefaultReconnect is how long a relay looks for an orchestrator.
 	DefaultReconnect = 10 * time.Minute
+	// DefaultLinger is how long a relay whose harness has ended waits for
+	// its last output to be stored.
+	DefaultLinger = 5 * time.Second
+	// maxSeen is how many requests and answers a relay remembers having
+	// passed on. An orchestrator repeats only what belongs to the turn in
+	// flight, so the oldest are safe to forget.
+	maxSeen = 4096
 )
 
 // errFinal wraps a reason for which the relay stops for good.
@@ -91,15 +103,24 @@ type run struct {
 	// starts twice.
 	started bool
 	stdin   io.WriteCloser
-	// early holds what arrived for the harness before it was running.
-	early [][]byte
-	hm    sync.Mutex // one write to the harness at a time
+	// input holds what the harness is still to be given, in order. The
+	// connection's reader only ever adds to it: a harness that is slow to
+	// take its input, or not up yet, must not keep the relay from reading
+	// what the orchestrator sends, acknowledgements among it.
+	input      [][]byte
+	inputBytes int
 	// seen holds the JSON-RPC requests and answers already passed to the
-	// harness. An orchestrator that takes a session over repeats what the
-	// one before it may or may not have sent.
-	seen map[string]struct{}
-	// ended receives why the harness, or its start, is over.
-	ended chan error
+	// harness, and seenRing the newest maxSeen of them in the order they
+	// came. An orchestrator that takes a session over repeats what the one
+	// before it may or may not have sent.
+	seen     map[string]struct{}
+	seenRing []string
+	seenAt   int
+	// exited is closed when the harness, or its start, is over, and exit
+	// says why.
+	exited   chan struct{}
+	exitOnce sync.Once
+	exit     error
 
 	tm sync.Mutex // one trace line at a time
 }
@@ -111,7 +132,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	if len(r.Harness) == 0 {
 		return errors.New("relay: no harness command")
 	}
-	s := &run{r: r, log: r.Logger, seen: map[string]struct{}{}, ended: make(chan error, 1)}
+	s := &run{r: r, log: r.Logger, seen: map[string]struct{}{}, exited: make(chan struct{})}
 	if s.log == nil {
 		s.log = slog.Default()
 	}
@@ -261,10 +282,13 @@ func (s *run) connect() (bool, error) {
 		return false, err
 	}
 
-	// The orchestrator's frames. Reading never waits on the harness's
-	// start, so pings are answered throughout.
+	// The orchestrator's frames. Reading never waits on the harness, be it
+	// for its start or for it to take its input, so pings are answered and
+	// acknowledgements taken throughout.
 	gone := make(chan error, 1)
+	taken := make(chan struct{})
 	go func() {
+		resumed := false
 		for {
 			var f Frame
 			_, raw, err := ws.ReadMessage()
@@ -278,13 +302,18 @@ func (s *run) connect() (bool, error) {
 			}
 			switch {
 			case f.LastAckedSeq != nil:
+				if resumed {
+					continue // one sender a connection
+				}
 				// Taken in: everything after this is wanted, again or for
 				// the first time.
 				if err := s.resume(*f.LastAckedSeq, mine, write); err != nil {
 					gone <- final(err)
 					return
 				}
+				resumed = true
 				reached.Store(true)
+				close(taken)
 			case f.Ack != nil:
 				s.ack(*f.Ack)
 			case f.Start != nil:
@@ -297,28 +326,61 @@ func (s *run) connect() (bool, error) {
 			}
 		}
 	}()
-
-	select {
-	case err := <-s.ended:
-		// Give what the harness said last a moment to get out.
-		s.drain(time.Second)
-		return reached.Load(), leave(err)
-	case <-s.ctx.Done():
-		s.stopHarness()
-		return reached.Load(), leave(s.ctx.Err())
-	case err := <-gone:
+	// lost is what a connection that ended means for the relay.
+	lost := func(err error) error {
 		var fin errFinal
 		if errors.As(err, &fin) {
 			s.stopHarness()
-			return reached.Load(), leave(fin.error)
+			return leave(fin.error)
 		}
 		// How the orchestrator closed says whether to come back.
 		var ce *websocket.CloseError
 		if errors.As(err, &ce) && (ce.Code == CloseEnded || ce.Code == CloseRefused) {
 			s.stopHarness()
-			return reached.Load(), final(fmt.Errorf("the orchestrator ended the session: %s", ce.Text))
+			return final(fmt.Errorf("the orchestrator ended the session: %s", ce.Text))
 		}
-		return reached.Load(), err
+		return err
+	}
+
+	select {
+	case <-s.exited:
+	case <-s.ctx.Done():
+		s.stopHarness()
+		return reached.Load(), leave(s.ctx.Err())
+	case err := <-gone:
+		return reached.Load(), lost(err)
+	}
+	// The harness is over. What it said last is still owed: the relay stays
+	// until an orchestrator has taken it in and stored that, or has had its
+	// time to. A connection lost before then is tried again.
+	select {
+	case <-taken:
+	case <-s.ctx.Done():
+		return reached.Load(), leave(s.ctx.Err())
+	case err := <-gone:
+		return reached.Load(), lost(err)
+	}
+	linger := s.r.Linger
+	if linger <= 0 {
+		linger = DefaultLinger
+	}
+	timeout := time.After(linger)
+	for {
+		s.mu.Lock()
+		stored := len(s.buf) == 0
+		s.mu.Unlock()
+		if stored {
+			return true, leave(s.exit)
+		}
+		select {
+		case <-timeout:
+			return true, leave(s.exit)
+		case <-s.ctx.Done():
+			return true, leave(s.ctx.Err())
+		case err := <-gone:
+			return true, lost(err)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
 
@@ -343,21 +405,22 @@ func (s *run) resume(from int64, mine int, write func(Frame) error) error {
 				s.mu.Unlock()
 				return
 			}
-			var f Frame
-			found := false
-			for i := range s.buf {
-				if s.buf[i].Seq == next {
-					f, found = s.buf[i], true
-					break
-				}
+			// The buffer holds consecutive numbers, so a frame's place in
+			// it follows from its number. What is below the first has been
+			// acknowledged and needs no sending.
+			first := s.seq + 1
+			if len(s.buf) > 0 {
+				first = s.buf[0].Seq
 			}
+			if next < first {
+				next = first
+				s.mu.Unlock()
+				continue
+			}
+			f := s.buf[next-first]
 			s.mu.Unlock()
-			// An acknowledged frame is gone from the buffer: it needs no
-			// sending.
-			if found {
-				if err := write(f); err != nil {
-					return // the reader notices too
-				}
+			if err := write(f); err != nil {
+				return // the reader notices too
 			}
 			next++
 		}
@@ -365,19 +428,15 @@ func (s *run) resume(from int64, mine int, write func(Frame) error) error {
 	return nil
 }
 
-// drain waits until the buffer is empty, the connection is gone or the time
-// is up.
-func (s *run) drain(limit time.Duration) {
-	deadline := time.Now().Add(limit)
-	for time.Now().Before(deadline) {
+// end records why the harness, or its start, is over.
+func (s *run) end(err error) {
+	s.exitOnce.Do(func() {
 		s.mu.Lock()
-		empty := len(s.buf) == 0
+		s.exit = err
+		close(s.exited)
+		s.cond.Broadcast()
 		s.mu.Unlock()
-		if empty {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	})
 }
 
 // start prepares the workspace and starts the harness, once.
@@ -392,70 +451,81 @@ func (s *run) start(start Start) {
 	go func() {
 		if s.r.Prepare != nil {
 			if err := s.r.Prepare(s.ctx, start); err != nil {
-				s.ended <- fmt.Errorf("prepare the workspace: %w", err)
+				s.end(fmt.Errorf("prepare the workspace: %w", err))
 				return
 			}
 		}
-		if err := s.runHarness(); err != nil {
-			s.ended <- err
-		}
+		s.end(s.runHarness())
 	}()
 }
 
 // runHarness starts the harness and reads it until it ends.
 func (s *run) runHarness() error {
 	r := s.r
-	cmd := exec.Command(r.Harness[0], r.Harness[1:]...)
-	cmd.Dir, cmd.Env = r.Dir, r.Env
-	cmd.Stderr = r.Stderr
-	if cmd.Stderr == nil {
-		cmd.Stderr = os.Stderr
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start the harness: %w", err)
-	}
-	// However often it is asked to, the harness is stopped and reaped once.
-	var once sync.Once
-	var exit error
-	halt := func() error {
-		once.Do(func() { exit = stop(cmd, stdin) })
-		return exit
-	}
-	s.log.Info("harness started", "command", r.Harness[0], "pid", cmd.Process.Pid)
+	// The socket is there before anything that could look for it.
 	if r.ResultSocket != "" {
 		err := resulttool.Listen(s.ctx, r.ResultSocket, func(result json.RawMessage) error {
 			s.trace("< result", result)
 			return s.enqueue(Frame{Result: result})
 		})
 		if err != nil {
-			_ = halt()
 			return fmt.Errorf("listen for results: %w", err)
 		}
 	}
-	// What was sent while the workspace was prepared goes first.
-	s.hm.Lock()
+	cmd := exec.Command(r.Harness[0], r.Harness[1:]...)
+	cmd.Dir, cmd.Env = r.Dir, r.Env
+	cmd.Stderr = r.Stderr
+	if cmd.Stderr == nil {
+		cmd.Stderr = os.Stderr
+	}
+	// A process group of its own, so that what the harness starts can be
+	// stopped with it; and no waiting on what such a process holds open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	// The harness writes to a pipe of the relay's own. Wait closes the pipes
+	// it made itself, and would cut off whoever still reads one.
+	stdout, theirs, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer stdout.Close()
+	cmd.Stdout = theirs
+	err = cmd.Start()
+	_ = theirs.Close()
+	if err != nil {
+		return fmt.Errorf("start the harness: %w", err)
+	}
+	s.log.Info("harness started", "command", r.Harness[0], "pid", cmd.Process.Pid)
+	group := -cmd.Process.Pid
+	reaped := make(chan struct{})
+	var exit error
+	go func() {
+		exit = cmd.Wait()
+		// Whatever it started goes with it, and with that the last hold on
+		// its output, whose end the reader below waits for.
+		_ = syscall.Kill(group, syscall.SIGKILL)
+		close(reaped)
+	}()
+	// halt ends the harness: closing its input is how an ACP agent is asked
+	// to leave, and it is killed, with all it started, if it does not.
+	halt := func() error {
+		_ = stdin.Close()
+		select {
+		case <-reaped:
+		case <-time.After(3 * time.Second):
+			_ = syscall.Kill(group, syscall.SIGKILL)
+			<-reaped
+		}
+		return exit
+	}
 	s.mu.Lock()
 	s.stdin = stdin
-	early := s.early
-	s.early = nil
 	s.mu.Unlock()
-	for _, msg := range early {
-		s.trace(">", msg)
-		if _, err := stdin.Write(append(msg, '\n')); err != nil {
-			s.hm.Unlock()
-			_ = halt()
-			return fmt.Errorf("write to the harness: %w", err)
-		}
-	}
-	s.hm.Unlock()
+	go s.feed(stdin)
 	go func() {
 		<-s.ctx.Done()
 		_ = halt()
@@ -482,6 +552,31 @@ func (s *run) runHarness() error {
 	}
 }
 
+// feed writes the harness its input, in order, as fast as it takes it.
+func (s *run) feed(stdin io.Writer) {
+	for {
+		s.mu.Lock()
+		for len(s.input) == 0 && s.ctx.Err() == nil && s.exit == nil {
+			s.cond.Wait()
+		}
+		if s.ctx.Err() != nil || s.exit != nil {
+			s.mu.Unlock()
+			return
+		}
+		msg := s.input[0]
+		s.input = s.input[1:]
+		s.inputBytes -= len(msg)
+		s.mu.Unlock()
+		s.trace(">", msg)
+		if _, err := stdin.Write(append(msg, '\n')); err != nil {
+			// A harness that takes no input any more is of no use.
+			s.end(fmt.Errorf("write to the harness: %w", err))
+			s.stopHarness()
+			return
+		}
+	}
+}
+
 func (s *run) stopHarness() {
 	s.mu.Lock()
 	stdin := s.stdin
@@ -491,56 +586,50 @@ func (s *run) stopHarness() {
 	}
 }
 
-// toHarness passes a message on, unless it repeats a request or an answer
-// the harness already has.
+// toHarness queues a message for the harness, unless it repeats a request or
+// an answer the harness already has. It never waits for the harness.
 func (s *run) toHarness(payload json.RawMessage) error {
 	var msg struct {
 		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
 	}
 	_ = json.Unmarshal(payload, &msg)
+	limit := s.r.BufferBytes
+	if limit <= 0 {
+		limit = DefaultBufferBytes
+	}
 	s.mu.Lock()
-	stdin := s.stdin
+	defer s.mu.Unlock()
+	if len(s.input) > 0 && s.inputBytes+len(payload) > limit {
+		return fmt.Errorf("the harness has not taken %d bytes of input", s.inputBytes)
+	}
 	if len(msg.ID) > 0 && string(msg.ID) != "null" {
 		key := "a:" + string(msg.ID)
 		if msg.Method != "" {
 			key = "q:" + string(msg.ID)
 		}
 		if _, dup := s.seen[key]; dup {
-			s.mu.Unlock()
 			return nil
 		}
-		s.seen[key] = struct{}{}
+		s.remember(key)
 	}
-	if stdin == nil {
-		// The harness is not up yet; it gets this first when it is.
-		s.early = append(s.early, append([]byte(nil), payload...))
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-	s.hm.Lock()
-	defer s.hm.Unlock()
-	s.trace(">", payload)
-	if _, err := stdin.Write(append(append([]byte(nil), payload...), '\n')); err != nil {
-		return fmt.Errorf("write to the harness: %w", err)
-	}
+	s.input = append(s.input, append([]byte(nil), payload...))
+	s.inputBytes += len(payload)
+	s.cond.Broadcast()
 	return nil
 }
 
-// stop ends the harness: closing its input is how an ACP agent is asked to
-// leave, and it is killed if it does not.
-func stop(cmd *exec.Cmd, stdin io.Closer) error {
-	_ = stdin.Close()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(3 * time.Second):
-		_ = cmd.Process.Kill()
-		return <-done
+// remember notes that key was passed on, forgetting the oldest such note
+// when there are maxSeen of them. The caller holds s.mu.
+func (s *run) remember(key string) {
+	if len(s.seenRing) < maxSeen {
+		s.seenRing = append(s.seenRing, key)
+	} else {
+		delete(s.seen, s.seenRing[s.seenAt])
+		s.seenRing[s.seenAt] = key
+		s.seenAt = (s.seenAt + 1) % maxSeen
 	}
+	s.seen[key] = struct{}{}
 }
 
 func describe(err error) string {
