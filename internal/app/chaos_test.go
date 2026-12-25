@@ -62,6 +62,14 @@ type cluster struct {
 	next     int
 	front    int // the replica clients reach while it is up
 	pods     map[string]*exec.Cmd
+	// wires are the connections between relays and replicas that are up.
+	wires []net.Conn
+
+	// holdUp stops what relays send to replicas on its way, and holdDown
+	// what replicas send to relays. What is held is delivered when the
+	// hold ends, unless cut has ended its connection first: then it is
+	// lost, as what a dying replica has not flushed is.
+	holdUp, holdDown atomic.Bool
 }
 
 // member is one replica of a cluster.
@@ -220,12 +228,47 @@ func (c *cluster) serve(ln net.Listener) {
 				return
 			}
 			defer backend.Close()
+			c.mu.Lock()
+			c.wires = append(c.wires, conn, backend)
+			c.mu.Unlock()
 			go func() {
-				_, _ = io.Copy(backend, conn)
+				wire(backend, conn, &c.holdUp)
 				backend.Close()
 			}()
-			_, _ = io.Copy(conn, backend)
+			wire(conn, backend, &c.holdDown)
 		}()
+	}
+}
+
+// wire copies from src to dst, keeping back what it has read while hold is
+// set.
+func wire(dst, src net.Conn, hold *atomic.Bool) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		for hold.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// cut ends every connection between a relay and a replica, with whatever is
+// held on them.
+func (c *cluster) cut() {
+	c.mu.Lock()
+	wires := c.wires
+	c.wires = nil
+	c.mu.Unlock()
+	for _, w := range wires {
+		_ = w.Close()
 	}
 }
 
@@ -683,6 +726,131 @@ func TestListenerDrops(t *testing.T) {
 	body["messages"] = append(history, body["messages"].([]any)...)
 	c.submit(body)
 	if fs := c.follow("chaos-listen", "r2"); !strings.HasSuffix(textOf(fs), "last") {
+		t.Fatalf("the next run: %q", textOf(fs))
+	}
+}
+
+// TestKillReplicaBeforeTheTurnIsStored: the replica that started a run dies
+// before it stored anything of the turn: not even that the agent was
+// prompted. Everything the agent did meanwhile, a question included, is in
+// its relay. The next replica must start the turn again, get all of it, and
+// put the question to the client instead of refusing it.
+func TestKillReplicaBeforeTheTurnIsStored(t *testing.T) {
+	c := newCluster(t, 2, 1, nil, nil)
+	c.submit(prompt("chaos-early", "r1", "m1",
+		fakeharness.Step{SleepMs: 700}, fakeharness.Step{Say: "before "}, ask("deploy", fakeharness.Step{Say: "deployed"})))
+	holder := c.holder("chaos-early")
+	eventually(t, "the run to be under way", func() bool {
+		return c.any().get(t, "/v1/sessions/chaos-early")["status"] == "running"
+	})
+	// The agent has its prompt and has said nothing yet. From here on the
+	// replica hears nothing of it, so it stores nothing of the turn.
+	c.holdUp.Store(true)
+	time.Sleep(1200 * time.Millisecond) // the agent speaks, asks, and waits
+	c.end(holder, false)
+	c.cut()
+	c.holdUp.Store(false)
+
+	fs := c.follow("chaos-early", "r1")
+	if got := textOf(fs); got != "before " || terminals(fs, "r1") != 1 {
+		t.Fatalf("before the question the client read %q; %d terminal events", got, terminals(fs, "r1"))
+	}
+	ids := interruptIDs(t, fs)
+	if len(ids) != 1 {
+		t.Fatalf("the run stopped at %d questions", len(ids))
+	}
+	if other := c.holder("chaos-early"); other == holder {
+		t.Fatal("the dead replica still holds the session")
+	}
+	c.submit(c.any().resume(t, "chaos-early", "r2", allow(ids[0])))
+	fs = c.follow("chaos-early", "r2")
+	if got := textOf(fs); got != "before deployed" || terminals(fs, "r2") != 1 {
+		t.Fatalf("after the answer the client had read %q", got)
+	}
+	eventually(t, "the session to be idle", func() bool { return c.any().get(t, "/v1/sessions/chaos-early")["status"] == "idle" })
+}
+
+// TestKillReplicaWhileTheHarnessStarts: the replica that claimed a sandbox
+// dies in the middle of setting its harness up. The relay comes back to the
+// other replica with a harness that is running and a session that has no
+// link stored; that replica sets the harness up itself and the run goes on.
+func TestKillReplicaWhileTheHarnessStarts(t *testing.T) {
+	c := newCluster(t, 2, 1, nil, nil)
+	// The warm relay dialled once, and the first connection goes to the
+	// first replica. It hears nothing more of the relay: the harness's
+	// answer to initialize does not reach it.
+	c.holdUp.Store(true)
+	c.submit(prompt("chaos-start", "r1", "m1", counting(5, 20*time.Millisecond)...))
+	time.Sleep(700 * time.Millisecond) // claimed, started, initialize sent
+	if status := c.any().get(t, "/v1/sessions/chaos-start")["status"]; status != "starting" {
+		t.Fatalf("the session is %v while its harness cannot be heard", status)
+	}
+	c.end(0, false)
+	c.cut()
+	c.holdUp.Store(false)
+
+	fs := c.follow("chaos-start", "r1")
+	if got := textOf(fs); got != counted(5) || terminals(fs, "r1") != 1 {
+		t.Fatalf("the client read %q; %d terminal events", got, terminals(fs, "r1"))
+	}
+	if last := fs[len(fs)-1]; last.typ != "RUN_FINISHED" {
+		t.Fatalf("the run ended with %s %v", last.typ, last.data)
+	}
+	if c.holder("chaos-start") != 1 {
+		t.Fatal("the session is not held by the replica that is left")
+	}
+}
+
+// TestKillReplicaAfterAPartialCancel: a turn waits for two answers. The
+// client gives one and abandons the other, which abandons the turn. The
+// replica holding the agent gets as far as noting that the resuming run has
+// begun, and dies with the answers still on their way. The next replica
+// must tell the agent what the first meant to: that the turn is cancelled,
+// not that the one question was allowed.
+func TestKillReplicaAfterAPartialCancel(t *testing.T) {
+	c := newCluster(t, 2, 1, func(cfg *engine.Config) {
+		cfg.FlushInterval = 100 * time.Millisecond // both questions stop the run together
+		cfg.CancelGrace = 30 * time.Second         // the run is not closed over the agent's head
+	}, nil)
+	inner := ask("migrate", fakeharness.Step{Say: "migrated"})
+	outer := ask("deploy", fakeharness.Step{Say: "deployed"})
+	outer.Permission.Meanwhile = []fakeharness.Step{inner}
+	c.submit(prompt("chaos-partial", "r1", "m1", fakeharness.Step{Say: "before "}, outer))
+	fs := c.follow("chaos-partial", "r1")
+	ids := interruptIDs(t, fs)
+	if len(ids) != 2 {
+		t.Fatalf("the run stopped at %d questions, want both", len(ids))
+	}
+	holder := c.holder("chaos-partial")
+
+	// Nothing the replica says reaches the relay any more.
+	c.holdDown.Store(true)
+	abandon := map[string]any{"interruptId": ids[1], "status": "cancelled"}
+	c.submit(c.any().resume(t, "chaos-partial", "r2", allow(ids[0]), abandon))
+	eventually(t, "the resuming run to start", func() bool {
+		return c.any().get(t, "/v1/sessions/chaos-partial")["status"] == "running"
+	})
+	time.Sleep(600 * time.Millisecond) // the worker stores that the turn goes on
+	c.end(holder, false)
+	c.cut()
+	c.holdDown.Store(false)
+
+	fs = c.follow("chaos-partial", "r2")
+	last := fs[len(fs)-1]
+	outcome, _ := last.data["outcome"].(map[string]any)
+	if last.typ != "RUN_FINISHED" || outcome["type"] != "cancelled" || terminals(fs, "r2") != 1 {
+		t.Fatalf("the resuming run ended with %s %v", last.typ, last.data)
+	}
+	if got := textOf(fs); got != "before " {
+		t.Fatalf("the agent went on after its turn was abandoned: the client read %q", got)
+	}
+	// The agent has ended its turn and takes the next.
+	eventually(t, "the session to be idle", func() bool { return c.any().get(t, "/v1/sessions/chaos-partial")["status"] == "idle" })
+	history, _ := c.any().get(t, "/v1/sessions/chaos-partial/messages")["messages"].([]any)
+	body := prompt("chaos-partial", "r3", "m3", fakeharness.Step{Say: "still here"})
+	body["messages"] = append(history, body["messages"].([]any)...)
+	c.submit(body)
+	if fs := c.follow("chaos-partial", "r3"); !strings.HasSuffix(textOf(fs), "still here") || terminals(fs, "r3") != 1 {
 		t.Fatalf("the next run: %q", textOf(fs))
 	}
 }
