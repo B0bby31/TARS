@@ -11,16 +11,10 @@ spec:
     matchLabels:
       app.kubernetes.io/name: tars-orchestrator
   ingress:
-    # Kubelet probes, and whatever the cluster puts in front of the API.
+    # Kubelet probes. Whatever the cluster puts in front of the API needs a
+    # rule of its own here: fromEndpoints of its namespace, to port 8080.
     - fromEntities:
         - host
-    - fromEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: monitoring
-      toPorts:
-        - ports:
-            - port: "8080"
-              protocol: TCP
     - fromEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: agent-sandboxes
@@ -58,6 +52,16 @@ spec:
         - ports:
             - port: "5432"
               protocol: TCP
+    # The artifact store: the orchestrator asks it for the size of what was
+    # uploaded. This is a store outside the cluster, over TLS; for one
+    # inside, name its pods with toEndpoints and its port instead. Without
+    # artifacts (no tars-artifact-store Secret), remove the rule.
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
 ---
 # Anything in agent-sandboxes that no other policy selects gets no access,
 # so a mislabelled pod is cut off instead of unrestricted.
@@ -73,8 +77,10 @@ spec:
   egress:
     - {}
 ---
-# Session sandboxes: nothing in; out to DNS, the internet over TLS, and the
-# orchestrator's internal port.
+# Session sandboxes: nothing in but the kubelet's probe of Hands; out to
+# DNS, the internet over TLS, and the orchestrator's internal port. Uploads
+# of artifacts go to the store directly: one that is not on the internet
+# over TLS needs a rule here too.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -85,7 +91,14 @@ spec:
     matchLabels:
       tars.io/role: session-sandbox
   ingress:
-    - {}
+    # The node probes Hands' readiness. Cilium admits the local host by
+    # default, but not where it runs with --allow-localhost=policy.
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
   egress:
     - toEndpoints:
         - matchLabels:

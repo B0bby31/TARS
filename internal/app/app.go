@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/b0bby31/tars/internal/acp"
@@ -122,6 +123,11 @@ type App struct {
 	Runtime *inprocess.Runtime
 	local   *local.Runtime
 	store   store.Store
+	log     *slog.Logger
+	// synced reports whether the profiles have been listed; nil for
+	// profiles that are simply there.
+	synced   func() bool
+	draining atomic.Bool
 
 	mu         sync.Mutex
 	controlURL string
@@ -248,12 +254,18 @@ func New(cfg Config) *App {
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}
-	a := &App{store: st, controlURL: cfg.ControlURL}
+	a := &App{store: st, controlURL: cfg.ControlURL, log: cfg.Logger}
+	if a.log == nil {
+		a.log = slog.Default()
+	}
+	if p, ok := profiles.(interface{ Synced() bool }); ok {
+		a.synced = p.Synced
+	}
 	internal := http.NewServeMux()
 	// Probes go to the internal port: the API's port answers only the API.
-	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }
-	internal.HandleFunc("GET /healthz", ok)
-	internal.HandleFunc("GET /readyz", ok)
+	// Alive is that the process answers: restarting it mends no database.
+	internal.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	internal.HandleFunc("GET /readyz", a.readyz)
 	var rt engine.Runtime
 	if l := cfg.Local; l != nil {
 		a.local = &local.Runtime{
@@ -346,6 +358,60 @@ func (s sessions) Annotate(ctx context.Context, id string, runtime map[string]an
 	return s.engine.Annotate(ctx, id, runtime)
 }
 
+func (s sessions) AnnotateIf(ctx context.Context, id string, expect, runtime map[string]any) (bool, error) {
+	merged := false
+	// Under the session's lock, like every change of the engine's; this one
+	// touches nothing the engine derives from a session.
+	err := s.store.WithSession(ctx, id, func(tx store.SessionTx) error {
+		sess := tx.Session()
+		if sess == nil {
+			return store.ErrNotFound
+		}
+		if merged = kube.Expected(sess.Runtime, expect); !merged {
+			return nil
+		}
+		next := make(map[string]any, len(sess.Runtime)+len(runtime))
+		for k, v := range sess.Runtime {
+			next[k] = v
+		}
+		for k, v := range runtime {
+			next[k] = v
+		}
+		sess.Runtime = next
+		tx.PutSession(sess)
+		return nil
+	})
+	return merged && err == nil, err
+}
+
+// readyz answers the readiness probe: a replica takes requests while it is
+// not shutting down, its profiles have been listed and its store answers.
+func (a *App) readyz(w http.ResponseWriter, r *http.Request) {
+	why := ""
+	switch {
+	case a.draining.Load():
+		why = "shutting down"
+	case a.synced != nil && !a.synced():
+		why = "profiles and warm pools are not listed yet"
+	default:
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if _, _, err := a.store.FleetWatermark(ctx); err != nil {
+			a.log.Warn("not ready: the store does not answer", "error", err)
+			why = "the store does not answer"
+		}
+	}
+	if why != "" {
+		http.Error(w, why, http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Drain makes the replica answer its readiness probe with no, so that it is
+// sent no new requests while it finishes those it has.
+func (a *App) Drain() { a.draining.Store(true) }
+
 // Start runs the engine's loops.
 func (a *App) Start() { a.Engine.Start() }
 
@@ -356,11 +422,18 @@ func (a *App) Abort() {
 	a.store.Close()
 }
 
-// Close stops the engine and closes the store.
-func (a *App) Close() {
+// Stop stops the engine and its agents. The store stays open: requests
+// still under way read and write it until Close.
+func (a *App) Stop() {
 	a.Engine.Stop()
 	if a.local != nil {
 		a.local.Close()
 	}
+}
+
+// Close stops the engine and closes the store. Whatever serves Handler and
+// Internal must have stopped before.
+func (a *App) Close() {
+	a.Stop()
 	a.store.Close()
 }

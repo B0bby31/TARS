@@ -7,16 +7,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
@@ -28,8 +32,11 @@ import (
 
 const ns = "agent-sandboxes"
 
-// sessions is an in-memory Sessions.
+// sessions is an in-memory Sessions. One lock for all of them stands in
+// for the store's lock on each.
 type sessions map[string]*store.Session
+
+var sessionsMu sync.Mutex
 
 func (m sessions) GetSession(_ context.Context, id string) (*store.Session, error) {
 	if s, ok := m[id]; ok {
@@ -52,15 +59,33 @@ func (m sessions) Annotate(_ context.Context, id string, runtime map[string]any)
 	return nil
 }
 
+func (m sessions) AnnotateIf(ctx context.Context, id string, expect, runtime map[string]any) (bool, error) {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	s, ok := m[id]
+	if !ok {
+		return false, store.ErrNotFound
+	}
+	if !Expected(s.Runtime, expect) {
+		return false, nil
+	}
+	return true, m.Annotate(ctx, id, runtime)
+}
+
 // tokens maps a bearer token to the review the API server would give.
 type tokens map[string]authnv1.TokenReviewStatus
 
+// podToken is a token of a pod made by sandboxPod.
 func podToken(pod, audience string) authnv1.TokenReviewStatus {
+	return tokenOf(pod, "uid-"+pod, audience)
+}
+
+func tokenOf(pod, uid, audience string) authnv1.TokenReviewStatus {
 	return authnv1.TokenReviewStatus{
 		Authenticated: true, Audiences: []string{audience},
 		User: authnv1.UserInfo{
-			Username: "system:serviceaccount:" + ns + ":tars-sandbox",
-			Extra:    map[string]authnv1.ExtraValue{podNameKey: {pod}},
+			Username: "system:serviceaccount:" + ns + ":" + DefaultServiceAccount,
+			Extra:    map[string]authnv1.ExtraValue{podNameKey: {pod}, podUIDKey: {uid}},
 		},
 	}
 }
@@ -99,10 +124,14 @@ func newRuntime(t *testing.T, ss sessions, tk tokens, objects ...runtime.Object)
 	}
 }
 
+// sandboxPod is a pod as the sandbox controller makes it, with UID uid-<name>.
 func sandboxPod(name, sandbox string) *corev1.Pod {
+	controller := true
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, OwnerReferences: []metav1.OwnerReference{{Kind: "Sandbox", Name: sandbox}}},
-		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "brain"}, {Name: "hands"}}},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name), OwnerReferences: []metav1.OwnerReference{
+			{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "Sandbox", Name: sandbox, Controller: &controller},
+		}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "brain"}, {Name: "hands"}}},
 	}
 }
 
@@ -153,6 +182,10 @@ func TestProvisionAndRelease(t *testing.T) {
 	}
 	pool, _, _ := unstructured.NestedString(claim.Object, "spec", "warmPoolRef", "name")
 	shutdown, _, _ := unstructured.NestedString(claim.Object, "spec", "lifecycle", "shutdownTime")
+	// Past its time the claim is deleted, not kept: the lifecycle's default is Retain.
+	if policy, _, _ := unstructured.NestedString(claim.Object, "spec", "lifecycle", "shutdownPolicy"); policy != "Delete" {
+		t.Errorf("shutdownPolicy = %q", policy)
+	}
 	if pool != "tars-worker" || shutdown != "2030-01-01T00:10:00Z" || claim.GetAnnotations()[AnnotationSession] != "s 1" || claim.GetLabels()[LabelSession] == "" {
 		t.Fatalf("claim = %v", claim.Object)
 	}
@@ -247,8 +280,14 @@ func TestAttachIdentity(t *testing.T) {
 	tk := tokens{
 		"brain":    podToken("pod-a", AudienceAttach),
 		"hands":    podToken("pod-a", AudienceWorkspace),
-		"no-pod":   {Authenticated: true, Audiences: []string{AudienceAttach}, User: authnv1.UserInfo{Username: "system:serviceaccount:" + ns + ":x"}},
-		"other-ns": {Authenticated: true, Audiences: []string{AudienceAttach}, User: authnv1.UserInfo{Username: "system:serviceaccount:default:x", Extra: map[string]authnv1.ExtraValue{podNameKey: {"pod-a"}}}},
+		"no-pod":   {Authenticated: true, Audiences: []string{AudienceAttach}, User: authnv1.UserInfo{Username: "system:serviceaccount:" + ns + ":tars-sandbox"}},
+		"other-ns": {Authenticated: true, Audiences: []string{AudienceAttach}, User: authnv1.UserInfo{Username: "system:serviceaccount:default:tars-sandbox", Extra: map[string]authnv1.ExtraValue{podNameKey: {"pod-a"}, podUIDKey: {"uid-pod-a"}}}},
+		// Another service account of the sandbox namespace, a token without
+		// a UID, the token of an earlier pod of that name, and of no pod.
+		"other-sa":  {Authenticated: true, Audiences: []string{AudienceAttach}, User: authnv1.UserInfo{Username: "system:serviceaccount:" + ns + ":default", Extra: map[string]authnv1.ExtraValue{podNameKey: {"pod-a"}, podUIDKey: {"uid-pod-a"}}}},
+		"no-uid":    {Authenticated: true, Audiences: []string{AudienceAttach}, User: authnv1.UserInfo{Username: "system:serviceaccount:" + ns + ":tars-sandbox", Extra: map[string]authnv1.ExtraValue{podNameKey: {"pod-a"}}}},
+		"stale-uid": tokenOf("pod-a", "uid-of-an-earlier-pod-a", AudienceAttach),
+		"gone":      podToken("pod-gone", AudienceAttach),
 	}
 	r := newRuntime(t, ss, tk, sandboxPod("pod-a", "sandbox-a"), sandboxPod("pod-warm", "sandbox-warm"))
 	auth := func(token string) (attach.Identity, error) {
@@ -259,7 +298,7 @@ func TestAttachIdentity(t *testing.T) {
 		return r.Authenticate(req)
 	}
 	// Only the Brain's token, bound to a pod of the sandbox namespace, attaches.
-	for _, bad := range []string{"", "unknown", "hands", "no-pod", "other-ns"} {
+	for _, bad := range []string{"", "unknown", "hands", "no-pod", "other-ns", "other-sa", "no-uid", "stale-uid", "gone"} {
 		if who, err := auth(bad); err == nil {
 			t.Errorf("token %q attached as %q", bad, who)
 		}
@@ -268,6 +307,15 @@ func TestAttachIdentity(t *testing.T) {
 	if err != nil || who != "pod-a" {
 		t.Fatalf("brain token: %q %v", who, err)
 	}
+	// A deployment may name the sandboxes' service account otherwise.
+	r.ServiceAccount = "default"
+	if _, err := auth("brain"); err == nil {
+		t.Error("a token of tars-sandbox attached where sandboxes run as default")
+	}
+	if who, err := auth("other-sa"); err != nil || who != "pod-a" {
+		t.Errorf("the configured service account: %q %v", who, err)
+	}
+	r.ServiceAccount = ""
 
 	// The pod's sandbox is unclaimed: the relay waits.
 	waiting, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
@@ -326,6 +374,12 @@ func TestSetup(t *testing.T) {
 	}
 	if _, err := r.Setup(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing session: %v", err)
+	}
+	// A profile that is not known, or no longer: no setup at all, rather
+	// than one without the profile's session meta.
+	r.Sandboxes = func(string) (Sandbox, bool) { return Sandbox{}, false }
+	if setup, err := r.Setup(ctx, "w"); err == nil {
+		t.Fatalf("a session of an unknown profile was set up: %+v", setup)
 	}
 }
 
@@ -413,11 +467,14 @@ func TestWorkspaceTokensOfSeveralRepositories(t *testing.T) {
 func TestWorkspaceTokenAfterResume(t *testing.T) {
 	ctx := context.Background()
 	ss := sessions{"s1": {ID: "s1", Profile: "worker", Status: api.SessionStatusStarting, Workspace: &api.SessionWorkspace{WorkspaceID: "ws_app"}}}
-	tk := tokens{"hands-a": podToken("pod-a", AudienceWorkspace), "hands-b": podToken("pod-b", AudienceWorkspace)}
+	tk := tokens{
+		"hands-a": tokenOf("pod-a", "uid-1", AudienceWorkspace), "hands-b": podToken("pod-b", AudienceWorkspace),
+		"hands-a2": tokenOf("pod-a", "uid-2", AudienceWorkspace), "hands-c": podToken("pod-c", AudienceWorkspace),
+	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "repo-token-app", Namespace: "agent-orchestrator"}, Data: map[string][]byte{"token": []byte("ghp_secret")}}
-	first, other := sandboxPod("pod-a", "sb-a"), sandboxPod("pod-b", "sb-a")
-	first.UID, other.UID = "uid-1", "uid-other"
-	r := newRuntime(t, ss, tk, secret, first, other)
+	first := sandboxPod("pod-a", "sb-a")
+	first.UID = "uid-1"
+	r := newRuntime(t, ss, tk, secret, first, sandboxPod("pod-b", "sb-a"))
 	if err := r.Provision(ctx, ss["s1"]); err != nil {
 		t.Fatal(err)
 	}
@@ -427,6 +484,9 @@ func TestWorkspaceTokenAfterResume(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		r.WorkspaceToken(rec, req)
+		if rec.Code == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") == "" {
+			t.Errorf("%s: asked to wait without Retry-After", token)
+		}
 		return rec.Code
 	}
 	if code := get("hands-a"); code != 200 {
@@ -441,7 +501,7 @@ func TestWorkspaceTokenAfterResume(t *testing.T) {
 	if err := pods.Delete(ctx, "pod-a", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if code := get("hands-a"); code != 403 {
+	if code := get("hands-a"); code != 401 {
 		t.Fatalf("a pod that is gone: %d", code)
 	}
 	second := sandboxPod("pod-a", "sb-a")
@@ -449,14 +509,246 @@ func TestWorkspaceTokenAfterResume(t *testing.T) {
 	if _, err := pods.Create(ctx, second, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if code := get("hands-a"); code != 200 {
+	// The token the earlier pod of that name left behind is not the new pod's.
+	if code := get("hands-a"); code != 401 {
+		t.Fatalf("the token of the pod before: %d", code)
+	}
+	if code := get("hands-a2"); code != 200 {
 		t.Fatalf("the pod the sandbox came back as: %d", code)
 	}
-	if code := get("hands-a"); code != 403 {
+	if code := get("hands-a2"); code != 403 {
 		t.Fatalf("the same pod again: %d", code)
 	}
 	if got := ss["s1"].Runtime["workspaceTokenIssuedToUID"]; got != "uid-2" {
 		t.Fatalf("issued to %v", got)
+	}
+
+	// Resumed as a pod of another name while the one before is still being
+	// deleted: asked to wait, not refused, and served once it is gone.
+	leaving := metav1.Now()
+	second.DeletionTimestamp, second.Finalizers = &leaving, []string{"example.com/slow"}
+	if _, err := pods.Update(ctx, second, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pods.Create(ctx, sandboxPod("pod-c", "sb-a"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if code := get("hands-c"); code != 503 {
+		t.Fatalf("while the pod before terminates: %d", code)
+	}
+	if err := pods.Delete(ctx, "pod-a", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if code := get("hands-c"); code != 200 {
+		t.Fatalf("once the pod before is gone: %d", code)
+	}
+}
+
+// reading is a Sessions whose readers all see the session before any of
+// them goes on, as concurrent requests on several replicas would.
+type reading struct {
+	sessions
+	mu      sync.Mutex
+	waiting int
+	all     chan struct{}
+	want    int
+}
+
+func (m *reading) GetSession(ctx context.Context, id string) (*store.Session, error) {
+	sessionsMu.Lock()
+	s, err := m.sessions.GetSession(ctx, id)
+	if err == nil {
+		s = s.Clone()
+	}
+	sessionsMu.Unlock()
+	m.mu.Lock()
+	if m.waiting++; m.waiting == m.want {
+		close(m.all)
+	}
+	m.mu.Unlock()
+	<-m.all
+	return s, err
+}
+
+// TestWorkspaceTokenIsIssuedOnce: requests that all find the token not yet
+// issued do not all get it.
+func TestWorkspaceTokenIsIssuedOnce(t *testing.T) {
+	ctx := context.Background()
+	const requests = 8
+	ss := sessions{"s1": {ID: "s1", Profile: "worker", Status: api.SessionStatusStarting, Workspace: &api.SessionWorkspace{WorkspaceID: "ws_app"}}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "repo-token-app", Namespace: "agent-orchestrator"}, Data: map[string][]byte{"token": []byte("ghp_secret")}}
+	r := newRuntime(t, ss, tokens{"hands-a": podToken("pod-a", AudienceWorkspace)}, secret, sandboxPod("pod-a", "sb-a"))
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sb-a")
+	r.Sessions = &reading{sessions: ss, all: make(chan struct{}), want: requests}
+	codes := make(chan int, requests)
+	for i := 0; i < requests; i++ {
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, WorkspaceTokenPath, nil)
+			req.Header.Set("Authorization", "Bearer hands-a")
+			rec := httptest.NewRecorder()
+			r.WorkspaceToken(rec, req)
+			if rec.Code != 200 && strings.Contains(rec.Body.String(), "ghp_") {
+				t.Error("a refusal carries the token")
+			}
+			codes <- rec.Code
+		}()
+	}
+	got := map[int]int{}
+	for i := 0; i < requests; i++ {
+		got[<-codes]++
+	}
+	if got[200] != 1 || got[403] != requests-1 {
+		t.Fatalf("answers by status: %v", got)
+	}
+}
+
+// TestSandboxOwner: a pod is its sandbox's only when the Sandbox controls it.
+func TestSandboxOwner(t *testing.T) {
+	yes, no := true, false
+	for name, c := range map[string]struct {
+		owners []metav1.OwnerReference
+		want   string
+	}{
+		"controlled by a sandbox":    {[]metav1.OwnerReference{{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "Sandbox", Name: "sb", Controller: &yes}}, "sb"},
+		"a later version":            {[]metav1.OwnerReference{{APIVersion: "agents.x-k8s.io/v1", Kind: "Sandbox", Name: "sb", Controller: &yes}}, "sb"},
+		"owned, not controlled":      {[]metav1.OwnerReference{{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "Sandbox", Name: "sb", Controller: &no}}, ""},
+		"no controller flag":         {[]metav1.OwnerReference{{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "Sandbox", Name: "sb"}}, ""},
+		"a Sandbox of another group": {[]metav1.OwnerReference{{APIVersion: "example.com/v1", Kind: "Sandbox", Name: "sb", Controller: &yes}}, ""},
+		"no group":                   {[]metav1.OwnerReference{{Kind: "Sandbox", Name: "sb", Controller: &yes}}, ""},
+		"another kind":               {[]metav1.OwnerReference{{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "SandboxClaim", Name: "sb", Controller: &yes}}, ""},
+		"a second reference": {[]metav1.OwnerReference{
+			{APIVersion: "example.com/v1", Kind: "Sandbox", Name: "forged"},
+			{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "Sandbox", Name: "sb", Controller: &yes},
+		}, "sb"},
+		"none": {nil, ""},
+	} {
+		got, err := owningSandbox(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", OwnerReferences: c.owners}})
+		if got != c.want || (err == nil) != (c.want != "") {
+			t.Errorf("%s: %q %v, want %q", name, got, err, c.want)
+		}
+	}
+	// A pod with a forged reference attaches to no session and gets no token.
+	ctx := context.Background()
+	ss := sessions{"s1": {ID: "s1", Profile: "worker", Status: api.SessionStatusStarting, Workspace: &api.SessionWorkspace{WorkspaceID: "ws_app"}}}
+	forged := sandboxPod("pod-x", "sb-a")
+	forged.OwnerReferences = []metav1.OwnerReference{{Kind: "Sandbox", Name: "sb-a"}}
+	r := newRuntime(t, ss, tokens{"hands-x": podToken("pod-x", AudienceWorkspace)}, forged)
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sb-a")
+	req := httptest.NewRequest(http.MethodPost, WorkspaceTokenPath, nil)
+	req.Header.Set("Authorization", "Bearer hands-x")
+	rec := httptest.NewRecorder()
+	r.WorkspaceToken(rec, req)
+	if rec.Code != 403 {
+		t.Errorf("a pod no sandbox controls: %d %s", rec.Code, rec.Body)
+	}
+	waiting, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+	defer cancel()
+	if id, err := r.Session(waiting, "pod-x"); err == nil {
+		t.Errorf("it resolved to session %q", id)
+	}
+}
+
+// TestLogs: the last lines are the pod's, not each container's; following
+// streams every container; a log that cannot be read is an error.
+func TestLogs(t *testing.T) {
+	ctx := context.Background()
+	ss := sessions{
+		"s1":   {ID: "s1", Runtime: map[string]any{"sandboxPod": "pod-a"}},
+		"none": {ID: "none"},
+		"gone": {ID: "gone", Runtime: map[string]any{"sandboxPod": "pod-gone"}},
+	}
+	r := newRuntime(t, ss, nil, sandboxPod("pod-a", "sb-a"))
+	logs := map[string]string{
+		"brain": "2026-01-01T00:00:01.5Z b1\n2026-01-01T00:00:03Z b2\n2026-01-01T00:00:05.000000001Z b3\n",
+		"hands": "2026-01-01T00:00:02Z h1\n2026-01-01T00:00:04Z h2\n2026-01-01T00:00:05Z h3 has spaces\n",
+	}
+	var mu sync.Mutex
+	var asked []corev1.PodLogOptions
+	fail := map[string]error{}
+	r.logs = func(_ context.Context, pod string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, *opts)
+		if err := fail[opts.Container]; err != nil {
+			return nil, err
+		}
+		text := logs[opts.Container]
+		if !opts.Timestamps {
+			var plain []string
+			for _, line := range strings.SplitAfter(text, "\n") {
+				_, rest, _ := strings.Cut(line, " ")
+				plain = append(plain, rest)
+			}
+			text = strings.Join(plain, "")
+		}
+		return io.NopCloser(strings.NewReader(text)), nil
+	}
+	read := func(session string, tail *int64, follow bool) string {
+		t.Helper()
+		rc, err := r.Logs(ctx, session, tail, follow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rc.Close()
+		raw, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if got := read("s1", nil, false); got != "brain: b1\nbrain: b2\nbrain: b3\nhands: h1\nhands: h2\nhands: h3 has spaces\n" {
+		t.Errorf("all of it: %q", got)
+	}
+	three := int64(3)
+	if got := read("s1", &three, false); got != "hands: h2\nhands: h3 has spaces\nbrain: b3\n" {
+		t.Errorf("the last three lines: %q", got)
+	}
+	// Each container is asked for no more than that many.
+	if last := asked[len(asked)-1]; last.TailLines == nil || *last.TailLines != 3 || !last.Timestamps || last.Follow {
+		t.Errorf("asked for %+v", last)
+	}
+	zero, many := int64(0), int64(100)
+	if got := read("s1", &zero, false); got != "" {
+		t.Errorf("no lines: %q", got)
+	}
+	if got := read("s1", &many, false); strings.Count(got, "\n") != 6 || !strings.HasPrefix(got, "brain: b1\nhands: h1\n") {
+		t.Errorf("more than there are: %q", got)
+	}
+	// Following: both containers, every line whole and under its own name.
+	got := strings.Split(strings.TrimSuffix(read("s1", nil, true), "\n"), "\n")
+	sort.Strings(got)
+	if strings.Join(got, "|") != "brain: b1|brain: b2|brain: b3|hands: h1|hands: h2|hands: h3 has spaces" {
+		t.Errorf("following: %q", got)
+	}
+	for _, o := range asked[len(asked)-2:] {
+		if !o.Follow || o.Timestamps {
+			t.Errorf("following asked for %+v", o)
+		}
+	}
+
+	// A container that has not started is left out; anything else fails.
+	fail["hands"] = apierrors.NewBadRequest(`container "hands" in pod "pod-a" is waiting to start: ContainerCreating`)
+	if got := read("s1", nil, false); got != "brain: b1\nbrain: b2\nbrain: b3\n" {
+		t.Errorf("without the container that waits: %q", got)
+	}
+	fail["hands"] = apierrors.NewForbidden(schema.GroupResource{Resource: "pods/log"}, "pod-a", errors.New("not allowed"))
+	for _, follow := range []bool{false, true} {
+		if rc, err := r.Logs(ctx, "s1", nil, follow); err == nil || !apierrors.IsForbidden(errors.Unwrap(err)) {
+			if rc != nil {
+				rc.Close()
+			}
+			t.Errorf("follow=%v: a log that may not be read: %v", follow, err)
+		}
+	}
+	// No sandbox, or one whose pod is gone: no logs, and no error.
+	if got := read("none", nil, false) + read("gone", &three, true); got != "" {
+		t.Errorf("without a pod: %q", got)
 	}
 }
 

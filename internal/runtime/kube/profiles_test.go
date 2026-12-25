@@ -64,6 +64,10 @@ func TestProfiles(t *testing.T) {
 			"sandbox": map[string]any{"warmPool": "tars-worker"},
 			"limits":  map[string]any{"defaultRunTimeoutSeconds": int64(9000)},
 		}),
+		profile("bad-schema", map[string]any{
+			"sandbox":      map[string]any{"warmPool": "tars-worker"},
+			"outputSchema": map[string]any{"type": "objekt"},
+		}),
 		object("tars.io/v1alpha1", "AgentProfile", "elsewhere", "foreign", map[string]any{}),
 		pool("agent-sandboxes", "tars-worker"), pool("agent-sandboxes", "tars-meta"),
 		pool("agent-orchestrator", "missing"), // a pool in the wrong namespace does not count
@@ -75,11 +79,14 @@ func TestProfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if !p.Synced() {
+		t.Fatal("started but not synced")
+	}
 	var names []string
 	for _, profile := range p.List() {
 		names = append(names, profile.Name)
 	}
-	if strings.Join(names, ",") != "bad-limits,bad-views,blind,legacy,meta,poolless,worker" {
+	if strings.Join(names, ",") != "bad-limits,bad-schema,bad-views,blind,legacy,meta,poolless,worker" {
 		t.Fatalf("List = %v", names)
 	}
 	if _, ok := p.Get("foreign"); ok {
@@ -116,12 +123,16 @@ func TestProfiles(t *testing.T) {
 		p.ResolvesChildInterrupts("worker") {
 		t.Fatalf("meta = %+v", meta)
 	}
+	if bad, _ := p.Get("bad-schema"); bad.Capabilities.Output != nil {
+		t.Error("a profile with a schema that does not compile offers structured output")
+	}
 	for name, problem := range map[string]string{
 		"legacy":     "spec.sandbox.warmPool is not set",
 		"poolless":   `warm pool "missing" does not exist`,
 		"bad-limits": "defaultRunTimeoutSeconds is above",
 		"bad-views":  `"hologram" is not a kind of view`,
 		"blind":      "a profile without Hands has nothing to watch",
+		"bad-schema": "spec.outputSchema is not a JSON Schema",
 	} {
 		got, _ := p.Get(name)
 		if got.Runnable || len(got.Problems) != 1 || !strings.Contains(got.Problems[0], problem) {

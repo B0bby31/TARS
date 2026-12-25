@@ -11,6 +11,11 @@ metadata:
   name: tars-session-resumable
   namespace: agent-sandboxes
 spec:
+  # The CiliumNetworkPolicy objects of deploy/networkpolicies govern these
+  # pods. Left to its default, Managed, agent-sandbox would add a policy of
+  # its own that blocks private addresses, the orchestrator's among them,
+  # and point the pods at public DNS.
+  networkPolicyManagement: Unmanaged
   podTemplate:
     metadata:
       labels:
@@ -64,6 +69,11 @@ spec:
               readOnly: true
             - name: brain-home
               mountPath: /home/brain
+            # A volume of its own for the directory the claim below is
+            # mounted in. Without it the runtime makes that directory, as
+            # root, and the harness cannot write its other files there.
+            - name: brain-claude
+              mountPath: /home/brain/.claude
             # Where the harness keeps its sessions, which it loads again
             # when the session wakes. Only this of its home outlives the pod.
             - name: brain-state
@@ -130,6 +140,9 @@ spec:
         - name: brain-home
           emptyDir:
             sizeLimit: 256Mi
+        - name: brain-claude
+          emptyDir:
+            sizeLimit: 64Mi
         - name: brain-tmp
           emptyDir:
             sizeLimit: 256Mi

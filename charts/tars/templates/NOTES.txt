@@ -12,7 +12,11 @@ No model credential is set (sandboxes.brainCredentials): only the scripted e2e B
 
 No workspaces are set: sessions that need a repository cannot start.
 {{- end }}
-{{- if and (not .Values.networkPolicies.enabled) (not .Values.sandboxes.networkPolicy.managed) }}
+{{- if and (not .Values.networkPolicies.enabled) (ne (include "tars.sandboxPolicyMode" .) "managed") }}
 
 Nothing from this chart restricts the network of sandboxes: see networkPolicies and sandboxes.networkPolicy in the values.
+{{- end }}
+{{- if hasKey .Values.sandboxes.networkPolicy "managed" }}
+
+sandboxes.networkPolicy.managed is deprecated: set sandboxes.networkPolicy.mode to managed or unmanaged.
 {{- end }}

@@ -3,6 +3,7 @@
 package kube
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,7 +13,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	authnv1 "k8s.io/api/authentication/v1"
@@ -64,7 +68,15 @@ const (
 	// HandsURL is Hands as the Brain sees it: the same pod's localhost.
 	HandsURL = "http://localhost:8000/mcp"
 
+	// DefaultServiceAccount is the service account of sandbox pods.
+	DefaultServiceAccount = "tars-sandbox"
+
 	podNameKey = "authentication.kubernetes.io/pod-name"
+	podUIDKey  = "authentication.kubernetes.io/pod-uid"
+
+	// Session.runtime keys naming the pod that has the repository token.
+	issuedTo    = "workspaceTokenIssuedTo"
+	issuedToUID = "workspaceTokenIssuedToUID"
 )
 
 // Sessions is what the runtime needs from the engine and its store.
@@ -72,6 +84,21 @@ type Sessions interface {
 	GetSession(ctx context.Context, sessionID string) (*store.Session, error)
 	// Annotate merges keys into Session.runtime.
 	Annotate(ctx context.Context, sessionID string, runtime map[string]any) error
+	// AnnotateIf does the same, as one step with a check: every key of
+	// expect must hold that value in Session.runtime, nil meaning the key is
+	// absent. It reports whether the keys were merged.
+	AnnotateIf(ctx context.Context, sessionID string, expect, runtime map[string]any) (bool, error)
+}
+
+// Expected reports whether runtime holds what expect says, as AnnotateIf
+// defines it.
+func Expected(runtime, expect map[string]any) bool {
+	for k, want := range expect {
+		if !reflect.DeepEqual(runtime[k], want) {
+			return false
+		}
+	}
+	return true
 }
 
 // Runtime implements engine.Runtime and attach.Backend on Kubernetes.
@@ -80,7 +107,10 @@ type Runtime struct {
 	Dynamic dynamic.Interface
 	// Namespace is where sandboxes live.
 	Namespace string
-	Sessions  Sessions
+	// ServiceAccount is the one sandbox pods run as; a token of any other
+	// is refused. Empty means DefaultServiceAccount.
+	ServiceAccount string
+	Sessions       Sessions
 	// Sandboxes says how a profile's sandbox is built.
 	Sandboxes func(profile string) (Sandbox, bool)
 	// WorkspaceSecrets maps a workspaceId to the Secret, in SecretNamespace,
@@ -92,6 +122,10 @@ type Runtime struct {
 	Grace   time.Duration
 	Version string
 	Logger  *slog.Logger
+
+	// logs opens a container's log; nil means the API server's. Tests
+	// replace it.
+	logs func(ctx context.Context, pod string, opts *corev1.PodLogOptions) (io.ReadCloser, error)
 }
 
 // Sandbox is the part of a profile the runtime acts on.
@@ -155,7 +189,12 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 		if grace <= 0 {
 			grace = 10 * time.Minute
 		}
-		spec["lifecycle"] = map[string]any{"shutdownTime": s.ExpiresAt.Add(grace).UTC().Format(time.RFC3339)}
+		// Delete: at that time the claim goes too, not only its sandbox,
+		// even if no orchestrator is there to delete it.
+		spec["lifecycle"] = map[string]any{
+			"shutdownTime":   s.ExpiresAt.Add(grace).UTC().Format(time.RFC3339),
+			"shutdownPolicy": "Delete",
+		}
 	}
 	claim := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": claimGVR.GroupVersion().String(),
@@ -230,22 +269,24 @@ func (r *Runtime) Release(ctx context.Context, sessionID string) error {
 }
 
 // pod authenticates a request as a sandbox pod: its bearer token must be a
-// service account token for the given audience, bound to a pod in the
-// sandbox namespace. It returns the pod's name.
-func (r *Runtime) pod(ctx context.Context, req *http.Request, audience string) (string, error) {
+// token of the sandboxes' service account for the given audience, bound to
+// a pod that lives in the sandbox namespace. A token outlives its pod, and
+// a pod's name may be given to another, so the pod is the one the token
+// names only when the UIDs agree.
+func (r *Runtime) pod(ctx context.Context, req *http.Request, audience string) (*corev1.Pod, error) {
 	token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
 	if !ok || token == "" {
-		return "", errors.New("no credential")
+		return nil, errors.New("no credential")
 	}
 	review, err := r.Client.AuthenticationV1().TokenReviews().Create(ctx, &authnv1.TokenReview{
 		Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{audience}},
 	}, metav1.CreateOptions{})
 	if err != nil {
-		return "", fmt.Errorf("token review: %w", err)
+		return nil, fmt.Errorf("token review: %w", err)
 	}
 	st := review.Status
 	if !st.Authenticated {
-		return "", fmt.Errorf("the token was not accepted: %s", st.Error)
+		return nil, fmt.Errorf("the token was not accepted: %s", st.Error)
 	}
 	// An API server that does not know the audience answers with its own.
 	found := false
@@ -253,16 +294,27 @@ func (r *Runtime) pod(ctx context.Context, req *http.Request, audience string) (
 		found = found || a == audience
 	}
 	if !found {
-		return "", fmt.Errorf("the token is not for audience %q", audience)
+		return nil, fmt.Errorf("the token is not for audience %q", audience)
 	}
-	if !strings.HasPrefix(st.User.Username, "system:serviceaccount:"+r.Namespace+":") {
-		return "", fmt.Errorf("%q is not a service account of namespace %s", st.User.Username, r.Namespace)
+	account := r.ServiceAccount
+	if account == "" {
+		account = DefaultServiceAccount
 	}
-	pods := st.User.Extra[podNameKey]
-	if len(pods) != 1 || pods[0] == "" {
-		return "", errors.New("the token is not bound to a pod")
+	if st.User.Username != "system:serviceaccount:"+r.Namespace+":"+account {
+		return nil, fmt.Errorf("%q is not the sandboxes' service account %s/%s", st.User.Username, r.Namespace, account)
 	}
-	return pods[0], nil
+	names, uids := st.User.Extra[podNameKey], st.User.Extra[podUIDKey]
+	if len(names) != 1 || names[0] == "" || len(uids) != 1 || uids[0] == "" {
+		return nil, errors.New("the token is not bound to a pod")
+	}
+	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, names[0], metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("the token's pod: %w", err)
+	}
+	if string(pod.UID) != uids[0] {
+		return nil, fmt.Errorf("the token is of an earlier pod named %s", names[0])
+	}
+	return pod, nil
 }
 
 // Authenticate implements attach.Backend: a relay is its pod.
@@ -270,34 +322,42 @@ func (r *Runtime) Authenticate(req *http.Request) (attach.Identity, error) {
 	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
 	defer cancel()
 	pod, err := r.pod(ctx, req, AudienceAttach)
-	return attach.Identity(pod), err
-}
-
-// sandboxOf returns the name of the Sandbox a pod belongs to.
-func (r *Runtime) sandboxOf(ctx context.Context, podName string) (string, error) {
-	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
 		return "", err
 	}
+	return attach.Identity(pod.Name), nil
+}
+
+// owningSandbox returns the name of the Sandbox a pod belongs to: the one that
+// controls it. Any other owner reference is one anybody who may write pods
+// could have set.
+func owningSandbox(pod *corev1.Pod) (string, error) {
 	for _, owner := range pod.OwnerReferences {
-		if owner.Kind == "Sandbox" {
+		group, _, _ := strings.Cut(owner.APIVersion, "/")
+		if owner.Kind == "Sandbox" && group == sandboxGVR.Group && owner.Controller != nil && *owner.Controller {
 			return owner.Name, nil
 		}
 	}
-	return "", fmt.Errorf("pod %s belongs to no sandbox", podName)
+	return "", fmt.Errorf("pod %s belongs to no sandbox", pod.Name)
 }
 
 // sessionOf returns the session whose claim is bound to the pod's sandbox,
 // or "" when the sandbox is not claimed by a session.
-func (r *Runtime) sessionOf(ctx context.Context, podName string) (string, error) {
-	id, _, err := r.bound(ctx, podName)
-	return id, err
+func (r *Runtime) sessionOf(ctx context.Context, pod *corev1.Pod) (string, error) {
+	sandbox, err := owningSandbox(pod)
+	if err != nil {
+		return "", err
+	}
+	return r.claimedBy(ctx, sandbox)
 }
 
-// bound is sessionOf, with the name of the pod's sandbox.
+// bound is sessionOf for a pod known by name, with the name of its sandbox.
 func (r *Runtime) bound(ctx context.Context, podName string) (sessionID, sandbox string, err error) {
-	sandbox, err = r.sandboxOf(ctx, podName)
+	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
+		return "", "", err
+	}
+	if sandbox, err = owningSandbox(pod); err != nil {
 		return "", "", err
 	}
 	id, err := r.claimedBy(ctx, sandbox)
@@ -356,7 +416,12 @@ func (r *Runtime) Setup(ctx context.Context, sessionID string) (attach.Setup, er
 	if s.Status == api.SessionStatusClosed || s.Status == api.SessionStatusError {
 		return attach.Setup{}, fmt.Errorf("session %s is over", sessionID)
 	}
-	sandbox, _ := r.Sandboxes(s.Profile)
+	// Without its profile a session's agent would start with none of the
+	// profile's restrictions; the relay asks again.
+	sandbox, ok := r.Sandboxes(s.Profile)
+	if !ok {
+		return attach.Setup{}, fmt.Errorf("profile %q of session %s is not known", s.Profile, sessionID)
+	}
 	var profile struct {
 		OutputSchema json.RawMessage `json:"outputSchema"`
 	}
@@ -432,13 +497,15 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 		refuse(http.StatusForbidden, "the session is over", nil)
 		return
 	}
-	uid, err := r.podUID(ctx, pod)
-	if err != nil {
-		refuse(http.StatusForbidden, "the pod is gone", err)
-		return
-	}
-	if was := s.Runtime["workspaceTokenIssuedTo"]; was != nil {
-		again, err := r.successor(ctx, pod, uid, was, s.Runtime["workspaceTokenIssuedToUID"])
+	had := map[string]any{issuedTo: s.Runtime[issuedTo], issuedToUID: s.Runtime[issuedToUID]}
+	if had[issuedTo] != nil {
+		again, leaving, err := r.successor(ctx, pod, had[issuedTo], had[issuedToUID])
+		if err == nil && leaving {
+			// Not a refusal: Hands asks again until the pod before it is gone.
+			w.Header().Set("Retry-After", "2")
+			refuse(http.StatusServiceUnavailable, "the pod that has the token is still terminating", nil)
+			return
+		}
 		if err != nil || !again {
 			refuse(http.StatusForbidden, "the token was already issued", err)
 			return
@@ -454,9 +521,15 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 		token = strings.TrimSpace(string(secret.Data["token"]))
 	}
 	// Recorded before it is sent: a token issued twice is worse than one
-	// lost with a failed response.
-	if err := r.Sessions.Annotate(ctx, sessionID, map[string]any{"workspaceTokenIssuedTo": pod, "workspaceTokenIssuedToUID": uid}); err != nil {
+	// lost with a failed response. And recorded only if nobody else was
+	// given it since the session was read, on this replica or another.
+	issued, err := r.Sessions.AnnotateIf(ctx, sessionID, had, map[string]any{issuedTo: pod.Name, issuedToUID: string(pod.UID)})
+	if err != nil {
 		refuse(http.StatusInternalServerError, "could not record the issue", err)
+		return
+	}
+	if !issued {
+		refuse(http.StatusForbidden, "the token was already issued", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -464,37 +537,39 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
 }
 
-func (r *Runtime) podUID(ctx context.Context, name string) (string, error) {
-	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	return string(pod.UID), nil
-}
-
 // successor reports whether a pod may have the token that went to another
 // before: it is a different pod, and the one that had the token is gone.
 // Without both pods' UIDs nothing tells them apart, and the answer is no.
-func (r *Runtime) successor(ctx context.Context, pod, uid string, wasPod, wasUID any) (bool, error) {
+// leaving means not yet: the pod that had it is being deleted.
+func (r *Runtime) successor(ctx context.Context, pod *corev1.Pod, wasPod, wasUID any) (again, leaving bool, err error) {
 	before, _ := wasUID.(string)
-	if before == "" || uid == "" || before == uid {
-		return false, nil
+	if before == "" || pod.UID == "" || before == string(pod.UID) {
+		return false, false, nil
 	}
-	if name, _ := wasPod.(string); name != pod {
-		_, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
-		if err == nil {
-			return false, nil
-		}
-		if !apierrors.IsNotFound(err) {
-			return false, err
-		}
+	name, _ := wasPod.(string)
+	if name == pod.Name {
+		return true, false, nil // one name, two UIDs: the earlier pod is gone
 	}
-	return true, nil
+	if name == "" {
+		return false, false, nil
+	}
+	old, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return true, false, nil
+	case err != nil:
+		return false, false, err
+	case string(old.UID) != before:
+		return true, false, nil // its name is another pod's by now
+	}
+	return false, old.DeletionTimestamp != nil, nil
 }
 
-// Logs returns the logs of a session's sandbox pod, its containers one
-// after another, each line prefixed with its container. follow streams the
-// Brain's only.
+// Logs returns the logs of a session's sandbox pod, each line prefixed with
+// its container. Without tail or follow it is the containers' logs one
+// after another. tail is the last lines of the pod, whichever container
+// wrote them, in the order they were written. follow streams every
+// container as it writes, after the last tail lines of each.
 func (r *Runtime) Logs(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error) {
 	s, err := r.Sessions.GetSession(ctx, sessionID)
 	if err != nil {
@@ -511,31 +586,141 @@ func (r *Runtime) Logs(ctx context.Context, sessionID string, tail *int64, follo
 	if err != nil {
 		return nil, err
 	}
-	var containers []string
-	for _, c := range pod.Spec.Containers {
-		if !follow || c.Name == "brain" {
-			containers = append(containers, c.Name)
+	open := r.logs
+	if open == nil {
+		open = func(ctx context.Context, pod string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
+			return r.Client.CoreV1().Pods(r.Namespace).GetLogs(pod, opts).Stream(ctx)
 		}
+	}
+	// Every log is opened before anything is answered, so that one that
+	// cannot be read is an error and not an empty log.
+	last := tail != nil && !follow
+	var logs []containerLog
+	shut := func() {
+		for _, l := range logs {
+			l.stream.Close()
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		stream, err := open(ctx, podName, &corev1.PodLogOptions{Container: c.Name, TailLines: tail, Follow: follow, Timestamps: last})
+		if apierrors.IsBadRequest(err) || apierrors.IsNotFound(err) {
+			continue // a container that has not started has no logs; nor has a pod just gone
+		}
+		if err != nil {
+			shut()
+			return nil, fmt.Errorf("read the logs of container %s: %w", c.Name, err)
+		}
+		logs = append(logs, containerLog{name: c.Name, stream: stream})
 	}
 	pr, pw := io.Pipe()
 	go func() {
-		for _, name := range containers {
-			stream, err := r.Client.CoreV1().Pods(r.Namespace).GetLogs(podName, &corev1.PodLogOptions{
-				Container: name, TailLines: tail, Follow: follow,
-			}).Stream(ctx)
-			if err != nil {
-				continue // a container that has not started has no logs
+		defer shut()
+		switch {
+		case last:
+			pw.CloseWithError(lastLines(pw, logs, *tail))
+		case follow:
+			pw.CloseWithError(followLines(pw, logs))
+		default:
+			for _, l := range logs {
+				if err := prefixLines(pw, l.stream, l.name+": "); err != nil {
+					pw.CloseWithError(err)
+					return
+				}
 			}
-			err = prefixLines(pw, stream, name+": ")
-			stream.Close()
-			if err != nil {
-				pw.CloseWithError(err)
-				return
-			}
+			pw.Close()
 		}
-		pw.Close()
 	}()
 	return pr, nil
+}
+
+// containerLog is one container's log, open.
+type containerLog struct {
+	name   string
+	stream io.ReadCloser
+}
+
+// lastLines writes the last n lines of logs that carry timestamps, oldest
+// first, without the timestamps.
+func lastLines(dst io.Writer, logs []containerLog, n int64) error {
+	type line struct {
+		at   time.Time
+		text string
+	}
+	var lines []line
+	for _, l := range logs {
+		var at time.Time
+		br := bufio.NewReader(l.stream)
+		for {
+			text, err := br.ReadString('\n')
+			if text != "" {
+				if stamp, rest, ok := strings.Cut(text, " "); ok {
+					if t, perr := time.Parse(time.RFC3339Nano, stamp); perr == nil {
+						at, text = t, rest
+					}
+				}
+				// A line without a time of its own goes with the one before.
+				lines = append(lines, line{at: at, text: l.name + ": " + strings.TrimSuffix(text, "\n") + "\n"})
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].at.Before(lines[j].at) })
+	if int64(len(lines)) > n {
+		lines = lines[int64(len(lines))-n:]
+	}
+	for _, l := range lines {
+		if _, err := io.WriteString(dst, l.text); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// followLines copies every log to dst as it grows, line by line, until all
+// of them end.
+func followLines(dst io.Writer, logs []containerLog) error {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var first error
+	for _, l := range logs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// A line longer than the buffer goes on as a line of its own.
+			br := bufio.NewReaderSize(l.stream, 64<<10)
+			for {
+				text, err := br.ReadSlice('\n')
+				if len(text) > 0 {
+					mu.Lock()
+					_, werr := io.WriteString(dst, l.name+": "+strings.TrimSuffix(string(text), "\n")+"\n")
+					mu.Unlock()
+					if werr != nil {
+						return // the reader left
+					}
+				}
+				if err == bufio.ErrBufferFull {
+					continue
+				}
+				if err != nil {
+					if err != io.EOF {
+						mu.Lock()
+						if first == nil {
+							first = err
+						}
+						mu.Unlock()
+					}
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return first
 }
 
 // prefixLines copies src to dst with prefix before every line.

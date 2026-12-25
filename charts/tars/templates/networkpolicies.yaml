@@ -69,6 +69,10 @@ spec:
             - port: {{ $np.databasePort | quote }}
               protocol: TCP
     {{- end }}
+    {{- with (include "tars.artifactStoreEgress" .) }}
+    # The artifact store.
+    {{- . | trim | nindent 4 }}
+    {{- end }}
     {{- with $np.orchestratorExtraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
@@ -89,8 +93,8 @@ spec:
   egress:
     - {}
 ---
-# Session sandboxes: nothing in; out to DNS, the internet over TLS, and the
-# orchestrator's internal port.
+# Session sandboxes: nothing in but the kubelet's probe of Hands; out to
+# DNS, the internet over TLS, and the orchestrator's internal port.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -103,7 +107,14 @@ spec:
     matchLabels:
       tars.io/role: session-sandbox
   ingress:
-    - {}
+    # The node probes Hands' readiness. Cilium admits the local host by
+    # default, but not where it runs with --allow-localhost=policy.
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
   egress:
     {{- $dns | nindent 4 }}
     - toEntities:
@@ -120,6 +131,15 @@ spec:
         - ports:
             - port: "8081"
               protocol: TCP
+    {{- if or $np.artifactStore.podLabels (ne (toString $np.artifactStore.port) "443") }}
+    {{- with (include "tars.artifactStoreEgress" .) }}
+    # The artifact store, which Hands uploads to directly.
+    {{- . | trim | nindent 4 }}
+    {{- end }}
+    {{- end }}
+    {{- with $np.sandboxExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 ---
 # Sandboxes of agents that delegate also reach the API's port, for /mcp.
 # Their sessions' tokens are good for that endpoint only.

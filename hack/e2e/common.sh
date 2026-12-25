@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # --- Pinned versions (bump deliberately) -------------------------------------
 FLUX_VERSION="${FLUX_VERSION:-v2.10.2}"
-AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}" # keep in sync with sigs.k8s.io/agent-sandbox in go.mod
+AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}" # the sandbox-router kustomization pins the same (up.sh checks)
 CNPG_VERSION="${CNPG_VERSION:-1.31.0}"
 KIND_TESTED_VERSION="v0.33.0" # node image pinned in test/e2e/kind.yaml
 

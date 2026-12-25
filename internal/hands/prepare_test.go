@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPrepare(t *testing.T) {
@@ -52,6 +53,10 @@ func TestPrepare(t *testing.T) {
 		{Repository: "file:///etc"},
 		{Repository: "https://github.com/acme/app.git", Ref: "--upload-pack=evil"},
 		{Repository: "https://github.com/acme/app.git", Branch: "a b"},
+		{Repository: "https://github.com/acme/app.git", Ref: "main\r"},
+		{Repository: "https://github.com/acme/app.git", Ref: "main..other"},
+		{Repository: "https://github.com/acme/app.git", Ref: "main@{1}"},
+		{Repository: "https://github.com/acme/app.git", Branch: "a/../b"},
 	} {
 		q := &Preparer{Config: p.Config, Home: home, Run: p.Run}
 		if err := q.Prepare(ctx, bad); err == nil {
@@ -232,5 +237,87 @@ func TestPrepareInsecureRepositories(t *testing.T) {
 	// A token is never stored for a transport that would send it in clear.
 	if _, err := os.Stat(filepath.Join(home, ".git-credentials")); err == nil {
 		t.Fatal("a token was stored for a plain-text repository")
+	}
+}
+
+// TestPrepareWaitsForTheToken: while the orchestrator says the pod before
+// this one is still terminating, Hands asks again instead of sealing the
+// sandbox; a refusal is final at once.
+func TestPrepareWaitsForTheToken(t *testing.T) {
+	ctx := context.Background()
+	identity := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(identity, []byte("pod-identity"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asked, status := 0, http.StatusServiceUnavailable
+	orchestrator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		switch {
+		case status != http.StatusServiceUnavailable:
+			http.Error(w, "the token was already issued", status)
+		case asked < 3:
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "the pod that has the token is still terminating", status)
+		default:
+			_, _ = w.Write([]byte(`{"token":""}`))
+		}
+	}))
+	defer orchestrator.Close()
+	prepare := func() error {
+		p := &Preparer{
+			Config: Config{RepoDir: filepath.Join(t.TempDir(), "workspace")}, Home: t.TempDir(),
+			TokenURL: orchestrator.URL, TokenFile: identity, TokenPatience: 5 * time.Second,
+			Run: func(context.Context, string, ...string) error { return nil },
+		}
+		return p.Prepare(ctx, PrepareRequest{Repository: "https://github.com/acme/app.git"})
+	}
+	if err := prepare(); err != nil || asked != 3 {
+		t.Fatalf("asked %d times: %v", asked, err)
+	}
+	asked, status = 0, http.StatusForbidden
+	if err := prepare(); err == nil || asked != 1 {
+		t.Fatalf("a refusal: asked %d times: %v", asked, err)
+	}
+	// And not for ever.
+	asked, status = 0, http.StatusServiceUnavailable
+	p := &Preparer{Config: Config{RepoDir: t.TempDir()}, Home: t.TempDir(), TokenURL: "http://127.0.0.1:1", TokenFile: identity, TokenPatience: 50 * time.Millisecond}
+	if err := p.Prepare(ctx, PrepareRequest{Repository: "https://github.com/acme/app.git"}); err == nil {
+		t.Fatal("no orchestrator, and a token")
+	}
+}
+
+// TestPrepareReadOnlyKeepsNoToken: read-only Hands has the token for the
+// fetch and not after it.
+func TestPrepareReadOnlyKeepsNoToken(t *testing.T) {
+	home := t.TempDir()
+	identity := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(identity, []byte("pod-identity"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orchestrator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"s3cret"}`))
+	}))
+	defer orchestrator.Close()
+	sawAtFetch, env := false, map[string]string{}
+	p := &Preparer{
+		Config: Config{RepoDir: filepath.Join(t.TempDir(), "workspace"), ReadOnly: true}, Home: home,
+		TokenURL: orchestrator.URL, TokenFile: identity,
+		Setenv: func(k, v string) error { env[k] = v; return nil },
+		Run: func(_ context.Context, _ string, args ...string) error {
+			if len(args) > 2 && args[2] == "fetch" {
+				raw, _ := os.ReadFile(filepath.Join(home, ".git-credentials"))
+				sawAtFetch = strings.Contains(string(raw), "s3cret")
+			}
+			return nil
+		},
+	}
+	if err := p.Prepare(context.Background(), PrepareRequest{Repository: "https://github.com/acme/app.git"}); err != nil {
+		t.Fatal(err)
+	}
+	if !sawAtFetch {
+		t.Error("the fetch had no credential")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".git-credentials")); err == nil || len(env) != 0 {
+		t.Errorf("after the fetch the credential store is still there, or the environment has %v", env)
 	}
 }
