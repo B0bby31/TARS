@@ -274,13 +274,17 @@ func TestSpawnGuardrails(t *testing.T) {
 	refused(t, lead, "spawn_session", map[string]any{"profile": "unavailable", "prompt": "x"}, "FORBIDDEN")
 	refused(t, lead, "spawn_session", map[string]any{"profile": "nope", "prompt": "x"}, "FORBIDDEN")
 	refused(t, lead, "spawn_session", map[string]any{"profile": engine.DefaultProfile, "prompt": " "}, "INVALID_INPUT")
-	refused(t, lead, "spawn_session", map[string]any{"profile": engine.DefaultProfile, "prompt": "x", "idleTtlSeconds": 999999}, "INVALID_INPUT")
+	refused(t, lead, "spawn_session", map[string]any{"profile": engine.DefaultProfile, "prompt": "x", "idleTtlSeconds": -1}, "INVALID_INPUT")
 	if len(children(t, r, "g-lead")) != 0 {
 		t.Fatal("a refused spawn left a session behind")
 	}
 
 	first := must(t, lead, "spawn_session", map[string]any{"profile": engine.DefaultProfile, "prompt": hang, "idleTtlSeconds": 60})
-	second := must(t, lead, "spawn_session", map[string]any{"profile": engine.DefaultProfile, "prompt": hang})
+	// More idle time than the child's profile allows is capped, not refused.
+	second := must(t, lead, "spawn_session", map[string]any{"profile": engine.DefaultProfile, "prompt": hang, "idleTtlSeconds": 999999})
+	if s := r.get(t, "/v1/sessions/"+second["sessionId"].(string)); s["lifecycle"].(map[string]any)["idleTtlSeconds"] != float64(1800) {
+		t.Fatalf("the capped child: %v", s["lifecycle"])
+	}
 	refused(t, lead, "spawn_session", map[string]any{"profile": engine.DefaultProfile, "prompt": hang}, "CONCURRENCY_LIMIT")
 	one, two := first["sessionId"].(string), second["sessionId"].(string)
 	if s := r.get(t, "/v1/sessions/"+one); s["parentSessionId"] != "g-lead" || s["depth"] != float64(1) || s["lifecycle"].(map[string]any)["idleTtlSeconds"] != float64(60) {

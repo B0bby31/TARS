@@ -88,7 +88,7 @@ func run() int {
 	storeName := "memory"
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		st, err := postgres.Open(ctx, url, postgres.Options{Logger: logger})
+		st, err := postgres.Open(ctx, url, postgres.Options{Logger: logger, Now: cfg.Engine.Now})
 		cancel()
 		if err != nil {
 			logger.Error("open the PostgreSQL store", "error", err)

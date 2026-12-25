@@ -217,6 +217,10 @@ func TestLiveViews(t *testing.T) {
 	if got := r.views(t, "plain"); len(got) != 0 {
 		t.Errorf("a profile without views has %v", got)
 	}
+	// Nothing to watch is an empty list, never null.
+	if items, ok := r.get(t, "/v1/sessions/plain/views")["items"].([]any); !ok || items == nil {
+		t.Errorf("the views of a session without any are %v", r.get(t, "/v1/sessions/plain/views"))
+	}
 
 	// Closed, the session has nothing to watch and gives no token.
 	res = r.call(t, http.MethodPost, "/v1/sessions/seen/close", nil)
