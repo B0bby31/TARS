@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/b0bby31/tars/internal/acp"
@@ -144,6 +145,10 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	if cmd.Stderr == nil {
 		cmd.Stderr = os.Stderr
 	}
+	// A process group of its own, so that a relay that will not stop can be
+	// killed with whatever it started beside its harness. The harness and
+	// its children are a group the relay ends itself.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	a := &agent{cmd: cmd, dir: dir, tmp: tmp, token: hash(token), done: make(chan struct{})}
 	if len(profile.OutputSchema) > 0 && string(profile.OutputSchema) != "null" {
 		a.schema = profile.OutputSchema
@@ -231,12 +236,13 @@ func (r *Runtime) stop(sessionID string, keep bool) error {
 		return nil
 	}
 	r.forget(sessionID, a)
-	// The relay stops its harness when it is interrupted.
+	// The relay stops its harness, and what that started, when it is
+	// interrupted.
 	_ = a.cmd.Process.Signal(os.Interrupt)
 	select {
 	case <-a.done:
 	case <-time.After(5 * time.Second):
-		_ = a.cmd.Process.Kill()
+		_ = syscall.Kill(-a.cmd.Process.Pid, syscall.SIGKILL)
 		<-a.done
 	}
 	return nil
