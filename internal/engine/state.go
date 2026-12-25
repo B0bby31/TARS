@@ -147,7 +147,7 @@ func (t *txn) orphan() {
 		return
 	}
 	id, e := t.s.ID, t.e
-	t.later(func() { go e.closeChildren(id) })
+	t.later(func() { e.orphaned(id) })
 }
 
 // openInterrupt records a pending interrupt and announces it.
@@ -391,9 +391,17 @@ func (t *txn) dropCommands(runID string) error {
 func (t *txn) settle() error {
 	switch {
 	case t.s.Lifecycle.IdleTTLSeconds == 0:
+		// One-shot, whatever onIdle says: api-spec.md §3.3 has the session
+		// close once its run ends.
 		return t.closeSession(false)
 	case t.s.Status == api.SessionStatusRunning:
 		t.setStatus(api.SessionStatusIdle)
+	case t.s.Status == api.SessionStatusQueued && t.s.AttachGeneration > 0:
+		// It had an agent before, so it is queued to wake, and its run is
+		// gone before it was let in: with nothing to wake for it sleeps on
+		// rather than take a sandbox. A session queued for the first time
+		// keeps its place.
+		t.setStatus(api.SessionStatusHibernated)
 	}
 	return nil
 }

@@ -232,7 +232,12 @@ type LocalAgents struct {
 func New(cfg Config) *App {
 	st := cfg.Store
 	if st == nil {
-		st = memory.New()
+		// The engine's clock is the store's, where the store has one to set.
+		var opts []memory.Option
+		if cfg.Engine.Now != nil {
+			opts = append(opts, memory.WithClock(cfg.Engine.Now))
+		}
+		st = memory.New(opts...)
 	}
 	profiles := cfg.Profiles
 	if profiles == nil {
@@ -315,7 +320,7 @@ func New(cfg Config) *App {
 	if cfg.Views != nil {
 		api.Mint = cfg.Views.mint
 	}
-	control := &controlmcp.Server{Engine: a.Engine, Logs: api.Logs, Version: Version}
+	control := &controlmcp.Server{Engine: a.Engine, Logs: api.Logs, Version: Version, Logger: cfg.Logger}
 	api.Control, api.ControlPath = control.Handler(), controlmcp.Path
 	a.Handler, a.Internal = api.Handler(), internal
 	return a

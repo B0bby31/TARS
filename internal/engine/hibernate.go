@@ -66,17 +66,27 @@ func unsuspended(s *store.Session) *time.Time {
 // queues it at any moment, but no replica starts it, and so none asks for
 // its compute back, before the suspension has ended: the two cannot reach
 // the runtime in the wrong order.
+//
+// The lock stops all admission, so the suspension gets SuspendRetry and no
+// longer; one that takes longer is asked for again. The reaper finds the
+// session due on every pass meanwhile: one attempt at a time is enough.
 func (e *Engine) hibernateIdle(sessionID string) {
 	sus, ok := e.runtime.(Suspender)
 	e.mu.Lock()
-	if e.stopped || !ok {
+	if e.stopped || !ok || e.hibernating[sessionID] {
 		e.mu.Unlock()
 		return
 	}
+	e.hibernating[sessionID] = true
 	e.wg.Add(1)
 	e.mu.Unlock()
 	go func() {
 		defer e.wg.Done()
+		defer func() {
+			e.mu.Lock()
+			delete(e.hibernating, sessionID)
+			e.mu.Unlock()
+		}()
 		ctx := context.WithoutCancel(e.ctx)
 		err := e.store.WithAdmission(ctx, func() error {
 			due := false
@@ -112,7 +122,10 @@ func (e *Engine) hibernateIdle(sessionID string) {
 			if w != nil {
 				w.shutdown()
 			}
-			if err := sus.Suspend(ctx, sessionID); err != nil {
+			bounded, cancel := context.WithTimeout(ctx, e.cfg.SuspendRetry)
+			err = sus.Suspend(bounded, sessionID)
+			cancel()
+			if err != nil {
 				return err
 			}
 			return e.update(ctx, sessionID, func(t *txn) error {

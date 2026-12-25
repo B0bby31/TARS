@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -42,5 +43,37 @@ func wait(t *testing.T, what string, ok func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestReleasedOnceTheLeaseIsGivenUp: whoever waits for the election to end
+// finds the lease free, for the next replica to take at once.
+func TestReleasedOnceTheLeaseIsGivenUp(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	timing := Timing{Lease: 2 * time.Second, Renew: time.Second, Retry: 100 * time.Millisecond}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	leads, released := Start(ctx, client, "ns", "a", nil, timing)
+	wait(t, "a to lead", leads)
+	select {
+	case <-released:
+		t.Fatal("the election ended while its context lived")
+	default:
+	}
+	stop()
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the election did not end")
+	}
+	lease, err := client.CoordinationV1().Leases("ns").Get(context.Background(), LeaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if holder := lease.Spec.HolderIdentity; holder != nil && *holder != "" {
+		t.Fatalf("the lease is still held by %q after the election ended", *holder)
+	}
+	if leads() {
+		t.Fatal("the replica still says it leads")
 	}
 }

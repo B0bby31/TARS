@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 
 	"github.com/b0bby31/tars/internal/ids"
 	"github.com/b0bby31/tars/internal/store"
@@ -68,7 +69,12 @@ func (e *Engine) Close(ctx context.Context, sessionID string, cascade bool) (*st
 		// Also when the session was closed already: an earlier cascade may
 		// not have finished.
 		if _, ok := maySpawn(s); ok {
-			e.closeChildren(sessionID)
+			if err := e.closeChildren(ctx, sessionID); err != nil {
+				// The caller hears of it and may ask again; meanwhile the
+				// children are not left to a caller that has gone.
+				e.orphaned(sessionID)
+				return nil, err
+			}
 		}
 	}
 	return s, nil
@@ -122,7 +128,9 @@ func (e *Engine) admit(ctx context.Context) {
 		e.mu.Unlock()
 		go func() {
 			defer e.wg.Done()
-			if err := e.provision(e.ctx, s); err != nil {
+			// A replica that is stopping fails nothing: the provision it cut
+			// short says nothing about the session, which starts elsewhere.
+			if err := e.provision(e.ctx, s); err != nil && e.ctx.Err() == nil {
 				e.failStartup(s.ID, err)
 			}
 		}()
@@ -271,30 +279,35 @@ func (t *txn) idleExpired() error {
 }
 
 // Messages returns the canonical conversation with the boundary it reflects:
-// the end of the last run, or just before the run that is running.
+// the end of the last run, or just before the run that is running. It only
+// reads, and takes no lock a worker writing the session's events waits for.
 func (e *Engine) Messages(ctx context.Context, sessionID string) (api.MessagesSnapshot, error) {
 	out := api.MessagesSnapshot{SessionID: sessionID}
-	err := e.update(ctx, sessionID, func(t *txn) error {
-		if t.s == nil {
-			return NotFound("session", sessionID)
+	s, err := e.store.GetSession(ctx, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return out, NotFound("session", sessionID)
+	}
+	if err != nil {
+		return out, err
+	}
+	out.LatestRunID, out.Seq = strPtr(s.LastCompletedRunID), s.LastTerminalSeq
+	if s.ActiveRunID != "" {
+		run, err := e.store.GetRun(ctx, sessionID, s.ActiveRunID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return out, err
 		}
-		out.LatestRunID, out.Seq, out.Messages = strPtr(t.s.LastCompletedRunID), t.s.LastTerminalSeq, nil
-		before := int64(0)
-		if run, err := t.activeRun(); err != nil {
-			return err
-		} else if run != nil && run.Status == api.RunStatusRunning {
-			before, out.Seq = run.StartSeq, run.StartSeq-1
+		// A run that ended since the session was read leaves the boundary
+		// where it was before the run began, which is as true a snapshot.
+		if err == nil && run.Status == api.RunStatusRunning {
+			out.Seq = run.StartSeq - 1
 		}
-		messages, err := t.tx.Messages()
-		if err != nil {
-			return err
-		}
-		for _, m := range messages {
-			if before == 0 || m.Seq < before {
-				out.Messages = append(out.Messages, m.Message)
-			}
-		}
-		return nil
-	})
+	}
+	// Only a run adds messages, and at or after its RUN_STARTED: everything
+	// up to the boundary is the conversation as it stood there, whatever
+	// has been written since the rows above were read.
+	out.Messages, err = e.store.ListMessages(ctx, sessionID, out.Seq+1)
+	if errors.Is(err, store.ErrNotFound) {
+		return out, NotFound("session", sessionID)
+	}
 	return out, err
 }

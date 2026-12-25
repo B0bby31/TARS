@@ -134,7 +134,7 @@ type Config struct {
 	// StartupTimeout is how long a session may stay in starting.
 	StartupTimeout time.Duration
 	// SuspendRetry is how long after a suspension that did not happen it
-	// is asked for again.
+	// is asked for again, and how long one attempt may take.
 	SuspendRetry time.Duration
 	// ReapInterval is how often lifecycle deadlines are checked.
 	ReapInterval time.Duration
@@ -200,7 +200,9 @@ type Engine struct {
 
 	mu      sync.Mutex
 	workers map[string]*worker
-	stopped bool
+	// hibernating are the sessions being put to sleep right now.
+	hibernating map[string]bool
+	stopped     bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -216,7 +218,7 @@ func New(st store.Store, profiles Profiles, rt Runtime, cfg Config) *Engine {
 	_, cfg.Capabilities.Hibernation = rt.(Suspender)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{cfg: cfg, store: st, profiles: profiles, runtime: rt, log: cfg.Logger,
-		workers: map[string]*worker{}, ctx: ctx, cancel: cancel}
+		workers: map[string]*worker{}, hibernating: map[string]bool{}, ctx: ctx, cancel: cancel}
 }
 
 // Store returns the engine's store.

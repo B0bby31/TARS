@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -19,6 +20,9 @@ func init() {
 		Check{Name: "runs/json-binding", Needs: scripted, Run: checkJSONBinding},
 		Check{Name: "runs/multi-turn", Needs: scripted, Run: checkMultiTurn},
 		Check{Name: "runs/idempotency", Needs: scripted, Run: checkIdempotency},
+		Check{Name: "runs/messages-while-running", Needs: scripted, Run: checkMessagesWhileRunning},
+		Check{Name: "runs/unknown-members", Needs: scripted, Run: checkUnknownMembers},
+		Check{Name: "runs/accept", Needs: scripted, Run: checkAccept},
 		Check{Name: "runs/cancel", Needs: scripted, Run: checkCancel},
 		Check{Name: "runs/failure", Needs: scripted, Run: checkRunFailure},
 		Check{Name: "sessions/close", Needs: scripted, Run: checkClose},
@@ -691,6 +695,166 @@ func checkSessionWorkspace(ctx context.Context, e *Env) error {
 	}
 	if !found {
 		p.addf("?workspaceId=%s did not return the session created on it", ws.WorkspaceID)
+	}
+	return p.err()
+}
+
+// checkMessagesWhileRunning: while a run is running, GET /messages is the
+// conversation just before its RUN_STARTED, and reading the events from the
+// snapshot's seq begins at that event (api-spec.md §4.2).
+func checkMessagesWhileRunning(ctx context.Context, e *Env) error {
+	var p problems
+	thread := newID("boundary")
+	defer e.closeSession(ctx, thread)
+	if _, err := e.runStream(ctx, runInput(thread, "r1", []any{userMessage("u1", say("first answer"))}, nil)); err != nil {
+		return err
+	}
+	if _, err := e.sessionStatus(ctx, thread, api.SessionStatusIdle); err != nil {
+		return err
+	}
+	before, err := e.messages(ctx, thread)
+	if err != nil {
+		return err
+	}
+	history, err := e.history(ctx, thread, userMessage("u2", script(fakeharness.Step{Say: "half an answer"}, fakeharness.Step{Hang: true})))
+	if err != nil {
+		return err
+	}
+	if _, err := e.submit(ctx, runInput(thread, "r2", history, nil)); err != nil {
+		return err
+	}
+	// The run has started and said something, so that the conversation as
+	// stored is ahead of the snapshot.
+	var active api.Run
+	err = e.eventually(ctx, "the second run to start", func() (bool, error) {
+		active, err = e.run(ctx, thread, "r2")
+		return active.Status == api.RunStatusRunning && active.StartSeq != nil, err
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := e.log(ctx, thread, fmt.Sprintf("afterSeq=%d", *active.StartSeq), *active.StartSeq+2); err != nil {
+		return fmt.Errorf("the running run's output: %w", err)
+	}
+	during, err := e.messages(ctx, thread)
+	if err != nil {
+		return err
+	}
+	if during.Seq != *active.StartSeq-1 {
+		p.addf("while r2 runs the snapshot's seq is %d, want activeRun.startSeq - 1 = %d", during.Seq, *active.StartSeq-1)
+	}
+	if during.LatestRunID == nil || *during.LatestRunID != "r1" {
+		p.addf("while r2 runs the snapshot's latestRunId is %v, want r1", during.LatestRunID)
+	}
+	if len(during.Messages) != len(before.Messages) {
+		p.addf("while r2 runs the snapshot has %d messages, want the %d from before its RUN_STARTED", len(during.Messages), len(before.Messages))
+	}
+	events, err := e.log(ctx, thread, fmt.Sprintf("afterSeq=%d", during.Seq), during.Seq+1)
+	if err != nil {
+		return err
+	}
+	if len(events) == 0 || events[0].Type != agui.EventTypeRunStarted || events[0].str("runId") != "r2" {
+		p.addf("the events after the snapshot's seq begin with %v, want r2's RUN_STARTED", types(events))
+	}
+
+	res, err := e.Do(ctx, http.MethodPost, "/v1/sessions/"+thread+"/cancel", nil)
+	if err := expectStatus(res, err, http.StatusAccepted); err != nil {
+		return err
+	}
+	finished, err := e.runDone(ctx, thread, "r2")
+	if err != nil {
+		return err
+	}
+	after, err := e.messages(ctx, thread)
+	if err != nil {
+		return err
+	}
+	if after.LatestRunID == nil || *after.LatestRunID != "r2" || after.Seq <= during.Seq || len(after.Messages) <= len(during.Messages) {
+		p.addf("after r2 (%s) the snapshot has latestRunId %v, seq %d and %d messages", finished.Status, after.LatestRunID, after.Seq, len(after.Messages))
+	}
+	return p.err()
+}
+
+// checkUnknownMembers: members AG-UI does not define are dropped and the run
+// goes ahead; they are not echoed to those who watch (api-spec.md §4.2).
+func checkUnknownMembers(ctx context.Context, e *Env) error {
+	var p problems
+	thread, run := newID("unknown"), newID("run")
+	defer e.closeSession(ctx, thread)
+	body := runInput(thread, run, []any{object{"id": "u1", "role": "user", "content": say("fine"), "madeUpOnTheMessage": true}}, nil)
+	body["madeUpAtTheTop"] = object{"anything": []any{1, nil}}
+	body["tools"] = []any{object{"name": "t", "description": "d", "parameters": object{}, "madeUpOnTheTool": 1}}
+	accepted, err := e.submit(ctx, body)
+	if err != nil {
+		return fmt.Errorf("a request with unknown members: %w", err)
+	}
+	if accepted.Run.RunID != run {
+		p.addf("the run accepted is %q", accepted.Run.RunID)
+	}
+	finished, err := e.runDone(ctx, thread, run)
+	if err != nil {
+		return err
+	}
+	if finished.Status != api.RunStatusSucceeded {
+		p.addf("the run ended %s", finished.Status)
+	}
+	events, err := e.log(ctx, thread, "compact=false", 1)
+	if err != nil {
+		return err
+	}
+	if len(events) == 0 || events[0].Type != agui.EventTypeRunStarted {
+		return fmt.Errorf("the log begins with %v", types(events))
+	}
+	if raw := string(events[0].Raw); strings.Contains(raw, "madeUp") {
+		p.addf("RUN_STARTED.input echoes unknown members: %s", truncate(events[0].Raw))
+	}
+	snapshot, err := e.messages(ctx, thread)
+	if err != nil {
+		return err
+	}
+	if raw, _ := json.Marshal(snapshot); strings.Contains(string(raw), "madeUp") {
+		p.addf("the conversation keeps unknown members: %s", truncate(raw))
+	}
+	// The same request again is the same request.
+	again, err := e.submit(ctx, body)
+	if err != nil || again.Run.RunID != run {
+		p.addf("replaying the request with its unknown members: %v", err)
+	}
+	return p.err()
+}
+
+// checkAccept: the POST streams only for a client that asks for a stream
+// and does not rather have JSON; a type weighted q=0 is one it refuses
+// (api-spec.md §4.2, RFC 9110 §12.5.1).
+func checkAccept(ctx context.Context, e *Env) error {
+	var p problems
+	for _, c := range []struct {
+		accept string
+		stream bool
+	}{
+		{"text/event-stream", true},
+		{"text/event-stream, application/json;q=0.5", true},
+		{"application/json", false},
+		{"*/*", false},
+		{"", false},
+		{"text/event-stream;q=0, application/json", false},
+		{"application/json, text/event-stream;q=0.1", false},
+	} {
+		thread := newID("accept")
+		body := runInput(thread, "r1", []any{userMessage("u1", say("an answer"))}, nil)
+		if c.stream {
+			if _, err := e.runStream(ctx, body, WithHeader("Accept", c.accept)); err != nil {
+				p.addf("Accept %q: %v", c.accept, err)
+			}
+		} else {
+			res, err := e.Do(ctx, http.MethodPost, "/v1/sessions", body, WithHeader("Accept", c.accept))
+			if err := expectStatus(res, err, http.StatusAccepted); err != nil {
+				p.addf("Accept %q: %v", c.accept, err)
+			} else if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				p.addf("Accept %q answered with %s, want JSON", c.accept, ct)
+			}
+		}
+		e.closeSession(ctx, thread)
 	}
 	return p.err()
 }

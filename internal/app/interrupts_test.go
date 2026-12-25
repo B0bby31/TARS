@@ -1,9 +1,12 @@
 package app_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +14,8 @@ import (
 	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/fakeharness"
+	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/internal/store/memory"
 	"github.com/b0bby31/tars/internal/store/postgres/pgtest"
 	"github.com/b0bby31/tars/internal/stream"
 )
@@ -224,5 +229,187 @@ func TestInterruptAnsweredOnAnotherReplica(t *testing.T) {
 	fs = front.stream(t, front.resume(t, "s-far", "r2", allow(id)))
 	if last := fs[len(fs)-1]; last.typ != "RUN_FINISHED" || textOf(fs) != "shipped" {
 		t.Fatalf("the resuming run: %s %q", last.typ, textOf(fs))
+	}
+}
+
+// deaf is a store whose command wake-ups never arrive, so that a session's
+// worker sees what was queued for it only when it next polls.
+type deaf struct{ store.Store }
+
+func (d deaf) Subscribe(topic string) (<-chan struct{}, func()) {
+	if strings.HasPrefix(topic, store.TopicSessionCommands("")) {
+		return nil, func() {}
+	}
+	return d.Store.Subscribe(topic)
+}
+
+// TestCancelQueuedResume: a resuming run cancelled before the agent heard
+// its answers leaves the agent's turn waiting for good. The turn is given
+// up, and the session takes its next runs as if nothing had happened.
+func TestCancelQueuedResume(t *testing.T) {
+	cfg := fast()
+	cfg.PollInterval = 400 * time.Millisecond
+	a := app.New(app.Config{Token: token, Store: deaf{memory.New()}, Profiles: testProfiles(), Engine: cfg, Stream: stream.Options{Keepalive: 100 * time.Millisecond}})
+	a.Start()
+	srv := httptest.NewServer(a.Handler)
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+		a.Close()
+	})
+	r := &replica{app: a, srv: srv}
+
+	fs := r.stream(t, prompt("s-wedge", "r1", "m1", fakeharness.Step{Say: "before "}, ask("deploy", fakeharness.Step{Say: "deployed"})))
+	id := interruptIDs(t, fs)[0]
+	// Accepted and cancelled between two looks of the worker.
+	res := r.call(t, http.MethodPost, "/v1/sessions", r.resume(t, "s-wedge", "r2", allow(id)))
+	res.Body.Close()
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("the resuming run answered %d", res.StatusCode)
+	}
+	res = r.call(t, http.MethodPost, "/v1/sessions/s-wedge/cancel", map[string]any{"runId": "r2"})
+	var cancelled struct {
+		Run     map[string]any `json:"run"`
+		Session map[string]any `json:"session"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&cancelled)
+	res.Body.Close()
+	if res.StatusCode != http.StatusAccepted || cancelled.Run["status"] != "cancelled" || cancelled.Session["status"] != "idle" {
+		t.Fatalf("cancelling the queued resuming run: %d %v %v", res.StatusCode, cancelled.Run["status"], cancelled.Session["status"])
+	}
+	if r.pending(t, "s-wedge") != 0 {
+		t.Fatal("the interrupt is still pending")
+	}
+
+	// The next runs are ordinary turns of the same agent.
+	for _, run := range []string{"r3", "r4"} {
+		fs = r.stream(t, r.next(t, "s-wedge", run, "m-"+run, fakeharness.Step{Say: "said in " + run}))
+		if last := fs[len(fs)-1]; last.typ != "RUN_FINISHED" || textOf(fs) != "said in "+run {
+			t.Fatalf("%s after the cancelled resume ended with %s %v, said %q", run, last.typ, last.data, textOf(fs))
+		}
+	}
+	if got := r.get(t, "/v1/sessions/s-wedge")["status"]; got != "idle" {
+		t.Fatalf("the session is %v", got)
+	}
+}
+
+// TestQuestionsAskedTogether: two permission requests open at once stop the
+// run together and are answered together; abandoning one abandons the turn,
+// and the record says so of both.
+func TestQuestionsAskedTogether(t *testing.T) {
+	// Long enough for both questions to reach the worker before the run stops.
+	r := memoryReplica(t, func(c *engine.Config) { c.FlushInterval = 150 * time.Millisecond })
+	both := func() fakeharness.Step {
+		return fakeharness.Step{Permission: &fakeharness.PermissionStep{
+			ToolCallID: "one", Title: "May I one?",
+			Meanwhile: []fakeharness.Step{ask("two", fakeharness.Step{Say: "two done "})},
+			OnAllow:   []fakeharness.Step{{Say: "one done"}}, OnReject: []fakeharness.Step{{Say: "refused one"}},
+		}}
+	}
+	statuses := func(thread string) map[string]string {
+		out := map[string]string{}
+		_ = r.app.Engine.Store().WithSession(context.Background(), thread, func(tx store.SessionTx) error {
+			all, _ := tx.Interrupts("")
+			for _, i := range all {
+				out[i.ID] = i.Status
+			}
+			return nil
+		})
+		return out
+	}
+
+	ids := interruptIDs(t, r.stream(t, prompt("s-both", "r1", "m1", both())))
+	if len(ids) != 2 || r.pending(t, "s-both") != 2 {
+		t.Fatalf("the run stopped for %v with %d pending, want two interrupts", ids, r.pending(t, "s-both"))
+	}
+	// One answer is not enough, and a resuming run brings no new message.
+	res := r.call(t, http.MethodPost, "/v1/sessions", r.resume(t, "s-both", "r2", allow(ids[0])))
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("answering one of two interrupts: %d", res.StatusCode)
+	}
+	extra := r.resume(t, "s-both", "r2", allow(ids[0]), allow(ids[1]))
+	extra["messages"] = append(extra["messages"].([]any), map[string]any{"id": "m-extra", "role": "user", "content": "and also"})
+	res = r.call(t, http.MethodPost, "/v1/sessions", extra)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnprocessableEntity || r.pending(t, "s-both") != 2 {
+		t.Fatalf("a resuming run with a new message: %d, %d pending", res.StatusCode, r.pending(t, "s-both"))
+	}
+	fs := r.stream(t, r.resume(t, "s-both", "r2", allow(ids[0]), allow(ids[1])))
+	if last := fs[len(fs)-1]; last.typ != "RUN_FINISHED" || textOf(fs) != "two done one done" {
+		t.Fatalf("both allowed: %s %q", last.typ, textOf(fs))
+	}
+	if got := statuses("s-both"); got[ids[0]] != "resolved" || got[ids[1]] != "resolved" {
+		t.Fatalf("interrupts after both were answered: %v", got)
+	}
+
+	// One answered, one abandoned: the turn is abandoned.
+	ids = interruptIDs(t, r.stream(t, prompt("s-mixed", "r1", "m1", both())))
+	if len(ids) != 2 {
+		t.Fatalf("the run stopped for %v", ids)
+	}
+	feed := r.call(t, http.MethodGet, "/v1/events?afterSeq="+strconv.Itoa(int(r.get(t, "/v1/sessions?limit=1")["fleetSeq"].(float64))), nil, "Accept", "text/event-stream")
+	defer feed.Body.Close()
+	fs = r.stream(t, r.resume(t, "s-mixed", "r2", allow(ids[0]), map[string]any{"interruptId": ids[1], "status": "cancelled"}))
+	if outcome, _ := fs[len(fs)-1].data["outcome"].(map[string]any); outcome["type"] != "cancelled" || strings.Contains(textOf(fs), "done") {
+		t.Fatalf("one of two abandoned ended with %v, said %q", fs[len(fs)-1].data, textOf(fs))
+	}
+	if got := statuses("s-mixed"); got[ids[0]] != "cancelled" || got[ids[1]] != "cancelled" {
+		t.Fatalf("interrupts after one was abandoned: %v", got)
+	}
+	told := map[string]string{}
+	frames(t, feed, func(f frame) bool {
+		if f.typ == "interrupt.resolved" {
+			told[f.data["interruptId"].(string)], _ = f.data["status"].(string)
+		}
+		return len(told) == 2
+	})
+	if told[ids[0]] != "cancelled" || told[ids[1]] != "cancelled" {
+		t.Fatalf("the fleet feed said %v", told)
+	}
+	eventually(t, "the session to be idle", func() bool { return r.get(t, "/v1/sessions/s-mixed")["status"] == "idle" })
+	if fs := r.stream(t, r.next(t, "s-mixed", "r3", "m3", fakeharness.Step{Say: "on we go"})); textOf(fs) != "on we go" {
+		t.Fatalf("the run after the abandoned turn said %q", textOf(fs))
+	}
+}
+
+// TestUsageAcrossTurns: a harness reports what its whole session has used;
+// each run is charged what its part of a turn added, and the session's
+// total is what the harness said last.
+func TestUsageAcrossTurns(t *testing.T) {
+	r := memoryReplica(t, nil)
+	used := func(in, out int64) fakeharness.Step {
+		return fakeharness.Step{Usage: &fakeharness.Usage{Model: "m", InputTokens: in, OutputTokens: out}}
+	}
+	usage := func(v any) (in, out float64) {
+		list, _ := v.([]any)
+		if len(list) != 1 {
+			t.Fatalf("usage %v", v)
+		}
+		u := list[0].(map[string]any)
+		in, _ = u["inputTokens"].(float64)
+		out, _ = u["outputTokens"].(float64)
+		return in, out
+	}
+	want := func(run string, in, out float64) {
+		t.Helper()
+		if gotIn, gotOut := usage(r.get(t, "/v1/sessions/s-use/runs/"+run)["usage"]); gotIn != in || gotOut != out {
+			t.Fatalf("run %s used %v in, %v out; want %v and %v", run, gotIn, gotOut, in, out)
+		}
+	}
+	r.stream(t, prompt("s-use", "r1", "m1", fakeharness.Step{Say: "one"}, used(100, 50)))
+	want("r1", 100, 50)
+	r.stream(t, r.next(t, "s-use", "r2", "m2", used(180, 60), fakeharness.Step{Say: "two"}, used(300, 120)))
+	want("r2", 200, 70)
+	// A turn that stops for a question is two runs.
+	fs := r.stream(t, r.next(t, "s-use", "r3", "m3", used(350, 130), ask("go", used(400, 150), fakeharness.Step{Say: "three"}, used(500, 200))))
+	want("r3", 50, 10)
+	r.stream(t, r.resume(t, "s-use", "r4", allow(interruptIDs(t, fs)[0])))
+	want("r4", 150, 70)
+	r.stream(t, r.next(t, "s-use", "r5", "m5", fakeharness.Step{Say: "five"}, used(510, 201)))
+	want("r5", 10, 1)
+	eventually(t, "the session to be idle", func() bool { return r.get(t, "/v1/sessions/s-use")["status"] == "idle" })
+	if in, out := usage(r.get(t, "/v1/sessions/s-use")["usage"]); in != 510 || out != 201 {
+		t.Fatalf("the session used %v in, %v out; the harness reported 510 and 201", in, out)
 	}
 }
