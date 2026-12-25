@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -84,7 +85,17 @@ func (p *Publisher) Publish(ctx context.Context, workspaceRoot, rawPath, name, m
 	if err != nil {
 		return Published{}, err
 	}
-	f, err := os.Open(target)
+	root, err := ResolveWorkspacePath(workspaceRoot, "")
+	if err != nil {
+		return Published{}, err
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return Published{}, workspaceErr("file not found: %s", rawPath)
+	}
+	// Opened beneath the root: a link put in the path since it was resolved
+	// does not lead out of the workspace.
+	f, err := os.OpenInRoot(root, rel)
 	if err != nil {
 		return Published{}, workspaceErr("file not found: %s", rawPath)
 	}
@@ -126,12 +137,25 @@ func (p *Publisher) Publish(ctx context.Context, workspaceRoot, rawPath, name, m
 
 	// The body is a size-limited view of the file: if it grew since it was
 	// hashed, the store gets what was announced and rejects it by its hash.
-	req, err := http.NewRequestWithContext(ctx, begun.Upload.Method, begun.Upload.URL, io.NewSectionReader(f, 0, size))
+	var body io.Reader = io.NewSectionReader(f, 0, size)
+	if size == 0 {
+		// An empty body of unknown kind would be sent chunked, without the
+		// Content-Length that was signed.
+		body = http.NoBody
+	}
+	req, err := http.NewRequestWithContext(ctx, begun.Upload.Method, begun.Upload.URL, body)
 	if err != nil {
 		return Published{}, err
 	}
 	req.ContentLength = size
 	for header, value := range begun.Upload.Headers {
+		if strings.EqualFold(header, "Content-Length") {
+			// The length is signed; it is sent as the request's own.
+			if value != strconv.FormatInt(size, 10) {
+				return Published{}, fmt.Errorf("the upload was signed for %s bytes, not %d", value, size)
+			}
+			continue
+		}
 		req.Header.Set(header, value)
 	}
 	res, err := p.client().Do(req)
