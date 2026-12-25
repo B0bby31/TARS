@@ -97,7 +97,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serve(who Identity, ws *websocket.Conn) {
 	t := newTransport(ws)
 	closeWith := func(code int, err error) {
+		t.once.Do(func() { close(t.done) })
+		t.wm.Lock()
 		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncate(err.Error(), 100)), time.Now().Add(time.Second))
+		t.wm.Unlock()
 		_ = ws.Close()
 	}
 	// refuse turns the relay away for good; later sends it to try again,
@@ -129,8 +132,10 @@ func (s *Server) serve(who Identity, ws *websocket.Conn) {
 		}
 	}
 
-	// A warm sandbox waits here, for as long as it stays connected. Nothing
-	// is read meanwhile, so pings are what notice a relay that went away.
+	// A warm sandbox waits here, for as long as it stays connected. It is
+	// pinged and read from meanwhile: its pongs say it is still there, and
+	// a relay that closed, or went silent, is noticed. It has nothing to
+	// say yet; if it does, that is kept for whoever reads next.
 	waiting, stopWaiting := context.WithCancel(context.Background())
 	go func() {
 		tick := time.NewTicker(relay.PingEvery)
@@ -147,9 +152,17 @@ func (s *Server) serve(who Identity, ws *websocket.Conn) {
 			}
 		}
 	}()
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		if t.watch(waiting) != nil {
+			stopWaiting()
+		}
+	}()
 	sessionID, err := s.Backend.Session(waiting, who)
 	gone := waiting.Err() != nil
 	stopWaiting()
+	<-watched // one reader at a time
 	if err != nil {
 		if gone {
 			err = errors.New("the relay went away before its sandbox was claimed")
@@ -206,7 +219,10 @@ func (s *Server) serve(who Identity, ws *websocket.Conn) {
 	default:
 		// The harness is set up from the start. A relay that was started
 		// by a replica that did not get to store the outcome has kept the
-		// answers; the same requests fetch them again.
+		// harness's answers and sends them again. The one to initialize is
+		// taken as this replica's own; the session that replica asked for
+		// is left alone, and with it the control-plane token it was given,
+		// which the one minted here has replaced.
 		if hello.Started {
 			if err := t.write(relay.Frame{LastAckedSeq: &zero}); err != nil {
 				later(err)
@@ -266,6 +282,14 @@ type transport struct {
 
 	wm sync.Mutex // one writer at a time
 
+	// in carries what the pump reads, one frame at a time, and is closed
+	// when reading has failed with readErr. held is a frame, or the end,
+	// taken by watch and still to be read.
+	in      chan relay.Frame
+	readErr error
+	held    *relay.Frame
+	ended   bool
+
 	// onResult belongs to the reader.
 	onResult func(json.RawMessage)
 	// seq is the highest Seq taken from the relay. Frames up to it are
@@ -280,10 +304,55 @@ var _ acplink.Resumable = (*transport)(nil)
 
 func newTransport(ws *websocket.Conn) *transport {
 	ws.SetReadLimit(relay.MaxFrame)
-	t := &transport{ws: ws, done: make(chan struct{})}
+	t := &transport{ws: ws, done: make(chan struct{}), in: make(chan relay.Frame)}
 	t.alive()
 	ws.SetPongHandler(func(string) error { t.alive(); return nil })
+	go t.pump()
 	return t
+}
+
+// pump reads the connection for as long as it lasts, whether or not anybody
+// wants a frame just now: pongs and a closing frame are only ever seen by
+// reading. It hands over one frame at a time, so a relay that is not
+// listened to is not read ahead of either.
+func (t *transport) pump() {
+	defer close(t.in)
+	for {
+		// Silence counts from when the relay is listened to: time spent
+		// handing a frame over is not the relay's.
+		t.alive()
+		_, raw, err := t.ws.ReadMessage()
+		var f relay.Frame
+		if err == nil {
+			err = json.Unmarshal(raw, &f)
+		}
+		if err != nil {
+			t.readErr = err
+			return
+		}
+		select {
+		case t.in <- f:
+		case <-t.done:
+			t.readErr = errors.New("attach: the connection was closed")
+			return
+		}
+	}
+}
+
+// watch waits until ctx is done or the relay says something or goes away,
+// which it reports as an error. What it took is read next.
+func (t *transport) watch(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	case f, ok := <-t.in:
+		if !ok {
+			t.ended = true
+			return t.readErr
+		}
+		t.held = &f
+		return nil
+	}
 }
 
 // alive pushes back the moment the relay is taken for dead.
@@ -306,14 +375,19 @@ func (t *transport) ping() error {
 	return t.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(relay.WriteWait))
 }
 
+// read returns the relay's next frame. One goroutine reads at a time.
 func (t *transport) read() (relay.Frame, error) {
-	var f relay.Frame
-	_, raw, err := t.ws.ReadMessage()
-	if err != nil {
-		return f, err
+	if f := t.held; f != nil {
+		t.held = nil
+		return *f, nil
 	}
-	_ = t.ws.SetReadDeadline(time.Now().Add(relay.DeadAfter))
-	return f, json.Unmarshal(raw, &f)
+	if !t.ended {
+		if f, ok := <-t.in; ok {
+			return f, nil
+		}
+		t.ended = true
+	}
+	return relay.Frame{}, t.readErr
 }
 
 // keepalive pings the relay until the transport closes, so that a peer that
