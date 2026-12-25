@@ -87,6 +87,8 @@ func TestSeedHomeFromTarball(t *testing.T) {
 		{name: ".gemini/config/mcp_config.json", typeflag: tar.TypeReg, body: `{"stale":true}`},
 		{name: ".gemini/GEMINI.md", typeflag: tar.TypeReg, body: "stale policy"},
 		{name: ".gemini/antigravity-cli/settings.json", typeflag: tar.TypeReg, body: `{"agentMode":"auto"}`},
+		{name: ".gemini/config/rules/mine.md", typeflag: tar.TypeReg, body: "somebody's own rule"},
+		{name: ".gemini/config/skills/mine/SKILL.md", typeflag: tar.TypeReg, body: "somebody's own skill"},
 	})
 
 	if err := os.WriteFile(filepath.Join(taskCfgDir, "POLICY.md"), []byte("# Strict MCP Policy"), 0o644); err != nil {
@@ -110,6 +112,12 @@ func TestSeedHomeFromTarball(t *testing.T) {
 	// MCP servers come in session/new alone, never from somebody's home.
 	if _, err := os.Stat(filepath.Join(homeDir, ".gemini/config/mcp_config.json")); !os.IsNotExist(err) {
 		t.Fatalf("the bundle's mcp_config.json was kept: %v", err)
+	}
+	// Nor rules and skills: this profile brings none, so there are none.
+	for _, personal := range []string{".gemini/config/rules", ".gemini/config/skills"} {
+		if _, err := os.Stat(filepath.Join(homeDir, personal)); !os.IsNotExist(err) {
+			t.Fatalf("the bundle's %s was kept: %v", personal, err)
+		}
 	}
 	assertFileContent(t, filepath.Join(homeDir, ".gemini/GEMINI.md"), "# Strict MCP Policy")
 	assertJSONFileEqual(t, filepath.Join(homeDir, ".gemini/antigravity-cli/settings.json"), `{"permissions":{"deny":["command(*)"]}}`)
@@ -210,6 +218,90 @@ func TestExtractTarGzRejectsTraversalAndEscapingSymlinks(t *testing.T) {
 	}
 }
 
+// TestExtractTarGzStaysInsideThroughChainedLinks: each of these links is
+// harmless by its own text; together they lead out of the destination.
+func TestExtractTarGzStaysInsideThroughChainedLinks(t *testing.T) {
+	for name, entries := range map[string][]tarEntry{
+		"a file written through the links": {
+			{name: "p", typeflag: tar.TypeSymlink, linkname: "."},
+			{name: "p/q", typeflag: tar.TypeSymlink, linkname: ".."},
+			{name: "q/evil.txt", typeflag: tar.TypeReg, body: "bad"},
+		},
+		"a directory made through the links": {
+			{name: "p", typeflag: tar.TypeSymlink, linkname: "."},
+			{name: "p/q", typeflag: tar.TypeSymlink, linkname: ".."},
+			{name: "q/evil/", typeflag: tar.TypeDir},
+		},
+		"the links alone": {
+			{name: "p", typeflag: tar.TypeSymlink, linkname: "."},
+			{name: "p/q", typeflag: tar.TypeSymlink, linkname: ".."},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			destDir := filepath.Join(tmp, "outer", "dest")
+			if err := os.MkdirAll(destDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tarPath := filepath.Join(tmp, "bad.tar.gz")
+			writeTestTarGz(t, tarPath, entries)
+			if err := extractTarGzSafely(tarPath, destDir, maxTarExtractBytes); err == nil {
+				t.Fatal("the archive was extracted")
+			}
+			outer, err := os.ReadDir(filepath.Join(tmp, "outer"))
+			if err != nil || len(outer) != 1 {
+				t.Fatalf("outside the destination there is now %v (%v)", outer, err)
+			}
+			if _, err := os.Lstat(filepath.Join(destDir, "q")); name == "the links alone" && !os.IsNotExist(err) {
+				t.Fatalf("the link that leads outside was left in place: %v", err)
+			}
+		})
+	}
+}
+
+// TestExtractTarGzKeepsTheLoginPrivate: the bundle holds credentials, which
+// are their owner's alone whatever modes the archive gives them, and links
+// that stay inside are kept.
+func TestExtractTarGzKeepsTheLoginPrivate(t *testing.T) {
+	tmp := t.TempDir()
+	destDir := filepath.Join(tmp, "dest")
+	if err := os.MkdirAll(filepath.Join(destDir, ".gemini"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A file that is already there, readable by all.
+	if err := os.WriteFile(filepath.Join(destDir, ".gemini", "old.json"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tarPath := filepath.Join(tmp, "seed.tar.gz")
+	writeTestTarGz(t, tarPath, []tarEntry{
+		{name: ".gemini/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: ".gemini/oauth_creds.json", typeflag: tar.TypeReg, body: "secret", mode: 0o644},
+		{name: ".gemini/old.json", typeflag: tar.TypeReg, body: "new", mode: 0o666},
+		{name: ".gemini/tool", typeflag: tar.TypeReg, body: "#!/bin/sh", mode: 0o777},
+		{name: ".gemini/current", typeflag: tar.TypeSymlink, linkname: "oauth_creds.json"},
+		{name: ".gemini/dangling", typeflag: tar.TypeSymlink, linkname: "not-there"},
+	})
+	if err := extractTarGzSafely(tarPath, destDir, maxTarExtractBytes); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{
+		".gemini": 0o700, ".gemini/oauth_creds.json": 0o600, ".gemini/old.json": 0o600, ".gemini/tool": 0o600,
+	} {
+		info, err := os.Stat(filepath.Join(destDir, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s has mode %o, want %o", path, got, want)
+		}
+	}
+	assertFileContent(t, filepath.Join(destDir, ".gemini/old.json"), "new")
+	assertFileContent(t, filepath.Join(destDir, ".gemini/current"), "secret")
+	if target, err := os.Readlink(filepath.Join(destDir, ".gemini/dangling")); err != nil || target != "not-there" {
+		t.Fatalf("a link that leads nowhere: %q, %v", target, err)
+	}
+}
+
 // TestSeedHomeWithoutProfileConfig: a profile may bring nothing. The home
 // then has the image's settings, and no policy, not even a bundled one.
 func TestSeedHomeWithoutProfileConfig(t *testing.T) {
@@ -249,6 +341,8 @@ func TestPackOAuthTarGzAndRoundTrip(t *testing.T) {
 		".gemini/antigravity-cli/settings.json": `{"should":"skip"}`,
 		".gemini/antigravity-cli/mcp/tool.json": `{"should":"skip"}`,
 		".gemini/antigravity-cli/cli.log":       "log line",
+		".gemini/config/rules/mine.md":          "should skip",
+		".gemini/config/skills/mine/SKILL.md":   "should skip",
 	}
 	for rel, content := range files {
 		full := filepath.Join(homeDir, rel)
@@ -256,6 +350,25 @@ func TestPackOAuthTarGzAndRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A real home has links. Those that stay inside it are packed; those
+	// that lead out of it, which seed-home would refuse the whole bundle
+	// for, are not.
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("not ours"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		".gemini/current":  "oauth_creds.json",
+		".gemini/absolute": outside,
+		".gemini/relative": filepath.Join("..", "..", filepath.Base(filepath.Dir(outside)), "outside"),
+		".gemini/self":     ".",
+		// Inside by its text, outside by where "self" leads.
+		".gemini/self2": "self/../..",
+	} {
+		if err := os.Symlink(target, filepath.Join(homeDir, link)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -277,8 +390,14 @@ func TestPackOAuthTarGzAndRoundTrip(t *testing.T) {
 
 	assertFileContent(t, filepath.Join(destDir, ".gemini/oauth_creds.json"), `{"refresh":"tok"}`)
 	assertFileContent(t, filepath.Join(destDir, ".config/antigravity/state.json"), `{"user":"ok"}`)
+	assertFileContent(t, filepath.Join(destDir, ".gemini/current"), `{"refresh":"tok"}`)
 
 	for _, excluded := range []string{
+		".gemini/absolute",
+		".gemini/relative",
+		".gemini/self2",
+		".gemini/config/rules",
+		".gemini/config/skills",
 		".gemini/config/mcp_config.json",
 		".gemini/GEMINI.md",
 		".gemini/antigravity-cli/settings.json",
@@ -530,12 +649,14 @@ func assertFileContent(t *testing.T, path, want string) {
 }
 
 func TestCheckAgyVersion(t *testing.T) {
-	for _, ok := range []string{"1.5.30", "1.6.1\n", "agy v2.0.0", "1.5.31-rc1", "1.10.0"} {
+	for _, ok := range []string{"1.5.30", "1.6.1\n", "agy v2.0.0", "1.5.31-rc1", "1.10.0", "1.5.30+build.7", "1.6.0-rc1"} {
 		if err := checkAgyVersion(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "1.5.29", "1.4.99", "0.9.0", "latest", "1.5", "1.x.3"} {
+	// A pre-release of the first version that enforces deny rules is not
+	// that version yet.
+	for _, bad := range []string{"", "1.5.29", "1.4.99", "0.9.0", "latest", "1.5", "1.x.3", "1.5.30-rc1", "v1.5.30-beta.2", "1.5.30rc1", "1.5.29+build.7"} {
 		if err := checkAgyVersion(bad); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
