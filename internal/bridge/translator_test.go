@@ -75,8 +75,8 @@ func TestTranslatorGolden(t *testing.T) {
 				}
 				out := tr.Update(u)
 				emit(out.Events)
-				if out.Usage != nil {
-					usage, _ := json.Marshal(map[string]any{"usage": out.Usage})
+				if out.SessionTotal != nil {
+					usage, _ := json.Marshal(map[string]any{"sessionTotal": out.SessionTotal})
 					got.Write(append(usage, '\n'))
 				}
 			}
@@ -130,5 +130,173 @@ func TestPrompt(t *testing.T) {
 	}
 	if _, err := Prompt([]agui.Message{msg("assistant", `"only this"`)}, caps); err == nil {
 		t.Error("a run with nothing to forward was accepted")
+	}
+}
+
+// types lists the events' types with the tool call each is about.
+func types(events []agui.Event) string {
+	var out []string
+	for _, ev := range events {
+		s := string(ev.Type)
+		if ev.ToolCallID != "" {
+			s += ":" + ev.ToolCallID
+		}
+		if ev.Type == agui.EventTypeToolCallArgs || ev.Type == agui.EventTypeToolCallResult {
+			text, _ := agui.TextOf(ev.Delta)
+			if ev.Type == agui.EventTypeToolCallResult {
+				text, _ = agui.TextOf(ev.Content)
+			}
+			s += "=" + text
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, " ")
+}
+
+func toolUpdate(kind, id, status, input string) acp.Update {
+	u := acp.Update{SessionUpdate: kind, ToolCallID: id, Title: "Run", Status: status}
+	if input != "" {
+		u.RawInput = json.RawMessage(input)
+	}
+	return u
+}
+
+// TestSuspendLeavesOtherToolCallsAlone: a question about one tool call
+// settles that call's arguments and nobody else's. A second call announced
+// beside it still gets its real input, as it does when its own question
+// follows.
+func TestSuspendLeavesOtherToolCallsAlone(t *testing.T) {
+	var tr Translator
+	tr.Update(toolUpdate(acp.UpdateToolCall, "tc1", acp.ToolPending, `{}`))
+	tr.Update(toolUpdate(acp.UpdateToolCall, "tc2", acp.ToolPending, `{}`))
+	// The first question: its own call comes with its input.
+	got := tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc1", acp.ToolPending, `{"cmd":"one"}`)).Events
+	got = append(got, tr.Suspend("tc1")...)
+	if want := `TOOL_CALL_ARGS:tc1={"cmd":"one"} TOOL_CALL_END:tc1`; types(got) != want {
+		t.Fatalf("the first question emitted %s, want %s", types(got), want)
+	}
+	// The second, a moment later.
+	got = tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc2", acp.ToolPending, `{"cmd":"two"}`)).Events
+	got = append(got, tr.Suspend("tc2")...)
+	if want := `TOOL_CALL_ARGS:tc2={"cmd":"two"} TOOL_CALL_END:tc2`; types(got) != want {
+		t.Fatalf("the second question emitted %s, want %s", types(got), want)
+	}
+	// A question about a call that came with no input settles it as empty,
+	// and one that names no call settles none.
+	tr.Update(toolUpdate(acp.UpdateToolCall, "tc3", acp.ToolPending, ""))
+	tr.Update(toolUpdate(acp.UpdateToolCall, "tc4", acp.ToolPending, ""))
+	if got := types(tr.Suspend("tc3")); got != `TOOL_CALL_ARGS:tc3={} TOOL_CALL_END:tc3` {
+		t.Fatalf("a question about a call without input emitted %s", got)
+	}
+	if got := tr.Suspend(""); len(got) != 0 {
+		t.Fatalf("a question about no call emitted %s", types(got))
+	}
+}
+
+// TestEmptyInputIsNotFinal: a call that starts running under the empty
+// object it was announced with still gets the input that follows.
+func TestEmptyInputIsNotFinal(t *testing.T) {
+	var tr Translator
+	tr.Update(toolUpdate(acp.UpdateToolCall, "tc1", acp.ToolPending, `{}`))
+	if got := tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc1", acp.ToolInProgress, `{}`)).Events; len(got) != 0 {
+		t.Fatalf("an empty input was settled on: %s", types(got))
+	}
+	got := tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc1", acp.ToolInProgress, `{"path":"a"}`)).Events
+	if want := `TOOL_CALL_ARGS:tc1={"path":"a"} TOOL_CALL_END:tc1`; types(got) != want {
+		t.Fatalf("the input emitted %s, want %s", types(got), want)
+	}
+	// A call that never gets one ends with the empty object.
+	tr.Update(toolUpdate(acp.UpdateToolCall, "tc2", acp.ToolPending, `{}`))
+	tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc2", acp.ToolInProgress, ""))
+	got = tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc2", acp.ToolCompleted, "")).Events
+	if want := `TOOL_CALL_ARGS:tc2={} TOOL_CALL_END:tc2 TOOL_CALL_RESULT:tc2=`; types(got) != want {
+		t.Fatalf("the call's end emitted %s, want %s", types(got), want)
+	}
+}
+
+// TestToolOutputNotesWhatIsNotText: output AG-UI cannot carry leaves a note
+// rather than nothing.
+func TestToolOutputNotesWhatIsNotText(t *testing.T) {
+	var tr Translator
+	tr.Update(toolUpdate(acp.UpdateToolCall, "tc1", acp.ToolPending, `{"a":1}`))
+	done := toolUpdate(acp.UpdateToolCallMore, "tc1", acp.ToolCompleted, "")
+	done.Content = json.RawMessage(`[
+		{"type":"content","content":{"type":"text","text":"done"}},
+		{"type":"content","content":{"type":"image","data":"AAAA","mimeType":"image/png"}},
+		{"type":"content","content":{"type":"resource","resource":{"uri":"file:///a.bin","blob":"AAAA"}}},
+		{"type":"diff","path":"/w/a.go","newText":"x"},
+		{"type":"terminal","terminalId":"term-1"},
+		{"type":"session","sessionId":"child-1"}]`)
+	got := tr.Update(done).Events
+	last := got[len(got)-1]
+	text, _ := agui.TextOf(last.Content)
+	want := "done\n[image image/png]\n[resource file:///a.bin]\nEdited /w/a.go\n[terminal term-1]\n[session child-1]"
+	if last.Type != agui.EventTypeToolCallResult || text != want {
+		t.Fatalf("the result is %q, want %q", text, want)
+	}
+}
+
+// TestMeter: the running totals of a session become what each turn used.
+func TestMeter(t *testing.T) {
+	total := func(model string, in, out int64) agui.TokenUsage {
+		return agui.TokenUsage{Model: model, InputTokens: agui.Ptr(in), OutputTokens: agui.Ptr(out), TotalTokens: agui.Ptr(in + out)}
+	}
+	show := func(u []agui.TokenUsage) string {
+		var out []string
+		for _, e := range u {
+			out = append(out, fmt.Sprintf("%s:%d+%d=%d", e.Model, *e.InputTokens, *e.OutputTokens, *e.TotalTokens))
+		}
+		return strings.Join(out, " ")
+	}
+	var m Meter
+	m.Begin()
+	if got := show(m.Report([]agui.TokenUsage{total("a", 10, 5)})); got != "a:10+5=15" {
+		t.Fatalf("the first turn used %s", got)
+	}
+	if got := show(m.Report([]agui.TokenUsage{total("a", 30, 10)})); got != "a:30+10=40" {
+		t.Fatalf("the first turn then used %s", got)
+	}
+	// The next turn is charged what it adds, per model, and what another
+	// replica's meter restored from this one's state would charge.
+	m.Begin()
+	raw, _ := json.Marshal(m)
+	var other Meter
+	if err := json.Unmarshal(raw, &other); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Meter{&m, &other} {
+		if got := show(m.Report([]agui.TokenUsage{total("a", 50, 15), total("b", 7, 3)})); got != "a:20+5=25 b:7+3=10" {
+			t.Fatalf("the second turn used %s", got)
+		}
+	}
+	// A total that drops is a harness counting anew: nothing is lost of
+	// what the turn used before, and nothing is counted twice.
+	if got := show(m.Report([]agui.TokenUsage{total("a", 4, 1)})); got != "a:24+6=30 b:7+3=10" {
+		t.Fatalf("after the harness began again the second turn used %s", got)
+	}
+	// A total reported between turns is where the next one starts.
+	m.Report([]agui.TokenUsage{total("a", 9, 1), total("b", 7, 3)})
+	m.Begin()
+	if got := show(m.Report([]agui.TokenUsage{total("a", 10, 2), total("b", 7, 3)})); got != "a:1+1=2 b:0+0=0" {
+		t.Fatalf("the third turn used %s", got)
+	}
+}
+
+// TestPromptNeedsMimeType: an image or audio part without the type ACP
+// requires is refused, not sent without it.
+func TestPromptNeedsMimeType(t *testing.T) {
+	var caps acp.AgentCapabilities
+	caps.PromptCapabilities.Image, caps.PromptCapabilities.Audio = true, true
+	for _, typ := range []string{"image", "audio"} {
+		content := json.RawMessage(fmt.Sprintf(`[{"type":%q,"data":"AAAA"}]`, typ))
+		_, err := Prompt([]agui.Message{{ID: "m1", Role: "user", Content: content}}, caps)
+		if err == nil || !strings.Contains(err.Error(), "mimeType") {
+			t.Errorf("%s without a mimeType: %v", typ, err)
+		}
+	}
+	content := json.RawMessage(`[{"type":"image","data":"AAAA","mimeType":"image/png"}]`)
+	blocks, err := Prompt([]agui.Message{{ID: "m1", Role: "user", Content: content}}, caps)
+	if err != nil || len(blocks) != 1 || blocks[0].MimeType != "image/png" {
+		t.Fatalf("an image with its type: %+v, %v", blocks, err)
 	}
 }

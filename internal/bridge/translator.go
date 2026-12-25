@@ -40,8 +40,11 @@ type toolCall struct {
 // Output is what one update translates to.
 type Output struct {
 	Events []agui.Event
-	// Usage, when not nil, replaces what the turn has used so far.
-	Usage []agui.TokenUsage
+	// SessionTotal, when not nil, is the harness's running total of tokens
+	// for the whole session, counted from wherever the harness began. It
+	// replaces the total before it and is never a turn's own usage: a
+	// Meter works that out.
+	SessionTotal []agui.TokenUsage
 }
 
 func (t *Translator) newID(prefix string) string {
@@ -150,8 +153,11 @@ func (t *Translator) Update(u acp.Update) Output {
 		})
 
 	case acp.UpdateUsage:
+		// Of what ACP reports here only the running total counts tokens
+		// consumed. The context window's fill and the session's cost have
+		// no place in AG-UI's usage and are left out.
 		if u.CumulativeUsage != nil {
-			out.Usage = Usage(*u.CumulativeUsage)
+			out.SessionTotal = Usage(*u.CumulativeUsage)
 		}
 	}
 	return out
@@ -189,6 +195,15 @@ func toolName(u acp.Update) string {
 
 func present(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
 
+// filled says whether a tool call's input is more than the empty object.
+func filled(raw json.RawMessage) bool {
+	if !present(raw) {
+		return false
+	}
+	var object map[string]json.RawMessage
+	return json.Unmarshal(raw, &object) != nil || len(object) > 0
+}
+
 func (t *Translator) tool(u acp.Update, out *[]agui.Event) {
 	if u.ToolCallID == "" {
 		return
@@ -212,7 +227,7 @@ func (t *Translator) tool(u acp.Update, out *[]agui.Event) {
 	// An input sent after the announcement is taken as the final one.
 	revised := false
 	if present(u.RawInput) && !call.sealed {
-		revised = !fresh && string(u.RawInput) != "{}"
+		revised = !fresh && filled(u.RawInput)
 		call.input = u.RawInput
 	}
 	if present(u.Content) {
@@ -224,7 +239,9 @@ func (t *Translator) tool(u acp.Update, out *[]agui.Event) {
 	// AG-UI arguments can only be appended to, so they are sent once: when
 	// the harness fills the input in, when the call starts running with its
 	// input known, or when it is over.
-	if !call.sealed && (terminal(u.Status) || revised || (u.Status == acp.ToolInProgress && present(call.input))) {
+	// An empty object is what a harness announces a call with before it knows
+	// the input: it is not an input to settle on while more may come.
+	if !call.sealed && (terminal(u.Status) || revised || (u.Status == acp.ToolInProgress && filled(call.input))) {
 		t.seal(u.ToolCallID, call, out)
 	}
 	if terminal(u.Status) {
@@ -249,6 +266,28 @@ func (t *Translator) seal(id string, call *toolCall, out *[]agui.Event) {
 		agui.Event{Type: agui.EventTypeToolCallEnd, ToolCallID: id})
 }
 
+// outputText is what a content block contributes to a tool call's output.
+// AG-UI carries text only, so what is not text leaves a note that it was
+// there instead of an output that looks empty.
+func outputText(b acp.ContentBlock) string {
+	raw, _ := json.Marshal(b)
+	if text := blockText(raw); text != "" {
+		return text
+	}
+	switch b.Type {
+	case "image", "audio":
+		return "[" + strings.TrimSpace(b.Type+" "+b.MimeType) + "]"
+	case "resource":
+		var r struct {
+			URI      string `json:"uri"`
+			MimeType string `json:"mimeType"`
+		}
+		_ = json.Unmarshal(b.Resource, &r)
+		return "[" + strings.TrimSpace("resource "+r.URI) + "]"
+	}
+	return ""
+}
+
 // toolOutput renders a finished call's output as the text AG-UI carries.
 func toolOutput(call *toolCall, status string) string {
 	var items []acp.ToolCallContent
@@ -258,13 +297,16 @@ func toolOutput(call *toolCall, status string) string {
 		switch item.Type {
 		case "content":
 			if item.Content != nil {
-				raw, _ := json.Marshal(item.Content)
-				if text := blockText(raw); text != "" {
+				if text := outputText(*item.Content); text != "" {
 					parts = append(parts, text)
 				}
 			}
 		case "diff":
 			parts = append(parts, "Edited "+item.Path)
+		case "terminal":
+			parts = append(parts, "[terminal "+item.TerminalID+"]")
+		case "session":
+			parts = append(parts, "[session "+item.SessionID+"]")
 		}
 	}
 	switch {
@@ -298,14 +340,17 @@ func (t *Translator) End(cancelled bool) []agui.Event {
 }
 
 // Suspend closes what the turn has open without ending it, for a run that
-// stops while its turn waits for an answer. Tool calls are remembered, so
-// their results still find them when the turn goes on.
-func (t *Translator) Suspend() []agui.Event {
+// may stop while its turn waits for an answer about the tool call asked.
+// That call's arguments are as final as they get, and are sent. Other calls
+// keep theirs: the harness may still be filling them in, and the run may
+// well go on. Tool calls are remembered, so their results still find them
+// when the turn goes on.
+func (t *Translator) Suspend(asked string) []agui.Event {
 	var out []agui.Event
 	t.closeText(&out)
 	t.closeReasoning(&out)
-	for _, id := range t.unsealed() {
-		t.seal(id, t.tools[id], &out)
+	if call := t.tools[asked]; call != nil && !call.sealed {
+		t.seal(asked, call, &out)
 	}
 	return out
 }
@@ -455,6 +500,9 @@ func Prompt(messages []agui.Message, caps acp.AgentCapabilities) ([]acp.ContentB
 				if p.Text != "" {
 					out = append(out, acp.TextBlock(p.Text))
 				}
+			case data != "" && mime == "" && (p.Type == "image" || p.Type == "audio"):
+				// ACP requires the type of the data.
+				return nil, fmt.Errorf("message %q has %s content without a mimeType", m.ID, p.Type)
 			case data != "" && (p.Type == "image" || strings.HasPrefix(mime, "image/")) && caps.PromptCapabilities.Image:
 				out = append(out, acp.ContentBlock{Type: "image", Data: data, MimeType: mime})
 			case data != "" && (p.Type == "audio" || strings.HasPrefix(mime, "audio/")) && caps.PromptCapabilities.Audio:
