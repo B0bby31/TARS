@@ -37,15 +37,34 @@ type Store struct {
 
 	admission sync.Mutex
 	hub       *store.Hub
+	now       func() time.Time
+}
+
+// Option tunes a Store.
+type Option func(*Store)
+
+// WithClock sets the clock idempotency keys expire by and fleet events are
+// aged by. The default is time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(st *Store) {
+		if now != nil {
+			st.now = now
+		}
+	}
 }
 
 // New returns an empty store.
-func New() *Store {
-	return &Store{
+func New(opts ...Option) *Store {
+	st := &Store{
 		sessions:    map[string]*sessionData{},
 		idempotency: map[string]store.IdempotencyRecord{},
 		hub:         store.NewHub(),
+		now:         time.Now,
 	}
+	for _, opt := range opts {
+		opt(st)
+	}
+	return st
 }
 
 var _ store.Store = (*Store)(nil)
@@ -296,7 +315,7 @@ func (t *tx) Idempotency(principal, path, key string) (*store.IdempotencyRecord,
 			return &c, nil
 		}
 	}
-	if rec, ok := t.st.idempotency[idemKey(principal, path, key)]; ok && rec.ExpiresAt.After(time.Now()) {
+	if rec, ok := t.st.idempotency[idemKey(principal, path, key)]; ok && rec.ExpiresAt.After(t.st.now()) {
 		return &rec, nil
 	}
 	return nil, store.ErrNotFound
@@ -391,7 +410,7 @@ func (st *Store) commit(t *tx) []string {
 	for _, f := range t.fleet {
 		st.fleetHead++
 		st.fleet = append(st.fleet, store.FleetEvent{Seq: st.fleetHead, Type: f.typ, SessionID: t.id, Payload: f.build(st.fleetHead)})
-		st.fleetAt = append(st.fleetAt, time.Now())
+		st.fleetAt = append(st.fleetAt, st.now())
 	}
 	if len(t.fleet) > 0 {
 		topics = append(topics, store.TopicFleet)
@@ -714,6 +733,14 @@ func (st *Store) Prune(_ context.Context, r store.Retention) (store.Pruned, erro
 		if closedBefore(d.session, r.Sessions) {
 			delete(st.sessions, id)
 			out.Sessions++
+			// A key outlives its session only to answer a replay with a
+			// conflict, so the keys go with the session they point at.
+			for key, rec := range st.idempotency {
+				if rec.SessionID == id {
+					delete(st.idempotency, key)
+					out.IdempotencyKeys++
+				}
+			}
 			continue
 		}
 		if closedBefore(d.session, r.Events) && len(d.events) > 0 {

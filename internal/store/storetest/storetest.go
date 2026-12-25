@@ -59,6 +59,7 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"Deadlines":            deadlines,
 		"WakeUps":              wakeUps,
 		"Prune":                prune,
+		"PruneSessionKeys":     pruneSessionKeys,
 		"Artifacts":            artifacts,
 		"Views":                views,
 	}
@@ -743,6 +744,87 @@ func prune(t *testing.T, st store.Store) {
 	}
 	if _, err := st.GetSession(ctx, "recent"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// pruneSessionKeys: an idempotency key does not outlive the session it
+// points at, so a replay after the session was pruned finds nothing rather
+// than a record of a session that is not there.
+func pruneSessionKeys(t *testing.T, st store.Store) {
+	now := time.Now().UTC()
+	longAgo := now.Add(-48 * time.Hour)
+	key := func(id string) store.IdempotencyRecord {
+		return store.IdempotencyRecord{Principal: "p", Path: "POST /x", Key: id, RequestHash: "h", SessionID: id, RunID: "r", ExpiresAt: now.Add(time.Hour)}
+	}
+	for _, id := range []string{"gone", "kept"} {
+		create(t, st, id, now.Add(-72*time.Hour), func(s *store.Session) {
+			if id == "gone" {
+				s.Status, s.ClosedAt = api.SessionStatusClosed, &longAgo
+			}
+		})
+		_ = st.WithSession(ctx, id, func(tx store.SessionTx) error {
+			tx.PutIdempotency(key(id))
+			return nil
+		})
+	}
+	out, err := st.Prune(ctx, store.Retention{Now: now, Sessions: 24 * time.Hour})
+	if err != nil || out.Sessions != 1 || out.IdempotencyKeys != 1 {
+		t.Fatalf("prune: %+v %v", out, err)
+	}
+	err = st.WithSession(ctx, "gone", func(tx store.SessionTx) error {
+		if tx.Session() != nil {
+			t.Fatal("the pruned session is still there")
+		}
+		if rec, err := tx.Idempotency("p", "POST /x", "gone"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("key of a pruned session: %+v %v", rec, err)
+		}
+		if rec, err := tx.Idempotency("p", "POST /x", "kept"); err != nil || rec.SessionID != "kept" {
+			t.Fatalf("key of a kept session: %+v %v", rec, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// IdempotencyClock checks that keys expire by the clock the store was
+// opened with, which now reads and the test moves; it is far from the wall
+// clock's time.
+func IdempotencyClock(t *testing.T, st store.Store, now *time.Time) {
+	create(t, st, "s", *now, nil)
+	lookup := func() error {
+		var found error
+		err := st.WithSession(ctx, "s", func(tx store.SessionTx) error {
+			_, found = tx.Idempotency("p", "POST /x", "k")
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	put := func() {
+		err := st.WithSession(ctx, "s", func(tx store.SessionTx) error {
+			tx.PutIdempotency(store.IdempotencyRecord{Principal: "p", Path: "POST /x", Key: "k", RequestHash: "h", SessionID: "s", RunID: "r", ExpiresAt: now.Add(time.Hour)})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	put()
+	if err := lookup(); err != nil {
+		t.Fatalf("a key that has not expired by the store's clock: %v", err)
+	}
+	*now = now.Add(2 * time.Hour)
+	if err := lookup(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a key that has expired by the store's clock: %v", err)
+	}
+	// An expired key gives way to a new one.
+	put()
+	if err := lookup(); err != nil {
+		t.Fatalf("a key put over an expired one: %v", err)
 	}
 }
 
