@@ -196,8 +196,8 @@ type PromptRequest struct {
 }
 
 // Usage is a count of tokens. ACP has it only in drafts: as the session's
-// running total in a usage_update (cumulativeUsage), which is what this
-// client reads.
+// running total in a usage_update (cumulativeUsage), and as a turn's own
+// count on the answer to its prompt. This client reads both.
 type Usage struct {
 	TotalTokens       *int64 `json:"totalTokens,omitempty"`
 	InputTokens       *int64 `json:"inputTokens,omitempty"`
@@ -215,9 +215,11 @@ type ModelUsage struct {
 	Usage Usage  `json:"usage"`
 }
 
-// PromptResponse ends a prompt turn. ACP reports no usage here.
+// PromptResponse ends a prompt turn. Usage is not in ACP v1, but
+// claude-agent-acp reports what the turn used here and nowhere else.
 type PromptResponse struct {
 	StopReason string `json:"stopReason"`
+	Usage      *Usage `json:"usage,omitempty"`
 }
 
 // Cost is what a session has cost so far.

@@ -76,7 +76,7 @@ Details ACP leaves open:
 - **Message ids** are the harness's when it names its chunks and has not used the id before; otherwise the orchestrator's.
 - **Only text reaches a message.** Other content blocks in a chunk are dropped; in a tool result, a diff, an image, audio, a resource, a terminal or a session becomes a one-line note.
 - **Stop reasons.** `end_turn` ends the run as `success`, `cancelled` as cancelled. `refusal`, `max_tokens`, `max_turn_requests` and any unknown reason end it as `RUN_ERROR`, as a JSON-RPC error does.
-- **Usage** is read from `cumulativeUsage` in `usage_update`, the session's running total. Each turn is charged what it added, also across a total the harness starts again. The prompt response is not read for usage.
+- **Usage** is read from `cumulativeUsage` in `usage_update`, the session's running total. Each turn is charged what it added, also across a total the harness starts again. A harness that counts the turn itself on the prompt response, as `claude-agent-acp` does, is taken at its word instead; neither field is in ACP v1.
 
 The translator tracks open messages and tool calls so it can close them in order on cancel, timeout or failure. That state is persisted with the events, so another replica can take over mid-message.
 

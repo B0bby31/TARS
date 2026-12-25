@@ -476,6 +476,11 @@ func (l *Link) turnEnded(raw json.RawMessage, err error) {
 			sig.End.Err = &api.RunError{Message: fmt.Sprintf("The agent ended its turn for a reason this orchestrator does not know: %q.", res.StopReason)}
 		}
 	}
+	if res.Usage != nil {
+		// The harness counted the turn itself: that is the turn's usage,
+		// whatever running totals said along the way.
+		sig.Usage = bridge.Usage(*res.Usage)
+	}
 	// Whatever a failed or cancelled turn left open is closed with the run.
 	sig.Events = l.tr.End(sig.End.Cancelled || sig.End.Err != nil)
 	l.mu.Lock()

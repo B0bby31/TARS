@@ -340,6 +340,23 @@ func TestUsageIsThePerTurnShare(t *testing.T) {
 	}
 }
 
+// TestUsageOnThePromptResponse: a harness that counts a turn itself, as
+// claude-agent-acp does on the answer to the prompt, is taken at its word.
+func TestUsageOnThePromptResponse(t *testing.T) {
+	l, a, err := drive(t, `"result":`+plainCaps, created, acplink.Setup{Cwd: "/w"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, in := range []int64{100, 40} {
+		req := a.prompt(l, fmt.Sprintf("r%d", i))
+		a.say(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":%d,"outputTokens":5}}}`, req.ID, in)
+		sig := signal(t, l)
+		if sig.End == nil || len(sig.Usage) != 1 || sig.Usage[0].InputTokens == nil || *sig.Usage[0].InputTokens != in {
+			t.Fatalf("turn %d ended with usage %+v", i, sig.Usage)
+		}
+	}
+}
+
 // TestHandshake: the client names its version, offers a harness only the
 // MCP servers it takes, and says what a harness that wants a login offers.
 func TestHandshake(t *testing.T) {
