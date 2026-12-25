@@ -39,18 +39,19 @@ A scripted ACP program, strict about its input and able to misbehave on purpose.
 | Call `submit_result`, validly and invalidly | Structured results. |
 | Replay on `session/load` | Rehydration without duplicates. |
 
-It also asserts what it receives: no file or terminal capabilities, the workspace as `cwd`, Hands on `localhost`, and only the new message in a continuation prompt.
+It also asserts what it receives: no file or terminal capabilities, the workspace as `cwd`, Hands on `localhost`, the fields ACP requires of every MCP server, and only the new message in a continuation prompt, as text or `resource_link` blocks.
 
 ## Chaos tests
 
 Each runs a scripted session while injecting one failure, then asserts: sequence numbers strictly increasing, nothing repeated or missing, one terminal event per run.
 
 - Kill the replica serving the client; kill the replica holding the relay mid-message.
+- Kill the replica holding the relay before it stored anything of the turn; while the harness starts; after a client answered one question and abandoned another.
 - Restart every replica in turn.
 - Pause the database; drop the `LISTEN` connection.
 - Kill the `brain` container; kill the sandbox pod (expect `RUN_ERROR`, then rehydration).
 
-**Today** these are Go tests (`internal/app/chaos_test.go`): two replicas on one PostgreSQL share a fake Kubernetes API, and each sandbox is a relay process with the scripted harness, reaching the replicas through one address. A killed replica is one whose links are cut without a word and that stores nothing. The pause makes every write fail. Killing a sandbox expects `RUN_ERROR` and a failed session: only waking from hibernation rehydrates. Relay replay, backpressure and close codes have unit tests of their own. Nothing here runs on kind yet.
+**Today** these are Go tests (`internal/app/chaos_test.go`): two replicas on one PostgreSQL share a fake Kubernetes API, and each sandbox is a relay process with the scripted harness, reaching the replicas through one address. A killed replica is one whose links are cut without a word and that stores nothing. The address can hold back traffic in either direction and cut every connection, which places a death between two steps. The pause makes every write fail. Killing a sandbox expects `RUN_ERROR` and a failed session: only waking from hibernation rehydrates. Relay replay, backpressure and close codes have unit tests of their own. Nothing here runs on kind yet.
 
 ## Security tests
 

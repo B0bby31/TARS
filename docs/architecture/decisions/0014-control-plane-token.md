@@ -6,7 +6,7 @@
 
 ## Decision
 
-The token is the session's id followed by 256 random bits. The orchestrator looks the session up by the id and compares the SHA-256 of the whole token with the one on the session row. It is minted when the agent attaches, replaced on the next attach and cleared when the session ends.
+The token is the session's id followed by 256 random bits. The orchestrator looks the session up by the id and compares the SHA-256 of the whole token with the one on the session row. It is minted when a replica sets the agent up, replaced on the next setup and cleared when the session ends. A replica that takes over a harness another replica was still setting up opens a new ACP session with a new token; the one the abandoned ACP session was given matches nothing any more.
 
 `/mcp` runs stateless: each request is authenticated by itself, and the caller's rights are read from the session row and its profile snapshot every time.
 

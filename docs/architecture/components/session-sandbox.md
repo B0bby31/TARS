@@ -2,7 +2,7 @@
 
 Every session that holds compute runs in one `agent-sandbox` `Sandbox`: one pod in its own Kata VM, in `agent-sandboxes`, with two containers ([ADR 0003](../decisions/0003-session-sandbox.md)).
 
-**Today:** built (`internal/runtime/kube`, `deploy/sandboxes/`, `build/session-brain.Dockerfile`) and tested against fake Kubernetes clients with real relay and harness processes; **it has not run on a cluster**, with or without Kata. Not built: `seed-home` for the new image, the harness-state volume.
+**Today:** built (`internal/runtime/kube`, `deploy/sandboxes/`, `build/session-brain.Dockerfile`) and tested against fake Kubernetes clients with real relay and harness processes. On a cluster it has run one `agy` session from the chart, under runc; **it has not run under Kata** ([open question 6](../open-questions.md#6-what-has-not-run-on-a-cluster)).
 
 ## The pod
 
@@ -13,7 +13,7 @@ Every session that holds compute runs in one `agent-sandbox` `Sandbox`: one pod 
 | [`hands`](./hands.md) | — | MCP tool server on port 8000. UID 1000. |
 | Workspace | `brain` read-only, `hands` read-write | The repository. |
 | Brain home, tmp (`emptyDir`) | `brain` | `$HOME` with credentials; `/tmp`. |
-| Harness state | `brain` | Mounted on the harness's session subdirectory inside `$HOME`, for profiles that hibernate. Credentials stay on the `emptyDir`. |
+| Harness state | `brain` | Mounted on the harness's session subdirectory inside `$HOME`, for profiles that hibernate. Its parent directory is an `emptyDir` of its own, so the harness can write beside the mount. Credentials stay on the `emptyDir`. |
 | Hands home, tmp (`emptyDir`) | `hands` | Git configuration, scratch. |
 | Profile ConfigMap | `seed-home` | [Profile configuration](./brain.md#profile-configuration). |
 | Pod-bound service account tokens | `brain`, `hands` | One each, with different audiences: relay attachment, and fetching the repository token. The account has no permissions. |
@@ -39,7 +39,7 @@ The left column is the trust cost of this design; see [trust boundaries](../secu
 5. **Hibernate.** The orchestrator patches the bound `Sandbox` to `operatingMode: Suspended`, which terminates the pod and keeps the sandbox, its claim and its volume claims. Waking patches it back to `Running`: a new pod's relay attaches, Hands finds the workspace as it was left, and the harness loads its session.
 6. **Close.** The claim is deleted; the sandbox and its volumes go with it. Nothing is reused.
 
-`shutdownTime` expires the sandbox shortly after the session's lifetime limit.
+`shutdownTime` expires the sandbox shortly after the session's lifetime limit; `shutdownPolicy: Delete` takes the claim with it.
 
 **Volumes.** `emptyDir` is enough for sessions that never hibernate. Profiles that hibernate (`spec.sandbox.hibernate`) declare the workspace and harness state as volume claim templates, which survive suspension; `deploy/hibernation/` has one such pool and its profile, `resumable`. Every warm sandbox of that pool holds its claims.
 
@@ -66,15 +66,17 @@ Pod identity is standard Kubernetes but **still untested here under Kata**. If i
 
 | Direction | Allowed |
 | --- | --- |
-| Ingress | None; with live views, `sandbox-router` on the view port `8001`. |
+| Ingress | The node on Hands' port `8000`, for its readiness probe; with live views, `sandbox-router` on the view port `8001`. |
 | Egress | DNS, `world:443`, `tars-orchestrator` on the internal port. |
+
+Who writes these rules is stated on every template ([ADR 0018](../decisions/0018-sandbox-network-policy-management.md)).
 
 ## Variants
 
 | Session | Containers |
 | --- | --- |
 | Worker | `brain` + `hands` |
-| Read-only profile | `brain` + `hands` with `HANDS_READ_ONLY` |
+| Read-only profile | `brain` + `hands` with `HANDS_READ_ONLY`, which keeps no repository token after the fetch |
 | Meta-Orchestrator | `brain` only (`tars-session-lead`, profile `lead`, `hands.provider: none`). Same namespace; the label `tars.io/control-plane: "true"` adds the orchestrator's public port for `/mcp` to its network policy. |
 
 ## Failures

@@ -2,7 +2,7 @@
 
 The container in a [session sandbox](./session-sandbox.md) that runs the agent harness, holds the model credentials, and reads the workspace.
 
-**Today:** `build/session-brain.Dockerfile` (`distroless/cc`, non-root, no shell): the runner as `relay`, plus Claude's two binaries or, for tests, the fake harness. The Claude image starts with a read-only root and no capabilities and answers `initialize`; a model turn in the image is unverified. `build/agy-brain.Dockerfile` is the same for `agy`, which also needs its home seeded ([ADR 0017](../decisions/0017-agy-session-harness.md)); it starts and answers `initialize` under the same restrictions, and has not run with a login.
+**Today:** `build/session-brain.Dockerfile` (`distroless/cc`, non-root, no shell): the runner as `relay`, plus Claude's two binaries or, for tests, the fake harness. The Claude image starts with a read-only root and no capabilities and answers `initialize`; a model turn in the image is unverified. `build/agy-brain.Dockerfile` is the same for `agy`, pinned to 1.6.4, which also needs its home seeded ([ADR 0017](../decisions/0017-agy-session-harness.md)). An earlier build ran a turn on a cluster from a seeded login; 1.6.4 has not run with a login ([open question 1](../open-questions.md#1-harness-verification)).
 
 ## Constraints
 
@@ -24,7 +24,7 @@ From [ADR 0007](../decisions/0007-distroless-brain.md):
 **The relay** does not parse ACP beyond framing ([ADR 0004](../decisions/0004-outbound-relay.md)):
 
 1. Dial the orchestrator's attach endpoint, authenticating as its pod. In a warm sandbox, wait.
-2. On instruction, start the harness in ACP mode with the workspace as its working directory.
+2. On instruction, open the result tool's socket, then start the harness in ACP mode with the workspace as its working directory, in a process group of its own: what the harness started ends with it.
 3. Forward messages both ways, numbering harness output.
 4. Buffer unacknowledged output; when the buffer is full, stop reading the harness.
 5. On disconnect, keep the harness running, reconnect, replay from the last acknowledged number.

@@ -17,4 +17,4 @@ A session can hibernate only if its sandbox keeps the workspace and the harness'
 
 - A hibernated session holds no admission slot and wakes through the queue.
 - The seeded fallback loses tool results and whatever the harness kept to itself.
-- Suspending holds the admission lock for one request to the runtime.
+- Suspending holds the admission lock for one request to the runtime. The lock is held on a connection of its own, outside the pool that the work under it uses.

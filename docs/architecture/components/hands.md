@@ -15,8 +15,8 @@ The container in a [session sandbox](./session-sandbox.md) where repository code
 
 Once a sandbox is claimed, the runner posts `{repository, ref, branch}` to `/prepare` on Hands, before the harness starts. It is plain HTTP on the MCP port, not an MCP tool, so it is never among the tools an agent is offered. Hands then:
 
-1. Fetches the repository token for its session from the orchestrator, authenticating as its pod ([credentials](../security/credentials.md#repository-token)).
-2. Stores the token in git's credential store in its own home, for the repository's host only, fetches the ref and creates the branch. The workspace root is the repository.
+1. Fetches the repository token for its session from the orchestrator, authenticating as its pod ([credentials](../security/credentials.md#repository-token)). It asks again for up to two minutes while the orchestrator cannot give it yet.
+2. Stores the token in git's credential store in its own home, for the repository's host only, fetches the ref and creates the branch. The workspace root is the repository. Read-only Hands deletes the stored token once the fetch is done.
 3. Refuses any other request from then on. The same request again is answered without doing anything, so a restarted runner can repeat it.
 
 The runner posts even when the session has no workspace, with an empty repository, which seals the endpoint all the same. Only `https` repositories are accepted (`HANDS_INSECURE_REPOSITORIES=true` adds `git://` and `http://` for tests, and no token is stored for those).
@@ -53,8 +53,8 @@ Enforced in Hands, whatever the Brain sends:
 `publish_artifact {path, name?, mime_type?}` keeps a workspace file. It is offered, on read-only Hands too, when `TARS_ARTIFACT_URL` is set:
 
 1. Hands hashes the file and asks `POST /internal/artifacts` for a presigned upload, authenticating as its pod, with the name, type, size and SHA-256. The orchestrator records the artifact as pending.
-2. Hands uploads straight to object storage. The URL is signed for that hash, so the store rejects any other bytes.
-3. Hands confirms at `POST /internal/artifacts/{artifactId}/complete`. The orchestrator checks the object's size in the store, marks the artifact ready and emits `artifact.created`. Confirming twice changes nothing.
+2. Hands uploads straight to object storage. The URL is signed for that hash and that length, so the store rejects any other bytes.
+3. Hands confirms at `POST /internal/artifacts/{artifactId}/complete`. The orchestrator checks the object's size in the store, and its SHA-256 where the store reports one, marks the artifact ready and emits `artifact.created`. Confirming twice changes nothing.
 
 The tool's result carries the artifact id and its download path, which is how an artifact is referenced from the run's events. Bytes never pass through the orchestrator or the Brain.
 
@@ -66,8 +66,8 @@ Sandboxes need egress to the object store: `world:443` covers an external one, a
 
 With `HANDS_VIEW_PORT` set, Hands serves what can be watched on a second port, as WebSockets for the [stream proxy](./stream-proxy.md):
 
-- `/views/terminal_pty`: every `run_command` line and its output as it is produced, after a 256 KiB scrollback. A record, not a PTY ([ADR 0015](../decisions/0015-live-views.md)).
-- `/views/vnc`, in the `hands-desktop` image with `HANDS_DESKTOP=true`: Hands keeps `Xvnc` and a window manager (`HANDS_DESKTOP_SESSION`, `openbox`) running at `HANDS_DESKTOP_GEOMETRY` (`1280x800`), sets `DISPLAY` for commands, and bridges the VNC port to the WebSocket. The image adds Chromium.
+- `/views/terminal_pty`: every `run_command` line and its output as it is produced, after a 256 KiB scrollback that starts at a whole line once older output has been dropped. A record, not a PTY ([ADR 0015](../decisions/0015-live-views.md)).
+- `/views/vnc`, in the `hands-desktop` image with `HANDS_DESKTOP=true`: Hands keeps `Xvnc` and a window manager (`HANDS_DESKTOP_SESSION`, `openbox`) running at `HANDS_DESKTOP_GEOMETRY` (`1280x800`), sets `DISPLAY` for commands, and bridges the VNC port to the WebSocket. A desktop that does not come up holds nothing else up. The image adds Chromium.
 
 The port authenticates nobody: the network policy admits only the sandbox router, and the proxy decides what a viewer may send.
 
