@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -169,13 +170,17 @@ func (c *Contract) Operations() []Operation {
 }
 
 // Match finds the operation serving method and a concrete request path. The
-// path may carry the /v1 server prefix.
+// path may carry the /v1 server prefix. Where several templates fit, a literal
+// segment wins over a {parameter}, as OpenAPI has it.
 func (c *Contract) Match(method, requestPath string) (Operation, bool) {
 	requestPath = strings.TrimPrefix(requestPath, "/v1")
 	if i := strings.IndexByte(requestPath, '?'); i >= 0 {
 		requestPath = requestPath[:i]
 	}
 	want := strings.Split(strings.Trim(requestPath, "/"), "/")
+	var best Operation
+	var bestKey string
+	found := false
 	for _, op := range c.Operations() {
 		if op.Method != strings.ToLower(method) {
 			continue
@@ -185,36 +190,33 @@ func (c *Contract) Match(method, requestPath string) (Operation, bool) {
 			continue
 		}
 		match := true
+		// The key orders candidates: a literal segment sorts after a
+		// parameter, and the earliest segment decides.
+		key := make([]byte, len(have))
 		for i := range have {
 			if strings.HasPrefix(have[i], "{") {
+				key[i] = '0'
 				continue
 			}
+			key[i] = '1'
 			if have[i] != want[i] {
 				match = false
 				break
 			}
 		}
-		if match {
-			return op, true
+		if match && (!found || string(key) > bestKey) {
+			best, bestKey, found = op, string(key), true
 		}
 	}
-	return Operation{}, false
+	return best, found
 }
 
 // ValidateResponse checks that status is documented for the operation and, for
 // a JSON body, that it matches the documented schema.
 func (op Operation) ValidateResponse(status int, contentType string, body []byte) error {
-	responses, _ := op.node["responses"].(map[string]any)
-	code := strconv.Itoa(status)
-	raw, ok := responses[code]
-	if !ok {
-		return fmt.Errorf("%s %s: status %d is not documented", strings.ToUpper(op.Method), op.Path, status)
-	}
-	pointer := "#/paths/" + escapePointer(op.Path) + "/" + op.Method + "/responses/" + code
-	response, _ := raw.(map[string]any)
-	if ref, ok := response["$ref"].(string); ok {
-		pointer = ref
-		response = op.c.lookup(ref)
+	response, pointer, err := op.response(status)
+	if err != nil {
+		return err
 	}
 	content, _ := response["content"].(map[string]any)
 	mediaType := strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0])
@@ -230,6 +232,53 @@ func (op Operation) ValidateResponse(status int, contentType string, body []byte
 	url := openAPIURL + pointer + "/content/" + escapePointer(mediaType) + "/schema"
 	if err := op.c.validate(url, body); err != nil {
 		return fmt.Errorf("%s %s → %d: %w", strings.ToUpper(op.Method), op.Path, status, err)
+	}
+	return nil
+}
+
+// response returns the documented response for status and the pointer to it.
+func (op Operation) response(status int) (map[string]any, string, error) {
+	responses, _ := op.node["responses"].(map[string]any)
+	code := strconv.Itoa(status)
+	raw, ok := responses[code]
+	if !ok {
+		return nil, "", fmt.Errorf("%s %s: status %d is not documented", strings.ToUpper(op.Method), op.Path, status)
+	}
+	pointer := "#/paths/" + escapePointer(op.Path) + "/" + op.Method + "/responses/" + code
+	response, _ := raw.(map[string]any)
+	if ref, ok := response["$ref"].(string); ok {
+		pointer = ref
+		response = op.c.lookup(ref)
+	}
+	return response, pointer, nil
+}
+
+// ValidateHeaders checks the response headers documented for status: one
+// marked required must be present, and any that is present must match its
+// schema.
+func (op Operation) ValidateHeaders(status int, header http.Header) error {
+	response, pointer, err := op.response(status)
+	if err != nil {
+		return err
+	}
+	documented, _ := response["headers"].(map[string]any)
+	for name, raw := range documented {
+		spec, _ := raw.(map[string]any)
+		where := fmt.Sprintf("%s %s → %d: header %s", strings.ToUpper(op.Method), op.Path, status, name)
+		if len(header.Values(name)) == 0 {
+			if required, _ := spec["required"].(bool); required {
+				return fmt.Errorf("%s is required", where)
+			}
+			continue
+		}
+		if _, ok := spec["schema"]; !ok {
+			continue
+		}
+		value, _ := json.Marshal(header.Get(name))
+		url := openAPIURL + pointer + "/headers/" + escapePointer(name) + "/schema"
+		if err := op.c.validate(url, value); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
 	}
 	return nil
 }

@@ -142,6 +142,9 @@ func (e *Env) validate(method, path string, res *Response) error {
 	if err := op.ValidateResponse(res.Status, contentType, res.Body); err != nil {
 		return fmt.Errorf("contract violation: %w (body: %s)", err, truncate(res.Body))
 	}
+	if err := op.ValidateHeaders(res.Status, res.Header); err != nil {
+		return fmt.Errorf("contract violation: %w", err)
+	}
 	if res.Status >= 400 {
 		if !strings.HasPrefix(contentType, "application/json") {
 			return fmt.Errorf("contract violation: %s %s → %d has content type %q, want the JSON error envelope", method, path, res.Status, contentType)
@@ -228,6 +231,7 @@ type Stream struct {
 	reader *bufio.Reader
 	cancel context.CancelFunc
 	frames chan frameOrErr
+	closed <-chan struct{} // ends pump when nobody reads frames any more
 }
 
 type frameOrErr struct {
@@ -263,13 +267,31 @@ func (e *Env) Open(ctx context.Context, method, path string, body any, opts ...R
 		httpRes.Body.Close()
 		return nil, nil, fmt.Errorf("contract violation: %s %s answered 200 with content type %q, want text/event-stream", method, path, contentType)
 	}
+	if op, ok := e.Contract.Match(method, path); ok {
+		if err := op.ValidateHeaders(httpRes.StatusCode, httpRes.Header); err != nil {
+			cancel()
+			httpRes.Body.Close()
+			return nil, nil, fmt.Errorf("contract violation: %w", err)
+		}
+	}
 	s := &Stream{
 		Status: httpRes.StatusCode, Header: httpRes.Header,
 		body: httpRes.Body, reader: bufio.NewReaderSize(httpRes.Body, 64*1024), cancel: cancel,
-		frames: make(chan frameOrErr, 1024),
+		frames: make(chan frameOrErr, 1024), closed: ctx.Done(),
 	}
 	go s.pump()
 	return s, nil, nil
+}
+
+// deliver hands an item to the reader. It reports false once the stream is
+// closed, so that pump does not wait for ever on a full channel.
+func (s *Stream) deliver(item frameOrErr) bool {
+	select {
+	case s.frames <- item:
+		return true
+	case <-s.closed:
+		return false
+	}
 }
 
 func (s *Stream) pump() {
@@ -281,14 +303,14 @@ func (s *Stream) pump() {
 		line, err := s.reader.ReadBytes('\n')
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				s.frames <- frameOrErr{err: err}
+				s.deliver(frameOrErr{err: err})
 			} else if has || len(bytes.TrimSpace(line)) > 0 {
-				s.frames <- frameOrErr{err: errors.New("stream ended inside a frame")}
+				s.deliver(frameOrErr{err: errors.New("stream ended inside a frame")})
 			}
 			return
 		}
 		if bytes.HasSuffix(line, []byte("\r\n")) {
-			s.frames <- frameOrErr{err: errors.New("contract violation: stream uses CRLF line endings, want LF")}
+			s.deliver(frameOrErr{err: errors.New("contract violation: stream uses CRLF line endings, want LF")})
 			return
 		}
 		line = bytes.TrimSuffix(line, []byte("\n"))
@@ -296,7 +318,9 @@ func (s *Stream) pump() {
 		case len(line) == 0:
 			if has {
 				frame.Data = bytes.Join(data, []byte("\n"))
-				s.frames <- frameOrErr{frame: frame}
+				if !s.deliver(frameOrErr{frame: frame}) {
+					return
+				}
 			}
 			frame, data, has = Frame{}, nil, false
 		case line[0] == ':':
