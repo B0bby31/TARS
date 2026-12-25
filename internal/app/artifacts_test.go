@@ -12,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,8 +31,9 @@ import (
 )
 
 // objectStore stands in for an S3-compatible store where none is
-// configured. It checks no signature; it does hold uploads to the checksum
-// they were signed for, as a real store does.
+// configured. It holds an upload to what its URL was signed for, as a real
+// store does: the key, the checksum and the length. Downloads it takes on
+// trust.
 func objectStore(t *testing.T) *blob.S3 {
 	t.Helper()
 	if endpoint := os.Getenv("TEST_S3_ENDPOINT"); endpoint != "" {
@@ -41,6 +44,26 @@ func objectStore(t *testing.T) *blob.S3 {
 	}
 	var mu sync.Mutex
 	objects := map[string][]byte{}
+	signer := blob.S3{Bucket: "artifacts", Region: "us-east-1", AccessKeyID: "test", SecretKey: "test", PathStyle: true}
+	// signed says whether an upload is the one its URL was signed for: the
+	// signature is made again from what was sent, and has to come out the same.
+	signed := func(r *http.Request, body []byte) bool {
+		q := r.URL.Query()
+		at, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date"))
+		sum, _ := base64.StdEncoding.DecodeString(r.Header.Get("x-amz-checksum-sha256"))
+		ttl, _ := strconv.Atoi(q.Get("X-Amz-Expires"))
+		if err != nil {
+			return false
+		}
+		again := signer
+		again.Endpoint, again.Now = "http://"+r.Host, func() time.Time { return at }
+		up, err := again.PresignUpload(strings.TrimPrefix(r.URL.Path, "/artifacts/"), hex.EncodeToString(sum), int64(len(body)), time.Duration(ttl)*time.Second)
+		if err != nil {
+			return false
+		}
+		want, err := url.Parse(up.URL)
+		return err == nil && want.Query().Get("X-Amz-Signature") == q.Get("X-Amz-Signature")
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -51,6 +74,10 @@ func objectStore(t *testing.T) *blob.S3 {
 		switch r.Method {
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
+			if !signed(r, body) {
+				http.Error(w, "SignatureDoesNotMatch", http.StatusForbidden)
+				return
+			}
 			sum := sha256.Sum256(body)
 			if r.Header.Get("x-amz-checksum-sha256") != base64.StdEncoding.EncodeToString(sum[:]) {
 				http.Error(w, "checksum mismatch", http.StatusBadRequest)
@@ -74,7 +101,9 @@ func objectStore(t *testing.T) *blob.S3 {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return &blob.S3{Endpoint: srv.URL, Bucket: "artifacts", Region: "us-east-1", AccessKeyID: "test", SecretKey: "test", PathStyle: true}
+	s3 := signer
+	s3.Endpoint = srv.URL
+	return &s3
 }
 
 // artifactReplica is a replica that keeps artifacts. Hands is whoever
@@ -323,9 +352,9 @@ func TestArtifactRefusals(t *testing.T) {
 	if code, _, _ := post("hands-theirs", artifacts.BeginPath+"/"+id+"/complete", nil); code != http.StatusNotFound {
 		t.Errorf("confirming another session's artifact answered %d", code)
 	}
-	// An upload of the wrong size is not confirmed. The store takes it,
-	// since its hash is the one signed for; the announced size is what
-	// does not match.
+	// An upload of another size than was announced is refused by the store:
+	// the length is part of what the URL was signed for. Nothing is stored,
+	// so there is nothing to confirm.
 	wrong := sha256.Sum256([]byte("ab"))
 	_, lied, _ := post("hands-mine", artifacts.BeginPath, map[string]any{"name": "b.txt", "sizeBytes": 1, "sha256": hex.EncodeToString(wrong[:])})
 	upload := lied["upload"].(map[string]any)
@@ -333,11 +362,11 @@ func TestArtifactRefusals(t *testing.T) {
 	for name, value := range upload["headers"].(map[string]any) {
 		put.Header.Set(name, value.(string))
 	}
-	if res, err := http.DefaultClient.Do(put); err != nil || res.StatusCode != http.StatusOK {
-		t.Fatalf("upload: %v %v", res, err)
+	if put, err := http.DefaultClient.Do(put); err != nil || put.StatusCode != http.StatusForbidden {
+		t.Fatalf("an upload of 2 bytes to a URL signed for 1: %v %v", put, err)
 	}
-	if code, _, text := post("hands-mine", artifacts.BeginPath+"/"+lied["artifactId"].(string)+"/complete", nil); code != http.StatusConflict || !strings.Contains(text, "2 bytes") {
-		t.Errorf("confirming an upload of another size answered %d %s", code, text)
+	if code, _, text := post("hands-mine", artifacts.BeginPath+"/"+lied["artifactId"].(string)+"/complete", nil); code != http.StatusConflict {
+		t.Errorf("confirming an upload the store refused answered %d %s", code, text)
 	}
 
 	// One that works, confirmed twice: once announced.
