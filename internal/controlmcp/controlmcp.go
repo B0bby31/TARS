@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -29,6 +30,8 @@ const (
 	maxWait     = 30 * time.Minute
 	defaultTail = 200
 	maxLogBytes = 256 << 10
+	// maxBody bounds a request: a tool call carries a prompt at most.
+	maxBody = 4 << 20
 )
 
 // Server serves the control-plane tools.
@@ -37,6 +40,14 @@ type Server struct {
 	// Logs reads a session's sandbox logs; nil where there are none.
 	Logs    func(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error)
 	Version string
+	Logger  *slog.Logger
+}
+
+func (s *Server) log() *slog.Logger {
+	if s.Logger != nil {
+		return s.Logger
+	}
+	return slog.Default()
 }
 
 type callerKey struct{}
@@ -46,7 +57,12 @@ type callerKey struct{}
 // answers.
 func (s *Server) Handler() http.Handler {
 	server := s.server()
-	inner := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
+	inner := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+		Stateless: true,
+		// The caller is an agent in a sandbox, which is not trusted with
+		// the orchestrator's memory. The SDK's default, said out loud.
+		MaxRequestBodyBytes: maxBody,
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		if !ok || !strings.EqualFold(scheme, "Bearer") {
@@ -67,6 +83,15 @@ func (s *Server) Handler() http.Handler {
 		}
 		inner.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, caller)))
 	})
+}
+
+// waitFor is how long wait_for_runs waits when asked for seconds.
+func waitFor(seconds int64) time.Duration {
+	if seconds <= 0 {
+		return defaultWait
+	}
+	// Capped before it is multiplied, which a large number would not survive.
+	return time.Duration(min(seconds, int64(maxWait/time.Second))) * time.Second
 }
 
 type noArgs struct{}
@@ -144,8 +169,13 @@ func result(v any) (*mcp.CallToolResult, any, error) {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}}, nil, nil
 }
 
+// errInternal is what a caller is told of a failure that is not its own:
+// the cause, a database's or the cluster's, is for the log and not for an
+// agent to read.
+var errInternal = errors.New(api.CodeInternalError + ": an unexpected error occurred")
+
 // tool registers a tool whose handler knows its caller.
-func tool[A any](server *mcp.Server, name, description string, fn func(ctx context.Context, c engine.Caller, args A) (any, error)) {
+func tool[A any](server *mcp.Server, log func() *slog.Logger, name, description string, fn func(ctx context.Context, c engine.Caller, args A) (any, error)) {
 	mcp.AddTool(server, &mcp.Tool{Name: name, Description: description},
 		func(ctx context.Context, _ *mcp.CallToolRequest, args A) (*mcp.CallToolResult, any, error) {
 			caller, ok := ctx.Value(callerKey{}).(engine.Caller)
@@ -153,10 +183,17 @@ func tool[A any](server *mcp.Server, name, description string, fn func(ctx conte
 				return nil, nil, errors.New("UNAUTHENTICATED: the caller is not a session")
 			}
 			out, err := fn(ctx, caller, args)
-			if err != nil {
-				return nil, nil, err
+			var known *engine.Error
+			switch {
+			case err == nil:
+				return result(out)
+			case errors.As(err, &known):
+				return nil, nil, known
 			}
-			return result(out)
+			if ctx.Err() == nil {
+				log().Error("control-plane tool failed", "tool", name, "session", caller.SessionID, "error", err)
+			}
+			return nil, nil, errInternal
 		})
 }
 
@@ -167,12 +204,12 @@ func (s *Server) server() *mcp.Server {
 			"cancel_session, close_session, resolve_interrupt. A child's structured result is in run.result. Close children you no longer need.",
 	})
 
-	tool(server, "list_profiles", "List the profiles this session may spawn.",
+	tool(server, s.log, "list_profiles", "List the profiles this session may spawn.",
 		func(_ context.Context, c engine.Caller, _ noArgs) (any, error) {
 			return map[string]any{"profiles": e.ChildProfiles(c)}, nil
 		})
 
-	tool(server, "spawn_session", "Create a child session and start its first run with the prompt. Returns at once; use wait_for_runs for the outcome.",
+	tool(server, s.log, "spawn_session", "Create a child session and start its first run with the prompt. Returns at once; use wait_for_runs for the outcome.",
 		func(ctx context.Context, c engine.Caller, a spawnArgs) (any, error) {
 			sub, err := e.Spawn(ctx, c, engine.SpawnRequest{
 				Profile: a.Profile, Prompt: a.Prompt, IdleTTLSeconds: a.IdleTTLSeconds, WorkspaceID: a.WorkspaceID, Ref: a.Ref,
@@ -185,7 +222,7 @@ func (s *Server) server() *mcp.Server {
 			}, nil
 		})
 
-	tool(server, "get_session", "Report a child's status and one of its runs (the latest unless runId is given), with the run's result and any pending interrupts.",
+	tool(server, s.log, "get_session", "Report a child's status and one of its runs (the latest unless runId is given), with the run's result and any pending interrupts.",
 		func(ctx context.Context, c engine.Caller, a getArgs) (any, error) {
 			st, err := e.ChildStatus(ctx, c, a.SessionID, a.RunID)
 			if err != nil {
@@ -194,7 +231,7 @@ func (s *Server) server() *mcp.Server {
 			return report(st), nil
 		})
 
-	tool(server, "wait_for_runs", "Block until the given runs have ended, or one of them stops for an interrupt, or the timeout passes. done is false when time ran out.",
+	tool(server, s.log, "wait_for_runs", "Block until the given runs have ended, or one of them stops for an interrupt, or the timeout passes. done is false when time ran out.",
 		func(ctx context.Context, c engine.Caller, a waitArgs) (any, error) {
 			var refs []engine.RunRef
 			for _, r := range a.Runs {
@@ -209,11 +246,7 @@ func (s *Server) server() *mcp.Server {
 					refs = append(refs, engine.RunRef{SessionID: child.ID})
 				}
 			}
-			wait := defaultWait
-			if a.TimeoutSeconds > 0 {
-				wait = min(time.Duration(a.TimeoutSeconds)*time.Second, maxWait)
-			}
-			states, done, err := e.WaitRuns(ctx, c, refs, wait)
+			states, done, err := e.WaitRuns(ctx, c, refs, waitFor(a.TimeoutSeconds))
 			if err != nil {
 				return nil, err
 			}
@@ -224,7 +257,7 @@ func (s *Server) server() *mcp.Server {
 			return map[string]any{"done": done, "runs": runs}, nil
 		})
 
-	tool(server, "get_session_logs", "Read the recent sandbox logs of a child.",
+	tool(server, s.log, "get_session_logs", "Read the recent sandbox logs of a child.",
 		func(ctx context.Context, c engine.Caller, a logsArgs) (any, error) {
 			if _, err := e.Child(ctx, c, a.SessionID); err != nil {
 				return nil, err
@@ -233,7 +266,10 @@ func (s *Server) server() *mcp.Server {
 				return map[string]any{"sessionId": a.SessionID, "logs": ""}, nil
 			}
 			tail := int64(defaultTail)
-			if a.TailLines != nil && *a.TailLines >= 0 {
+			if a.TailLines != nil {
+				if *a.TailLines < 0 {
+					return nil, engine.Errorf(http.StatusUnprocessableEntity, api.CodeInvalidInput, "tailLines must not be negative")
+				}
 				tail = *a.TailLines
 			}
 			logs, err := s.Logs(ctx, a.SessionID, &tail, false)
@@ -248,7 +284,7 @@ func (s *Server) server() *mcp.Server {
 			return map[string]any{"sessionId": a.SessionID, "logs": string(raw)}, nil
 		})
 
-	tool(server, "cancel_session", "Cancel a child's active run. The child stays open.",
+	tool(server, s.log, "cancel_session", "Cancel a child's active run. The child stays open.",
 		func(ctx context.Context, c engine.Caller, a sessionArgs) (any, error) {
 			sess, run, err := e.CancelChild(ctx, c, a.SessionID)
 			if err != nil {
@@ -257,7 +293,7 @@ func (s *Server) server() *mcp.Server {
 			return map[string]any{"sessionId": sess.ID, "sessionStatus": sess.Status, "runId": run.ID, "runStatus": run.Status}, nil
 		})
 
-	tool(server, "close_session", "Close a child for good and release its sandbox.",
+	tool(server, s.log, "close_session", "Close a child for good and release its sandbox.",
 		func(ctx context.Context, c engine.Caller, a sessionArgs) (any, error) {
 			sess, err := e.CloseChild(ctx, c, a.SessionID)
 			if err != nil {
@@ -266,7 +302,7 @@ func (s *Server) server() *mcp.Server {
 			return map[string]any{"sessionId": sess.ID, "sessionStatus": sess.Status}, nil
 		})
 
-	tool(server, "resolve_interrupt", "Answer a child's pending interrupts, which starts a new run of the child. Only for sessions whose profile allows it.",
+	tool(server, s.log, "resolve_interrupt", "Answer a child's pending interrupts, which starts a new run of the child. Only for sessions whose profile allows it.",
 		func(ctx context.Context, c engine.Caller, a resolveArgs) (any, error) {
 			answers := make([]engine.InterruptAnswer, len(a.Answers))
 			for i, ans := range a.Answers {

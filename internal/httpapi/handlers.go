@@ -170,7 +170,12 @@ func (s *Server) postSession(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if accepts(r, "text/event-stream") {
+	if accepts(r, "text/event-stream", "application/json") {
+		// A replayed run whose events retention has removed has no stream
+		// left to attach to, and one opened would never end.
+		if pruned := sub.Session.PrunedThroughSeq; sub.Run.FinishedAt != nil && sub.Run.StartSeq <= pruned {
+			return cursorExpired(pruned)
+		}
 		stream.ServeSession(r.Context(), w, s.store(), stream.SessionRequest{
 			SessionID: sub.Session.ID, AfterSeq: sub.AfterSeq, RunID: sub.Run.ID,
 		}, s.Stream)
@@ -341,7 +346,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	follow = follow || accepts(r, "text/event-stream")
+	follow = follow || accepts(r, "text/event-stream", "text/plain")
 	// A session without a sandbox has no logs.
 	var logs io.ReadCloser = io.NopCloser(strings.NewReader(""))
 	if s.Logs != nil {
@@ -404,7 +409,7 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if !redirect || accepts(r, "application/json") {
+	if !redirect || accepts(r, "application/json", "") {
 		writeJSON(w, http.StatusOK, api.ArtifactDownload{ArtifactID: a.ID, PresignedURL: url, ExpiresAt: expires.UTC().Format(time.RFC3339)})
 		return nil
 	}
