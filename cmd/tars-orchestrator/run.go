@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -41,27 +43,48 @@ func run() int {
 	if addr == "" {
 		addr = ":8080"
 	}
-	limit := func(name string) int {
-		n, _ := strconv.Atoi(os.Getenv(name))
-		return max(n, 0)
-	}
-
-	days := func(name string, def int) time.Duration {
-		if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n >= 0 {
-			return time.Duration(n) * 24 * time.Hour
+	// A setting that does not parse stops the start: read as its default,
+	// a mistyped limit would be no limit.
+	var invalid []error
+	count := func(name string, def, most int64) int64 {
+		n, err := number(os.Getenv, name, def, most)
+		if err != nil {
+			invalid = append(invalid, err)
 		}
-		return time.Duration(def) * 24 * time.Hour
+		return n
+	}
+	seconds := func(name string) time.Duration { return time.Duration(count(name, 0, maxSeconds)) * time.Second }
+	days := func(name string, def int64) time.Duration {
+		return time.Duration(count(name, def, maxDays)) * 24 * time.Hour
 	}
 	cfg := app.Config{Token: token, Logger: logger, Engine: engine.Config{
-		MaxActiveSessions: limit("TARS_MAX_ACTIVE_SESSIONS"),
-		MaxQueuedSessions: limit("TARS_MAX_QUEUED_SESSIONS"),
+		MaxActiveSessions: int(count("TARS_MAX_ACTIVE_SESSIONS", 0, math.MaxInt32)),
+		MaxQueuedSessions: int(count("TARS_MAX_QUEUED_SESSIONS", 0, math.MaxInt32)),
 		NoAdmission:       os.Getenv("TARS_ADMISSION") == "off",
 		EventRetention:    days("TARS_EVENT_RETENTION_DAYS", 30),
 		SessionRetention:  days("TARS_SESSION_RETENTION_DAYS", 90),
 		FleetRetention:    6 * time.Hour,
-		InterruptTTL:      time.Duration(limit("TARS_INTERRUPT_TTL_SECONDS")) * time.Second,
-		RelayGrace:        time.Duration(limit("TARS_RELAY_GRACE_SECONDS")) * time.Second,
+		InterruptTTL:      seconds("TARS_INTERRUPT_TTL_SECONDS"),
+		RelayGrace:        seconds("TARS_RELAY_GRACE_SECONDS"),
+		MaxArtifactBytes:  count("TARS_ARTIFACT_MAX_BYTES", 0, math.MaxInt64),
 	}}
+	// How long a replica told to stop goes on serving, answering its
+	// readiness probe with no, before it closes anything: the time it takes
+	// the cluster to stop sending it requests.
+	shutdownDelay := seconds("TARS_SHUTDOWN_DELAY_SECONDS")
+	runtime := os.Getenv("TARS_RUNTIME")
+	if runtime != "" && runtime != "kubernetes" {
+		invalid = append(invalid, fmt.Errorf("TARS_RUNTIME must be kubernetes or unset, not %q", runtime))
+	}
+	// Replicas share their state through PostgreSQL; each with a store in
+	// its own memory would be a deployment of its own.
+	if runtime == "kubernetes" && os.Getenv("DATABASE_URL") == "" {
+		invalid = append(invalid, errors.New("TARS_RUNTIME=kubernetes needs DATABASE_URL"))
+	}
+	if err := errors.Join(invalid...); err != nil {
+		logger.Error("the configuration is not usable", "error", err)
+		return 1
+	}
 	storeName := "memory"
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -118,7 +141,7 @@ func run() int {
 	}
 	// TARS_RUNTIME=kubernetes runs every session in a sandbox of its own,
 	// claimed from its profile's warm pool.
-	if os.Getenv("TARS_RUNTIME") == "kubernetes" {
+	if runtime == "kubernetes" {
 		if cfg.Local != nil {
 			logger.Error("TARS_RUNTIME=kubernetes and TARS_HARNESS_COMMAND exclude each other")
 			return 1
@@ -157,7 +180,6 @@ func run() int {
 	}
 	if blobs != nil {
 		cfg.Blobs = blobs
-		cfg.Engine.MaxArtifactBytes = int64(limit("TARS_ARTIFACT_MAX_BYTES"))
 	}
 	if cfg.Views, err = liveViews(); err != nil {
 		logger.Error("configure live views", "error", err)
@@ -168,7 +190,14 @@ func run() int {
 	if cfg.Kube != nil {
 		go cfg.Kube.Run(ctx, time.Minute, leading)
 	}
-	srv := &http.Server{Addr: addr, Handler: a.Handler, ReadHeaderTimeout: 10 * time.Second}
+	// Requests run under a context that ends when the API is shut down, so
+	// that streams, which never end by themselves, do.
+	streams, endStreams := context.WithCancel(context.Background())
+	defer endStreams()
+	srv := &http.Server{
+		Addr: addr, Handler: a.Handler, ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return streams },
+	}
 	failed := make(chan error, 2)
 	var internal *http.Server
 	if internalAddr != "" {
@@ -190,23 +219,65 @@ func run() int {
 	select {
 	case err := <-failed:
 		logger.Error("server failed", "error", err)
-		code = 1
+		code, shutdownDelay = 1, 0
 	case <-ctx.Done():
 	}
-	// In this order: no relay is taken in any more; every session's worker
-	// stores what it has and lets its relay go, to attach to a replica that
-	// stays; then the API stops. Streams never end by themselves, so that
-	// last step does not wait for them: clients reconnect elsewhere.
-	if internal != nil {
-		_ = internal.Close()
-	}
-	a.Close()
-	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdown); err != nil {
-		_ = srv.Close()
-	}
+	shutDown(a, srv, internal, endStreams, shutdownDelay)
 	return code
+}
+
+// How long each listener gets to finish the requests it has.
+const drainTimeout = 5 * time.Second
+
+// shutDown ends a replica without failing a request it could have served.
+// In this order: the replica says it is not ready and serves on for delay;
+// no relay is taken in any more, and requests on the internal port finish;
+// every session's worker stores what it has and lets its relay go, to
+// attach to a replica that stays; the API finishes its requests and ends
+// its streams, whose clients reconnect elsewhere; and only then, with
+// nothing left to use it, the store is closed.
+func shutDown(a *app.App, srv, internal *http.Server, endStreams func(), delay time.Duration) {
+	a.Drain()
+	time.Sleep(delay)
+	stop := func(s *http.Server) {
+		ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			_ = s.Close()
+		}
+	}
+	if internal != nil {
+		// Attached relays are not requests it waits for: the engine lets
+		// them go next.
+		stop(internal)
+	}
+	a.Stop()
+	// Requests under way get a moment before the context they share ends.
+	ending := time.AfterFunc(time.Second, endStreams)
+	stop(srv)
+	ending.Stop()
+	endStreams()
+	a.Close()
+}
+
+// The most a setting in seconds or days may be and still be a time.Duration.
+const (
+	maxSeconds = int64(math.MaxInt64 / int64(time.Second))
+	maxDays    = int64(math.MaxInt64 / int64(24*time.Hour))
+)
+
+// number reads a setting that is a whole number from 0 to most. Unset or
+// empty, it is def.
+func number(getenv func(string) string, name string, def, most int64) (int64, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 || n > most {
+		return 0, fmt.Errorf("%s must be a whole number from 0 to %d, not %q", name, most, raw)
+	}
+	return n, nil
 }
 
 // artifactStore is the bucket artifacts go to, or nil when none is
@@ -250,8 +321,11 @@ func liveViews() (*app.Views, error) {
 	if err != nil {
 		return nil, err
 	}
-	ttl, _ := strconv.Atoi(os.Getenv("TARS_VIEW_TOKEN_TTL_SECONDS"))
-	return &app.Views{Signer: viewtoken.NewSigner(key), StreamURL: url, TTL: time.Duration(max(ttl, 0)) * time.Second}, nil
+	ttl, err := number(os.Getenv, "TARS_VIEW_TOKEN_TTL_SECONDS", 0, maxSeconds)
+	if err != nil {
+		return nil, err
+	}
+	return &app.Views{Signer: viewtoken.NewSigner(key), StreamURL: url, TTL: time.Duration(ttl) * time.Second}, nil
 }
 
 // identity names this replica among the others.
@@ -277,6 +351,10 @@ func kubeRuntime(ctx context.Context, logger *slog.Logger, workspaceSecrets map[
 	if err != nil {
 		return nil, nil, err
 	}
+	// Every relay that waits for a session asks about its pod and the
+	// claims every few seconds; client-go's default of five requests a
+	// second would queue them behind each other.
+	restConfig.QPS, restConfig.Burst = 50, 100
 	client, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return nil, nil, err
@@ -293,6 +371,7 @@ func kubeRuntime(ctx context.Context, logger *slog.Logger, workspaceSecrets map[
 	}
 	return &kube.Runtime{
 		Client: client, Dynamic: dyn, Namespace: sandboxes, Sandboxes: profiles.Sandbox,
+		ServiceAccount:   env("TARS_SANDBOX_SERVICE_ACCOUNT", kube.DefaultServiceAccount),
 		WorkspaceSecrets: workspaceSecrets, SecretNamespace: own, Version: app.Version, Logger: logger,
 	}, profiles, nil
 }
