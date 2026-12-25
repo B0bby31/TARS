@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
@@ -61,6 +62,9 @@ func (p *Profiles) Start(ctx context.Context, wait time.Duration) error {
 	}
 	return nil
 }
+
+// Synced reports whether profiles and warm pools have been listed.
+func (p *Profiles) Synced() bool { return p.profiles.HasSynced() && p.pools.HasSynced() }
 
 func (p *Profiles) spec(name string) (*v1alpha1.AgentProfile, bool) {
 	obj, ok, err := p.profiles.GetStore().GetByKey(p.profileNamespace + "/" + name)
@@ -162,8 +166,12 @@ func (p *Profiles) convert(in *v1alpha1.AgentProfile) api.Profile {
 		out.Orchestration.AllowedChildProfiles = append(out.Orchestration.AllowedChildProfiles, o.AllowedChildProfiles...)
 	}
 	if len(spec.OutputSchema) > 0 && string(spec.OutputSchema) != "null" {
+		// The result tool compiles it in the sandbox; a schema it would
+		// refuse there is a problem here.
 		if err := json.Unmarshal(spec.OutputSchema, &out.OutputSchema); err != nil {
 			out.Problems = append(out.Problems, "spec.outputSchema is not a JSON object")
+		} else if _, err := resulttool.Compile(json.RawMessage(spec.OutputSchema)); err != nil {
+			out.Problems = append(out.Problems, "spec.outputSchema is not a JSON Schema: "+err.Error())
 		} else {
 			out.Capabilities.Output = &agui.OutputCapabilities{StructuredOutput: agui.Ptr(true)}
 		}

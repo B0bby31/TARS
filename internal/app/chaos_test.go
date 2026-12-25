@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
@@ -99,8 +100,10 @@ func newCluster(t *testing.T, replicas, pods int, tune func(*engine.Config), wra
 	var objects []runtime.Object
 	for i := 1; i <= pods; i++ {
 		objects = append(objects, &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", i), Namespace: chaosSandboxes,
-				OwnerReferences: []metav1.OwnerReference{{Kind: "Sandbox", Name: fmt.Sprintf("sb-%d", i)}}},
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", i), Namespace: chaosSandboxes, UID: types.UID(fmt.Sprintf("uid-pod-%d", i)),
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "Sandbox", Name: fmt.Sprintf("sb-%d", i), Controller: new(true)},
+				}},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "brain"}}},
 		})
 	}
@@ -112,7 +115,9 @@ func newCluster(t *testing.T, replicas, pods int, tune func(*engine.Config), wra
 				Authenticated: true, Audiences: []string{kube.AudienceAttach},
 				User: authnv1.UserInfo{
 					Username: "system:serviceaccount:" + chaosSandboxes + ":tars-sandbox",
-					Extra:    map[string]authnv1.ExtraValue{"authentication.kubernetes.io/pod-name": {pod}},
+					Extra: map[string]authnv1.ExtraValue{
+						"authentication.kubernetes.io/pod-name": {pod}, "authentication.kubernetes.io/pod-uid": {"uid-" + pod},
+					},
 				},
 			}
 		}
