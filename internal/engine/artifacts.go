@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -23,6 +24,9 @@ const (
 	maxArtifactName           = 255
 	defaultArtifactMimeType   = "application/octet-stream"
 	artifactNameIsNotAPathMsg = "name must be a file name, not a path"
+	// pendingArtifactTTL is how long an upload that was begun may take to
+	// be confirmed. It is well beyond how long an upload URL lasts.
+	pendingArtifactTTL = time.Hour
 )
 
 // NewArtifact is what a session's Hands says about a file it wants to keep.
@@ -86,8 +90,16 @@ func (e *Engine) BeginArtifact(ctx context.Context, sessionID string, in NewArti
 		if err != nil {
 			return err
 		}
-		if len(all) >= maxCount {
-			return Errorf(http.StatusTooManyRequests, api.CodeConcurrencyLimit, "The session already has %d artifacts; the limit is %d.", len(all), maxCount)
+		// An upload that was begun and never confirmed stops counting once
+		// its time is up, or failed uploads would use the session's count up.
+		held := 0
+		for _, a := range all {
+			if a.Status == store.ArtifactReady || t.now.Sub(a.CreatedAt) < pendingArtifactTTL {
+				held++
+			}
+		}
+		if held >= maxCount {
+			return Errorf(http.StatusTooManyRequests, api.CodeConcurrencyLimit, "The session already has %d artifacts; the limit is %d.", held, maxCount)
 		}
 		out = &store.Artifact{
 			ID: ids.New("art"), SessionID: sessionID, RunID: t.s.ActiveRunID, Name: in.Name, MimeType: in.MimeType,
@@ -130,8 +142,16 @@ func (e *Engine) CompleteArtifact(ctx context.Context, sessionID, artifactID str
 		if out == nil {
 			return NotFound("artifact", artifactID)
 		}
-		if out.Status == store.ArtifactReady {
+		switch {
+		case out.Status == store.ArtifactReady:
 			return nil
+		case !store.HoldsCompute(t.s.Status):
+			// What its sandbox was still uploading when the session ended
+			// is not announced after the end.
+			return conflict(api.CodeSessionClosed, "Session %q is %s.", sessionID, t.s.Status)
+		case t.now.Sub(out.CreatedAt) >= pendingArtifactTTL:
+			// It stopped counting towards the session's limit.
+			return NotFound("artifact", artifactID)
 		}
 		out.Status = store.ArtifactReady
 		t.tx.PutArtifact(out)

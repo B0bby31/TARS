@@ -45,17 +45,45 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 		return nil, unsupported("lifecycle.onIdle \"hibernate\" (hibernation)")
 	}
 
-	queueFull := false
-	if limit := e.cfg.MaxQueuedSessions; limit > 0 {
-		if _, err := e.store.GetSession(ctx, in.ThreadID); errors.Is(err, store.ErrNotFound) {
+	// The queue's cap is checked under the admission lock, so that requests
+	// arriving together are counted one at a time. Only a request that
+	// would join the queue pays for the lock: it is sent back for it.
+	limit := e.cfg.MaxQueuedSessions
+	out, err := e.submit(ctx, principal, idempotencyKey, req, limit <= 0, false)
+	if errors.Is(err, errQueueUncounted) {
+		err = e.store.WithAdmission(ctx, func() error {
 			queued, err := e.store.CountSessions(ctx, api.SessionStatusQueued)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			queueFull = queued >= limit
-		}
+			out, err = e.submit(ctx, principal, idempotencyKey, req, true, queued >= limit)
+			return err
+		})
 	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
+// errQueueUncounted sends a submission that would join the admission queue
+// back to count it first.
+var errQueueUncounted = errors.New("engine: the admission queue has not been counted")
+
+// submit is Submit as one state change. counted says the admission queue
+// was counted, under the admission lock, and queueFull what came of it.
+func (e *Engine) submit(ctx context.Context, principal, idempotencyKey string, req *Request, counted, queueFull bool) (*Submission, error) {
+	in := &req.Input
+	// queue lets a session into the admission queue, or does not.
+	queue := func() error {
+		switch {
+		case !counted:
+			return errQueueUncounted
+		case queueFull:
+			return Errorf(http.StatusTooManyRequests, api.CodeConcurrencyLimit, "The admission queue is full.")
+		}
+		return nil
+	}
 	var out *Submission
 	err := e.update(ctx, in.ThreadID, func(t *txn) error {
 		out = &Submission{}
@@ -97,8 +125,8 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 
 		var known []string
 		if t.s == nil {
-			if queueFull {
-				return Errorf(http.StatusTooManyRequests, api.CodeConcurrencyLimit, "The admission queue is full.")
+			if err := queue(); err != nil {
+				return err
 			}
 			if err := t.createSession(principal, req); err != nil {
 				return err
@@ -106,6 +134,12 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 		} else {
 			if err := t.checkExisting(req); err != nil {
 				return err
+			}
+			if t.s.Status == api.SessionStatusHibernated {
+				// Waking joins the queue like a new session.
+				if err := queue(); err != nil {
+					return err
+				}
 			}
 			index, err := t.tx.MessageIndex()
 			if err != nil {
@@ -323,8 +357,19 @@ func (t *txn) resume(resume []agui.ResumeEntry, runID, principal string, addsMes
 		// The agent's turn is waiting for these answers and takes no prompt.
 		return invalid("a run that resumes an interrupt cannot add messages")
 	}
+	// Abandoning one question abandons the turn and with it the others,
+	// whatever was answered to them: the agent hears none of it, and the
+	// record says so.
+	abandoned := false
 	for _, r := range resume {
-		t.closeInterrupt(byID[r.InterruptID], r.Status, runID, principal)
+		abandoned = abandoned || r.Status != store.InterruptResolved
+	}
+	for _, r := range resume {
+		status := r.Status
+		if abandoned {
+			status = store.InterruptCancelled
+		}
+		t.closeInterrupt(byID[r.InterruptID], status, runID, principal)
 	}
 	return nil
 }
