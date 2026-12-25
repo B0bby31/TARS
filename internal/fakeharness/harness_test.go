@@ -295,6 +295,47 @@ func TestStrictness(t *testing.T) {
 		}
 		stopReason(t, p.call("session/prompt", promptParams(sid, "second")))
 	})
+	t.Run("protocol version", func(t *testing.T) {
+		p := start(t, Options{})
+		for _, v := range []int{-1, 65536} {
+			res := p.call("initialize", map[string]any{"protocolVersion": v})
+			if res.Error == nil || res.Error.Code != codeInvalidParams {
+				t.Fatalf("protocolVersion %d: %+v", v, res.Error)
+			}
+		}
+	})
+	t.Run("MCP server fields", func(t *testing.T) {
+		p := start(t, Options{})
+		p.call("initialize", map[string]any{"protocolVersion": 1})
+		for name, server := range map[string]map[string]any{
+			"http without headers":  {"type": "http", "name": "a", "url": "http://localhost/mcp"},
+			"http without url":      {"type": "http", "name": "a", "headers": []any{}},
+			"stdio without env":     {"name": "a", "command": "/bin/tool", "args": []any{}},
+			"stdio without args":    {"name": "a", "command": "/bin/tool", "env": []any{}},
+			"stdio without command": {"name": "a", "args": []any{}, "env": []any{}},
+			"no name":               {"type": "http", "url": "http://localhost/mcp", "headers": []any{}},
+		} {
+			res := p.call("session/new", map[string]any{"cwd": "/w", "mcpServers": []any{server}})
+			if res.Error == nil || res.Error.Code != codeInvalidParams {
+				t.Errorf("%s: %+v", name, res.Error)
+			}
+		}
+		complete := []any{
+			map[string]any{"type": "http", "name": "a", "url": "http://localhost/mcp", "headers": []any{}},
+			map[string]any{"name": "b", "command": "/bin/tool", "args": []any{}, "env": []any{}},
+		}
+		if res := p.call("session/new", map[string]any{"cwd": "/w", "mcpServers": complete}); res.Error != nil {
+			t.Fatalf("complete servers: %v", res.Error)
+		}
+	})
+	t.Run("load without a session id", func(t *testing.T) {
+		p := start(t, Options{})
+		p.call("initialize", map[string]any{"protocolVersion": 1})
+		res := p.call("session/load", map[string]any{"cwd": "/w", "mcpServers": []any{}})
+		if res.Error == nil || res.Error.Code != codeInvalidParams {
+			t.Fatalf("a missing sessionId is an invalid request, not an unknown session: %+v", res.Error)
+		}
+	})
 	t.Run("order", func(t *testing.T) {
 		p := start(t, Options{})
 		if res := p.call("session/new", map[string]any{"cwd": "/w", "mcpServers": []any{}}); res.Error == nil {
@@ -400,5 +441,79 @@ func TestCallsRealMCPTool(t *testing.T) {
 	text := final[0]["content"].([]any)[0].(map[string]any)["content"].(map[string]any)["text"]
 	if text != "HI" {
 		t.Fatalf("tool output %v", text)
+	}
+}
+
+// ACP: text and resource_link are baseline prompt content; the rest is gated
+// by prompt capabilities, of which the harness advertises none.
+func TestPromptContentBlocks(t *testing.T) {
+	p := start(t, Options{})
+	sid := p.handshake("/w", nil)
+	link := map[string]any{"type": "resource_link", "name": "a.png", "uri": "https://example.com/a.png"}
+	text := map[string]any{"type": "text", "text": "look"}
+	if res := p.call("session/prompt", map[string]any{"sessionId": sid, "prompt": []any{link, text}}); res.Error != nil {
+		t.Fatalf("a resource_link block must be accepted: %v", res.Error)
+	}
+	image := map[string]any{"type": "image", "mimeType": "image/png", "data": "AA=="}
+	if res := p.call("session/prompt", map[string]any{"sessionId": sid, "prompt": []any{image}}); res.Error == nil {
+		t.Fatal("an image block was not advertised and must be refused")
+	}
+	if res := p.call("session/prompt", map[string]any{"sessionId": sid, "prompt": []any{map[string]any{"type": "resource_link", "name": "x"}}}); res.Error == nil {
+		t.Fatal("a resource_link without uri must be refused")
+	}
+}
+
+// JSON-RPC 2.0 section 5: a parse error is answered with "id": null.
+func TestParseErrorCarriesNullID(t *testing.T) {
+	var out strings.Builder
+	if err := Run(context.Background(), Options{In: strings.NewReader("{not json\n"), Out: &out}); err != nil {
+		t.Fatal(err)
+	}
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out.String()), &msg); err != nil {
+		t.Fatalf("%v: %q", err, out.String())
+	}
+	if id, ok := msg["id"]; !ok || string(id) != "null" {
+		t.Fatalf(`want "id": null, got %s`, out.String())
+	}
+	if !strings.Contains(string(msg["error"]), "-32700") {
+		t.Fatalf("want a parse error, got %s", out.String())
+	}
+}
+
+func TestRunReturnsWhenContextEndsDuringARead(t *testing.T) {
+	in, w := io.Pipe()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, Options{In: in, Out: io.Discard}) }()
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run is still blocked on its input after the context ended")
+	}
+}
+
+// A permission request whose turn ends before the answer must not stay pending.
+func TestPermissionRequestIsForgottenWhenTheTurnEnds(t *testing.T) {
+	var out strings.Builder
+	h := &harness{opts: Options{Log: io.Discard}, out: bufio.NewWriter(&out), sessions: map[string]*session{}, pending: map[string]chan rpcMessage{}}
+	s := &session{ID: "s", cancelled: make(chan struct{}), announced: map[string]bool{}}
+
+	early := PermissionStep{ToolCallID: "t1", Title: "x", Meanwhile: []Step{{Stop: "refusal"}}}
+	if stop, rpcErr := h.requestPermission(context.Background(), s, early); stop != "refusal" || rpcErr != nil {
+		t.Fatalf("meanwhile stop: %q %v", stop, rpcErr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if stop, _ := h.requestPermission(ctx, s, PermissionStep{ToolCallID: "t2", Title: "x"}); stop != "cancelled" {
+		t.Fatalf("context end: %q", stop)
+	}
+	if n := len(h.pending); n != 0 {
+		t.Fatalf("%d permission requests still pending", n)
 	}
 }
