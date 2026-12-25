@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,9 @@ type Preparer struct {
 	Run    CommandRunner
 	Client *http.Client
 	Setenv func(key, value string) error
+	// TokenPatience is how long the token is asked for while the
+	// orchestrator cannot give it yet; 0 means two minutes.
+	TokenPatience time.Duration
 
 	mu   sync.Mutex
 	done *PrepareRequest
@@ -103,7 +107,8 @@ func (p *Preparer) prepare(ctx context.Context, req PrepareRequest) error {
 		return errors.New("the repository must be an https URL without credentials")
 	}
 	for what, v := range map[string]string{"ref": req.Ref, "branch": req.Branch} {
-		if strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\n\\~^:?*[") {
+		// What git check-ref-format refuses and a revision could abuse.
+		if strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\r\n\\~^:?*[") || strings.Contains(v, "..") || strings.Contains(v, "@{") {
 			return fmt.Errorf("the %s is not usable", what)
 		}
 	}
@@ -119,13 +124,18 @@ func (p *Preparer) prepare(ctx context.Context, req PrepareRequest) error {
 		// The token goes to git's credential store in Hands' home, for the
 		// repository's host alone, and never onto a command line.
 		line := "https://x-access-token:" + url.QueryEscape(token) + "@" + repo.Host + "\n"
-		if err := os.WriteFile(filepath.Join(p.Home, ".git-credentials"), []byte(line), 0o600); err != nil {
+		store := filepath.Join(p.Home, ".git-credentials")
+		if err := os.WriteFile(store, []byte(line), 0o600); err != nil {
 			return err
 		}
 		if err := run(ctx, "git", "config", "--global", "credential.helper", "store"); err != nil {
 			return err
 		}
-		if repo.Host == "github.com" && p.Setenv != nil {
+		if p.Config.ReadOnly {
+			// Read-only Hands runs no command and never pushes: the token
+			// is for the fetch below and is not kept after it.
+			defer os.Remove(store)
+		} else if repo.Host == "github.com" && p.Setenv != nil {
 			_ = p.Setenv("GH_TOKEN", token) // for gh in run_command
 		}
 	}
@@ -205,15 +215,28 @@ func (p *Preparer) token(ctx context.Context) (string, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	// The orchestrator may not answer yet, and says 503 while the pod this
+	// one replaces is still terminating: the token is one pod's at a time.
+	// Both pass; any other refusal is final.
+	patience := p.TokenPatience
+	if patience <= 0 {
+		patience = 2 * time.Minute
+	}
+	deadline := time.Now().Add(patience)
 	var last error
-	for attempt := 0; attempt < 5; attempt++ {
+	wait := time.Duration(0)
+	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
+			if time.Now().Add(wait).After(deadline) {
+				return "", last
+			}
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(time.Duration(attempt) * time.Second):
+			case <-time.After(wait):
 			}
 		}
+		wait = time.Duration(min(attempt+1, 5)) * time.Second
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.TokenURL, bytes.NewReader(nil))
 		if err != nil {
 			return "", err
@@ -227,7 +250,10 @@ func (p *Preparer) token(ctx context.Context) (string, error) {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		res.Body.Close()
 		if res.StatusCode >= 500 {
-			last = fmt.Errorf("status %d", res.StatusCode)
+			last = fmt.Errorf("status %d: %s", res.StatusCode, strings.TrimSpace(string(body)))
+			if after, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && after >= 0 {
+				wait = time.Duration(min(after, 10)) * time.Second
+			}
 			continue
 		}
 		if res.StatusCode != http.StatusOK {
@@ -241,5 +267,4 @@ func (p *Preparer) token(ctx context.Context) (string, error) {
 		}
 		return out.Token, nil
 	}
-	return "", last
 }
