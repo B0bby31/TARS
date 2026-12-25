@@ -24,7 +24,7 @@ type CapabilitiesResponse struct {
 	Capabilities  CapabilitiesResponseCapabilities `json:"capabilities"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v CapabilitiesResponse) MarshalJSON() ([]byte, error) {
 	type plain CapabilitiesResponse
 	p := plain(v)
@@ -53,7 +53,7 @@ type ProfileList struct {
 	NextCursor string    `json:"nextCursor,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ProfileList) MarshalJSON() ([]byte, error) {
 	type plain ProfileList
 	p := plain(v)
@@ -87,7 +87,7 @@ type WorkspaceList struct {
 	NextCursor string      `json:"nextCursor,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v WorkspaceList) MarshalJSON() ([]byte, error) {
 	type plain WorkspaceList
 	p := plain(v)
@@ -166,7 +166,7 @@ type SessionList struct {
 	NextCursor string    `json:"nextCursor,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SessionList) MarshalJSON() ([]byte, error) {
 	type plain SessionList
 	p := plain(v)
@@ -182,7 +182,7 @@ type SessionTreeNode struct {
 	Children []SessionTreeNode `json:"children"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SessionTreeNode) MarshalJSON() ([]byte, error) {
 	type plain SessionTreeNode
 	p := plain(v)
@@ -207,7 +207,7 @@ type MessagesSnapshot struct {
 	Messages    []agui.Message `json:"messages"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v MessagesSnapshot) MarshalJSON() ([]byte, error) {
 	type plain MessagesSnapshot
 	p := plain(v)
@@ -258,7 +258,7 @@ type RunList struct {
 	NextCursor string `json:"nextCursor,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunList) MarshalJSON() ([]byte, error) {
 	type plain RunList
 	p := plain(v)
@@ -293,7 +293,7 @@ type PendingInterruptList struct {
 	NextCursor string             `json:"nextCursor,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v PendingInterruptList) MarshalJSON() ([]byte, error) {
 	type plain PendingInterruptList
 	p := plain(v)
@@ -313,12 +313,20 @@ type LiveView struct {
 	Metadata    map[string]any `json:"metadata,omitempty"`
 }
 
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
+func (v LiveView) MarshalJSON() ([]byte, error) {
+	type plain LiveView
+	p := plain(v)
+	p.Interactive = false
+	return json.Marshal(p)
+}
+
 // LiveViewList is generated from the schema of the same name.
 type LiveViewList struct {
 	Items []LiveView `json:"items"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v LiveViewList) MarshalJSON() ([]byte, error) {
 	type plain LiveViewList
 	p := plain(v)
@@ -355,7 +363,7 @@ type ArtifactList struct {
 	NextCursor string     `json:"nextCursor,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ArtifactList) MarshalJSON() ([]byte, error) {
 	type plain ArtifactList
 	p := plain(v)
@@ -391,7 +399,7 @@ type SessionUpdatedEvent struct {
 	PendingInterruptCount *int64        `json:"pendingInterruptCount,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SessionUpdatedEvent) MarshalJSON() ([]byte, error) {
 	type plain SessionUpdatedEvent
 	p := plain(v)
@@ -409,7 +417,7 @@ type RunUpdatedEvent struct {
 	Status    RunStatus `json:"status"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunUpdatedEvent) MarshalJSON() ([]byte, error) {
 	type plain RunUpdatedEvent
 	p := plain(v)
@@ -428,7 +436,7 @@ type InterruptCreatedEvent struct {
 	Reason      string `json:"reason"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v InterruptCreatedEvent) MarshalJSON() ([]byte, error) {
 	type plain InterruptCreatedEvent
 	p := plain(v)
@@ -447,7 +455,7 @@ type InterruptResolvedEvent struct {
 	Status      string `json:"status"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v InterruptResolvedEvent) MarshalJSON() ([]byte, error) {
 	type plain InterruptResolvedEvent
 	p := plain(v)
@@ -466,7 +474,7 @@ type ViewUpdatedEvent struct {
 	Status    string `json:"status"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ViewUpdatedEvent) MarshalJSON() ([]byte, error) {
 	type plain ViewUpdatedEvent
 	p := plain(v)
@@ -486,7 +494,7 @@ type ArtifactCreatedEvent struct {
 	MimeType   string `json:"mimeType"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ArtifactCreatedEvent) MarshalJSON() ([]byte, error) {
 	type plain ArtifactCreatedEvent
 	p := plain(v)
@@ -502,7 +510,7 @@ type FleetEvent struct {
 	SessionID             string  `json:"sessionId"`
 	Timestamp             string  `json:"timestamp"`
 	Status                string  `json:"status,omitempty"`
-	ActiveRunID           *string `json:"activeRunId"`
+	ActiveRunID           *string `json:"activeRunId,omitempty"`
 	PendingInterruptCount *int64  `json:"pendingInterruptCount,omitempty"`
 	RunID                 string  `json:"runId,omitempty"`
 	InterruptID           string  `json:"interruptId,omitempty"`
@@ -512,6 +520,28 @@ type FleetEvent struct {
 	ArtifactID            string  `json:"artifactId,omitempty"`
 	Name                  string  `json:"name,omitempty"`
 	MimeType              string  `json:"mimeType,omitempty"`
+}
+
+// MarshalJSON writes what the value's variant calls for: required lists and
+// maps as [] and {}, and its nullable fields as null when unset.
+func (v FleetEvent) MarshalJSON() ([]byte, error) {
+	type plain FleetEvent
+	p := plain(v)
+	var nulls []string
+	switch p.Type {
+	case "session.updated":
+		if p.ActiveRunID == nil {
+			nulls = append(nulls, "activeRunId")
+		}
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range nulls {
+		b = append(b[:len(b)-1], `,"`+key+`":null}`...)
+	}
+	return b, nil
 }
 
 // ErrorEnvelopeError is generated from the schema of the same name.
@@ -533,10 +563,11 @@ type CapabilitiesResponseCapabilities struct {
 	LiveViews      []string `json:"liveViews"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v CapabilitiesResponseCapabilities) MarshalJSON() ([]byte, error) {
 	type plain CapabilitiesResponseCapabilities
 	p := plain(v)
+	p.HistoryEditing = false
 	if p.LiveViews == nil {
 		p.LiveViews = []string{}
 	}
@@ -559,7 +590,7 @@ type ProfileOrchestration struct {
 	MaxChildren          int64    `json:"maxChildren"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ProfileOrchestration) MarshalJSON() ([]byte, error) {
 	type plain ProfileOrchestration
 	p := plain(v)

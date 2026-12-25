@@ -74,6 +74,27 @@ type mcpServer struct {
 	} `json:"env,omitempty"`
 }
 
+// check reports what ACP requires of the server's transport and is missing.
+// A required list may be empty but not left out, which decodes as nil.
+func (m mcpServer) check() *RPCError {
+	if m.Name == "" {
+		return invalid("an MCP server has no name")
+	}
+	switch m.Type {
+	case "http", "sse":
+		if m.URL == "" || m.Headers == nil {
+			return invalid("MCP server %q (%s) needs url and headers", m.Name, m.Type)
+		}
+	case "":
+		if m.Command == "" || m.Args == nil || m.Env == nil {
+			return invalid("MCP server %q (stdio) needs command, args and env", m.Name)
+		}
+	default:
+		return invalid("MCP server %q has unknown type %q", m.Name, m.Type)
+	}
+	return nil
+}
+
 // Memory keeps sessions between harnesses of one process.
 type Memory struct {
 	mu       sync.Mutex
@@ -167,14 +188,41 @@ func Run(ctx context.Context, opts Options) error {
 	var turns sync.WaitGroup
 	defer turns.Wait()
 
-	reader := bufio.NewReaderSize(opts.In, 64*1024)
+	// A read cannot be interrupted, so it happens on its own goroutine: Run
+	// returns when ctx is done, and the reader ends with its input.
+	type read struct {
+		line []byte
+		err  error
+	}
+	reads := make(chan read)
+	go func() {
+		reader := bufio.NewReaderSize(opts.In, 64*1024)
+		for {
+			line, err := reader.ReadBytes('\n')
+			select {
+			case reads <- read{line, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	for {
-		line, err := reader.ReadBytes('\n')
+		var line []byte
+		var err error
+		select {
+		case r := <-reads:
+			line, err = r.line, r.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		if len(strings.TrimSpace(string(line))) > 0 {
 			var msg rpcMessage
 			if jsonErr := json.Unmarshal(line, &msg); jsonErr != nil {
 				h.logf("unparseable message: %v", jsonErr)
-				h.send(rpcMessage{Error: &RPCError{Code: -32700, Message: "parse error"}})
+				h.fail(nil, &RPCError{Code: -32700, Message: "parse error"})
 			} else {
 				h.dispatch(ctx, &turns, msg)
 			}
@@ -221,6 +269,12 @@ func (h *harness) reply(id *json.RawMessage, result any) {
 
 func (h *harness) fail(id *json.RawMessage, rpcErr *RPCError) {
 	h.logf("error response: %s", rpcErr.Message)
+	if id == nil {
+		// JSON-RPC: an error for a request whose id could not be read carries
+		// "id": null rather than no id.
+		null := json.RawMessage("null")
+		id = &null
+	}
 	h.send(rpcMessage{ID: id, Error: rpcErr})
 }
 
@@ -264,7 +318,7 @@ func (h *harness) dispatch(ctx context.Context, turns *sync.WaitGroup, msg rpcMe
 
 func (h *harness) initialize(msg rpcMessage) {
 	var params struct {
-		ProtocolVersion    *int `json:"protocolVersion"`
+		ProtocolVersion    *int64 `json:"protocolVersion"`
 		ClientCapabilities struct {
 			FS struct {
 				ReadTextFile  bool `json:"readTextFile"`
@@ -275,6 +329,10 @@ func (h *harness) initialize(msg rpcMessage) {
 	}
 	if err := json.Unmarshal(msg.Params, &params); err != nil || params.ProtocolVersion == nil {
 		h.fail(msg.ID, invalid("initialize needs protocolVersion"))
+		return
+	}
+	if v := *params.ProtocolVersion; v < 0 || v > 65535 {
+		h.fail(msg.ID, invalid("protocolVersion %d is not a uint16", v))
 		return
 	}
 	caps := params.ClientCapabilities
@@ -323,6 +381,11 @@ func (h *harness) checkSessionParams(raw json.RawMessage) (sessionParams, *RPCEr
 	if params.MCPServers == nil {
 		return params, invalid("mcpServers is required")
 	}
+	for _, s := range *params.MCPServers {
+		if rpcErr := s.check(); rpcErr != nil {
+			return params, rpcErr
+		}
+	}
 	if name := h.opts.ExpectLocalMCP; name != "" {
 		found := false
 		for _, s := range *params.MCPServers {
@@ -362,6 +425,10 @@ func (h *harness) loadSession(msg rpcMessage) {
 	params, rpcErr := h.checkSessionParams(msg.Params)
 	if rpcErr != nil {
 		h.fail(msg.ID, rpcErr)
+		return
+	}
+	if params.SessionID == "" {
+		h.fail(msg.ID, invalid("sessionId is required"))
 		return
 	}
 	h.mu.Lock()
@@ -482,6 +549,8 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 		Prompt    []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
+			Name string `json:"name"`
+			URI  string `json:"uri"`
 		} `json:"prompt"`
 	}
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
@@ -501,11 +570,21 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 	}
 	var blocks []string
 	for _, b := range params.Prompt {
-		if b.Type != "text" {
+		// ACP: text and resource_link are baseline; the rest need a prompt
+		// capability, and none is advertised.
+		switch b.Type {
+		case "text":
+			blocks = append(blocks, b.Text)
+		case "resource_link":
+			if b.Name == "" || b.URI == "" {
+				h.fail(msg.ID, invalid("a resource_link block needs name and uri"))
+				return
+			}
+			blocks = append(blocks, b.URI)
+		default:
 			h.fail(msg.ID, invalid("prompt block type %q was not advertised", b.Type))
 			return
 		}
-		blocks = append(blocks, b.Text)
 	}
 
 	s.mu.Lock()
@@ -808,6 +887,12 @@ func (h *harness) requestPermission(ctx context.Context, s *session, p Permissio
 	answer := make(chan rpcMessage, 1)
 	h.pending[string(idRaw)] = answer
 	h.mu.Unlock()
+	// The turn can end before the answer comes; the entry must not outlive it.
+	defer func() {
+		h.mu.Lock()
+		delete(h.pending, string(idRaw))
+		h.mu.Unlock()
+	}()
 
 	toolCall := map[string]any{"toolCallId": p.ToolCallID, "title": p.Title, "status": "pending"}
 	if p.Kind != "" {
