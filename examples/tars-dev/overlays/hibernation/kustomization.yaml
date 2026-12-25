@@ -1,0 +1,33 @@
+# Opt-in hibernation overlay for tars-go-engineer / tars-dev-go.
+# Converts the workspace volume and agy's session store
+# (/home/brain/.gemini/antigravity-cli/conversations) to volumeClaimTemplates so
+# idle sessions can suspend their pod and resume later.
+#
+# IMPORTANT: Per docs/architecture/open-questions.md, agy's session/load replay
+# and agent-sandbox operatingMode suspension have NOT yet been verified on a
+# live cluster.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+patches:
+  - target:
+      group: extensions.agents.x-k8s.io
+      version: v1beta1
+      kind: SandboxTemplate
+      name: tars-dev-go
+    path: patch-go-hibernation.yaml
+  - target:
+      group: tars.io
+      version: v1alpha1
+      kind: AgentProfile
+      name: tars-go-engineer
+    patch: |-
+      - op: add
+        path: /spec/sandbox/hibernate
+        value: true
+      - op: replace
+        path: /spec/limits/maxLifetimeSeconds
+        value: 604800
