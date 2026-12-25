@@ -127,18 +127,34 @@ func shouldSkipOAuthArchivePath(relToHome string) bool {
 	slashPath := filepath.ToSlash(relToHome)
 	switch slashPath {
 	case ".gemini/config/mcp_config.json",
+		".gemini/config/rules",
+		".gemini/config/skills",
 		".gemini/GEMINI.md",
 		".gemini/antigravity-cli/settings.json",
 		".gemini/antigravity-cli/mcp":
 		return true
 	}
-	if strings.HasPrefix(slashPath, ".gemini/antigravity-cli/mcp/") {
-		return true
+	for _, dir := range []string{".gemini/antigravity-cli/mcp/", ".gemini/config/rules/", ".gemini/config/skills/"} {
+		if strings.HasPrefix(slashPath, dir) {
+			return true
+		}
 	}
 	if strings.HasSuffix(slashPath, ".log") {
 		return true
 	}
 	return false
+}
+
+// leadsOutside reports whether the link at path resolves, through whatever
+// links are on the way, to somewhere outside homeDir. A link that resolves
+// to nothing leads nowhere.
+func leadsOutside(homeDir, path string) bool {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	home, err := filepath.EvalSymlinks(homeDir)
+	return err != nil || !isWithinRoot(home, resolved)
 }
 
 func packOAuthTarGz(homeDir string) ([]byte, error) {
@@ -190,6 +206,13 @@ func packOAuthTarGz(homeDir string) ([]byte, error) {
 			target, err := os.Readlink(path)
 			if err != nil {
 				return err
+			}
+			// seed-home refuses a bundle with a link that leads out of
+			// the home, and what such a link points at is not in the
+			// bundle anyway.
+			if validateSymlinkTarget(homeDir, path, target) != nil || leadsOutside(homeDir, path) {
+				fmt.Fprintf(os.Stderr, "skipping %s: a link to outside %s\n", slashRel, homeDir)
+				return nil
 			}
 			hdr := &tar.Header{
 				Name:     slashRel,
