@@ -116,6 +116,9 @@ func (f *rfbFilter) measure() (rest int, drop, done bool, err error) {
 		f.phase = rfbInit
 		return 0, false, true, nil
 	case rfbInit:
+		// Shared, whatever the viewer asked for: an exclusive connection
+		// would have the server drop the other viewers.
+		b[0] = 1
 		f.phase = rfbMessages
 		return 0, false, true, nil
 	}

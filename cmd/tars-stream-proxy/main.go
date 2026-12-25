@@ -4,7 +4,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -27,6 +29,43 @@ func env(name, def string) string {
 
 func main() { os.Exit(run()) }
 
+// keyReload is how often the key file is read again. A mounted ConfigMap
+// takes about a minute to change in the pod as it is.
+const keyReload = 30 * time.Second
+
+func readKeys(file string) (raw []byte, keys []ed25519.PublicKey, err error) {
+	if raw, err = os.ReadFile(file); err != nil {
+		return nil, nil, err
+	}
+	keys, err = viewtoken.ParsePublicKeys(raw)
+	return raw, keys, err
+}
+
+// watchKeys reads the key file again every so often and has the verifier
+// trust what it holds now, so that a signing key can be replaced without
+// restarting the proxy. A file that cannot be read or parsed changes
+// nothing: the keys trusted so far stay.
+func watchKeys(ctx context.Context, file string, current []byte, every time.Duration, v *viewtoken.Verifier, logger *slog.Logger) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		raw, keys, err := readKeys(file)
+		switch {
+		case err != nil:
+			logger.Warn("the public keys could not be loaded again; keeping the ones in use", "error", err)
+		case !bytes.Equal(raw, current):
+			v.SetKeys(keys...)
+			current = raw
+			logger.Info("public keys loaded again", "keys", len(keys))
+		}
+	}
+}
+
 func run() int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
@@ -36,14 +75,9 @@ func run() int {
 		logger.Error("TARS_VIEWER_PUBLIC_KEYS_FILE is required: the public keys viewer tokens are checked with")
 		return 1
 	}
-	raw, err := os.ReadFile(keyFile)
+	raw, keys, err := readKeys(keyFile)
 	if err != nil {
-		logger.Error("read the public keys", "error", err)
-		return 1
-	}
-	keys, err := viewtoken.ParsePublicKeys(raw)
-	if err != nil {
-		logger.Error("parse the public keys", "error", err)
+		logger.Error("load the public keys", "error", err)
 		return 1
 	}
 	port, err := strconv.Atoi(env("TARS_VIEW_PORT", "8001"))
@@ -57,10 +91,12 @@ func run() int {
 		Namespace: env("TARS_SANDBOX_NAMESPACE", "agent-sandboxes"),
 		Port:      port, ClusterDomain: os.Getenv("TARS_CLUSTER_DOMAIN"),
 	}
-	proxy := &streamproxy.Proxy{Verifier: viewtoken.NewVerifier(keys...), Dial: upstream.Dial, MaxViewers: max(maxViewers, 0), Logger: logger}
+	verifier := viewtoken.NewVerifier(keys...)
+	proxy := &streamproxy.Proxy{Verifier: verifier, Dial: upstream.Dial, MaxViewers: max(maxViewers, 0), Logger: logger}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go watchKeys(ctx, keyFile, raw, keyReload, verifier, logger)
 	srv := &http.Server{Addr: env("TARS_LISTEN_ADDR", ":8082"), Handler: proxy.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() {
