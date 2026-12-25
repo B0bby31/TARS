@@ -71,6 +71,26 @@ func TestRFBFilter(t *testing.T) {
 	}
 }
 
+// TestRFBFilterSharesTheScreen: a viewer that asks for the screen to itself
+// is passed on as one that shares it.
+func TestRFBFilterSharesTheScreen(t *testing.T) {
+	exclusive := cat([]byte("RFB 003.008\n"), []byte{1}, []byte{0}, updateReq)
+	for _, cut := range []int{len(exclusive), 13, 14} {
+		f := &rfbFilter{}
+		got, err := f.filter(exclusive[:cut])
+		if err != nil {
+			t.Fatal(err)
+		}
+		rest, err := f.filter(exclusive[cut:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got = append(got, rest...); !bytes.Equal(got, cat(rfbHello, updateReq)) {
+			t.Fatalf("cut at %d: passed %x", cut, got)
+		}
+	}
+}
+
 // TestRFBFilterFailsClosed: what cannot be measured ends the connection.
 func TestRFBFilterFailsClosed(t *testing.T) {
 	for name, stream := range map[string][]byte{

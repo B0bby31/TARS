@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -77,16 +78,27 @@ func (s *Signer) Sign(c Claims, now time.Time, ttl time.Duration) (token string,
 // Verifier checks tokens against the public keys it trusts. More than one
 // key lets the signing key be replaced without a moment when tokens fail.
 type Verifier struct {
+	mu   sync.RWMutex
 	keys map[string]ed25519.PublicKey
 }
 
 // NewVerifier returns a verifier trusting keys.
 func NewVerifier(keys ...ed25519.PublicKey) *Verifier {
-	v := &Verifier{keys: map[string]ed25519.PublicKey{}}
-	for _, k := range keys {
-		v.keys[KeyID(k)] = k
-	}
+	v := &Verifier{}
+	v.SetKeys(keys...)
 	return v
+}
+
+// SetKeys replaces the keys the verifier trusts, for when the file they
+// come from has changed.
+func (v *Verifier) SetKeys(keys ...ed25519.PublicKey) {
+	trusted := make(map[string]ed25519.PublicKey, len(keys))
+	for _, k := range keys {
+		trusted[KeyID(k)] = k
+	}
+	v.mu.Lock()
+	v.keys = trusted
+	v.mu.Unlock()
 }
 
 // ErrInvalid is what Verify returns for any token it does not accept. Why
@@ -115,7 +127,9 @@ func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
 	if json.Unmarshal(rawHeader, &header) != nil || header.Alg != "EdDSA" {
 		return c, ErrInvalid
 	}
+	v.mu.RLock()
 	key, ok := v.keys[header.Kid]
+	v.mu.RUnlock()
 	if !ok || !ed25519.Verify(key, []byte(parts[0]+"."+parts[1]), sig) {
 		return c, ErrInvalid
 	}

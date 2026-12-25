@@ -1,12 +1,14 @@
 package hands
 
 import (
+	"bytes"
 	"context"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -71,6 +73,65 @@ func TestTerminalShowsCommands(t *testing.T) {
 	}
 }
 
+// TestTerminalScrollbackKeepsTheNewest: the scrollback is the output in
+// order however the writes fall on the ring, and once the oldest has been
+// dropped it starts at a whole line, not inside a character.
+func TestTerminalScrollbackKeepsTheNewest(t *testing.T) {
+	term := NewTerminal()
+	_, _ = term.Write([]byte("first\nsecond\n"))
+	if got := string(term.scrollback()); got != "first\r\nsecond\r\n" {
+		t.Fatalf("before anything was dropped: %q", got)
+	}
+	var all []byte
+	for i := 0; len(all) < 3*terminalScrollback; i++ {
+		line := []byte(strings.Repeat("é", 1+i%97) + "\n")
+		_, _ = term.Write(line)
+		all = append(all, line[:len(line)-1]...)
+		all = append(all, '\r', '\n')
+	}
+	got := term.scrollback()
+	if len(got) > terminalScrollback || len(got) < terminalScrollback-200 || !bytes.HasSuffix(all, got) {
+		t.Fatalf("scrollback is %d bytes and not the end of what was written", len(got))
+	}
+	if !bytes.HasPrefix(got, []byte("é")) || !utf8.Valid(got) {
+		t.Fatalf("scrollback starts inside a line or a character: %q", got[:8])
+	}
+	// One line longer than the scrollback has no line to start at.
+	_, _ = term.Write([]byte(strings.Repeat("é", terminalScrollback)))
+	if got := term.scrollback(); !utf8.Valid(got) || len(got) < terminalScrollback-4 {
+		t.Fatalf("an overlong line: %d bytes, valid %v", len(got), utf8.Valid(got))
+	}
+	// A write costs what it writes, not a copy of the scrollback.
+	small := []byte("x")
+	if n := testing.AllocsPerRun(100, func() { _, _ = term.Write(small) }); n > 2 {
+		t.Fatalf("a write allocates %v times", n)
+	}
+}
+
+// TestDesktopRunDoesNotWaitForTheScreen: an X server that never comes up
+// does not hold up whoever starts the desktop, with or without a logger.
+func TestDesktopRunDoesNotWaitForTheScreen(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no Xvnc here
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := Desktop{Display: ":4097", Geometry: "1280x800", Port: 1, Session: "true"}
+	if d.socket() != "/tmp/.X11-unix/X4097" || (Desktop{Display: ":1.0"}).socket() != "/tmp/.X11-unix/X1" {
+		t.Fatalf("socket: %s", d.socket())
+	}
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		d.Run(ctx)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run waits for a screen that is not coming")
+	}
+	// Long enough for the server to have failed to start and been logged.
+	time.Sleep(100 * time.Millisecond)
+}
+
 // TestTerminalBounds: the scrollback is bounded, and a viewer that does not
 // read is dropped instead of holding commands up.
 func TestTerminalBounds(t *testing.T) {
@@ -99,8 +160,10 @@ func TestTerminalBounds(t *testing.T) {
 	}
 	scrollback, _, stop2 := term.watch()
 	defer stop2()
-	if len(scrollback) != terminalScrollback || !strings.HasSuffix(string(scrollback), "x\r\n") {
-		t.Fatalf("scrollback is %d bytes", len(scrollback))
+	// The newest whole lines that fit: it does not start inside one.
+	const lineLen = 1025
+	if want := terminalScrollback / lineLen * lineLen; len(scrollback) != want || !strings.HasPrefix(string(scrollback), "xxx") || !strings.HasSuffix(string(scrollback), "x\r\n") {
+		t.Fatalf("scrollback is %d bytes, want %d", len(scrollback), want)
 	}
 	var none *Terminal
 	if n, err := none.Write([]byte("x")); n != 1 || err != nil {
