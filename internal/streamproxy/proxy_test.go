@@ -379,3 +379,110 @@ func TestViewerLimit(t *testing.T) {
 	close(release)
 	<-first
 }
+
+// TestDialRefusesAKindItDoesNotServe: the kind is part of the path dialled,
+// so Dial takes only the kinds there are, whoever calls it.
+func TestDialRefusesAKindItDoesNotServe(t *testing.T) {
+	asked := make(chan string, 4)
+	router := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		asked <- r.URL.Path
+		http.Error(rw, "no", http.StatusBadGateway)
+	}))
+	defer router.Close()
+	u := Upstream{Router: "ws" + strings.TrimPrefix(router.URL, "http"), Namespace: "agent-sandboxes", Port: 8001}
+	for _, kind := range []string{"", "webrtc", "../healthz", "vnc/../../admin", "vnc?x=1"} {
+		if _, err := u.Dial(context.Background(), viewtoken.Claims{Sandbox: "sandbox-1", Kind: kind}); err == nil || !strings.Contains(err.Error(), "kind of view") {
+			t.Errorf("kind %q: %v", kind, err)
+		}
+	}
+	select {
+	case path := <-asked:
+		t.Fatalf("the router was asked for %s", path)
+	default:
+	}
+	if _, err := u.Dial(context.Background(), viewtoken.Claims{Sandbox: "sandbox-1", Kind: "vnc"}); err == nil || <-asked != "/views/vnc" {
+		t.Fatalf("a kind that is served was not dialled: %v", err)
+	}
+}
+
+// TestAViewerThatIsGoneGivesUpItsPlace: a viewer that answers no ping is
+// dropped and its place freed; one that is there stays.
+func TestAViewerThatIsGoneGivesUpItsPlace(t *testing.T) {
+	sandbox := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(rw, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer sandbox.Close()
+	private, _, _ := viewtoken.Generate()
+	key, _ := viewtoken.ParsePrivateKey(private)
+	signer := viewtoken.NewSigner(key)
+	p := &Proxy{Verifier: viewtoken.NewVerifier(signer.Public()), MaxViewers: 1, PingEvery: 50 * time.Millisecond,
+		Dial: func(ctx context.Context, _ viewtoken.Claims) (*websocket.Conn, error) {
+			conn, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(sandbox.URL, "http"), nil)
+			return conn, err
+		}}
+	proxy := httptest.NewServer(p.Handler())
+	defer func() {
+		proxy.CloseClientConnections()
+		proxy.Close()
+	}()
+	token, _, _ := signer.Sign(viewtoken.Claims{View: "v", Session: "s1", Kind: "terminal_pty", Sandbox: "sandbox-1"}, time.Now(), time.Minute)
+	dial := func() (*websocket.Conn, error) {
+		d := websocket.Dialer{Subprotocols: []string{Subprotocol, "bearer." + token}}
+		conn, _, err := d.Dial("ws"+strings.TrimPrefix(proxy.URL, "http")+PathPrefix+"v", nil)
+		return conn, err
+	}
+
+	// A viewer that reads, and so answers pings, is kept well past the
+	// time a silent one is given.
+	there, err := dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := make(chan error, 1)
+	go func() {
+		_, _, err := there.ReadMessage()
+		gone <- err
+	}()
+	select {
+	case err := <-gone:
+		t.Fatalf("a viewer that answers pings was dropped: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	there.Close()
+	<-gone
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	waitFor("the first viewer's place", func() bool { return p.viewers.Load() == 0 })
+
+	// One that never reads answers nothing: its connection is still open
+	// as far as TCP goes, as a viewer's is whose network went away.
+	silent, err := dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	if p.viewers.Load() != 1 {
+		t.Fatalf("%d viewers", p.viewers.Load())
+	}
+	waitFor("the silent viewer's place", func() bool { return p.viewers.Load() == 0 })
+	if again, err := dial(); err != nil {
+		t.Fatalf("the place was not given to the next viewer: %v", err)
+	} else {
+		again.Close()
+	}
+}

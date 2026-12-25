@@ -12,12 +12,13 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // S3 is a bucket of an S3-compatible store, addressed with Signature
-// Version 4 query signing. It makes no request of its own except Size.
+// Version 4 query signing. It makes no request of its own except Stat.
 type S3 struct {
 	// Endpoint is the store as the cluster reaches it, e.g.
 	// https://s3.eu-north-1.amazonaws.com or http://minio.storage.svc:9000.
@@ -29,7 +30,7 @@ type S3 struct {
 	SecretKey      string
 	// PathStyle puts the bucket in the path instead of the host name.
 	PathStyle bool
-	// Client makes the Size request; nil means a client with a timeout.
+	// Client makes the Stat request; nil means a client with a timeout.
 	Client *http.Client
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
@@ -65,13 +66,20 @@ func (s *S3) now() time.Time {
 }
 
 // PresignUpload implements Store.
-func (s *S3) PresignUpload(key, sha256Hex string, ttl time.Duration) (Upload, error) {
+func (s *S3) PresignUpload(key, sha256Hex string, size int64, ttl time.Duration) (Upload, error) {
 	sum, err := hex.DecodeString(sha256Hex)
 	if err != nil || len(sum) != sha256.Size {
 		return Upload{}, errors.New("blob: not a SHA-256")
 	}
-	// The store rejects content that does not hash to this.
-	headers := map[string]string{"x-amz-checksum-sha256": base64.StdEncoding.EncodeToString(sum)}
+	if size < 0 {
+		return Upload{}, errors.New("blob: a negative size")
+	}
+	headers := map[string]string{
+		// The store rejects content that does not hash to this.
+		"x-amz-checksum-sha256": base64.StdEncoding.EncodeToString(sum),
+		// Signed, so that the URL stores this many bytes and no more.
+		"content-length": strconv.FormatInt(size, 10),
+	}
 	u, expires, err := s.presign(http.MethodPut, s.Endpoint, key, nil, headers, ttl)
 	if err != nil {
 		return Upload{}, err
@@ -93,24 +101,30 @@ func (s *S3) PresignDownload(key string, d Download, ttl time.Duration) (string,
 	if d.Inline {
 		disposition = "inline"
 	}
+	query.Set("response-content-disposition", disposition)
 	if d.Name != "" {
-		disposition = mime.FormatMediaType(disposition, map[string]string{"filename": d.Name})
-	}
-	if disposition != "" {
-		query.Set("response-content-disposition", disposition)
+		// A name that cannot be written is left out; the disposition stays.
+		if named := mime.FormatMediaType(disposition, map[string]string{"filename": d.Name}); named != "" {
+			query.Set("response-content-disposition", named)
+		}
 	}
 	return s.presign(http.MethodGet, endpoint, key, query, nil, ttl)
 }
 
-// Size implements Store.
-func (s *S3) Size(ctx context.Context, key string) (int64, error) {
-	u, _, err := s.presign(http.MethodHead, s.Endpoint, key, nil, nil, time.Minute)
+// Stat implements Store.
+func (s *S3) Stat(ctx context.Context, key string) (Object, error) {
+	// Asks for the checksum the object was stored with.
+	headers := map[string]string{"x-amz-checksum-mode": "ENABLED"}
+	u, _, err := s.presign(http.MethodHead, s.Endpoint, key, nil, headers, time.Minute)
 	if err != nil {
-		return 0, err
+		return Object{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
 	if err != nil {
-		return 0, err
+		return Object{}, err
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
 	}
 	client := s.Client
 	if client == nil {
@@ -118,18 +132,26 @@ func (s *S3) Size(ctx context.Context, key string) (int64, error) {
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("blob: ask for the object: %w", err)
+		return Object{}, fmt.Errorf("blob: ask for the object: %w", err)
 	}
 	defer res.Body.Close()
 	switch {
 	case res.StatusCode == http.StatusNotFound:
-		return 0, ErrNotFound
+		return Object{}, ErrNotFound
 	case res.StatusCode != http.StatusOK:
-		return 0, fmt.Errorf("blob: the store answered %s", res.Status)
+		return Object{}, fmt.Errorf("blob: the store answered %s", res.Status)
 	case res.ContentLength < 0:
-		return 0, errors.New("blob: the store did not say how large the object is")
+		return Object{}, errors.New("blob: the store did not say how large the object is")
 	}
-	return res.ContentLength, nil
+	o := Object{Size: res.ContentLength}
+	if checksum := res.Header.Get("x-amz-checksum-sha256"); checksum != "" {
+		sum, err := base64.StdEncoding.DecodeString(checksum)
+		if err != nil || len(sum) != sha256.Size {
+			return Object{}, fmt.Errorf("blob: the store's checksum %q is not a SHA-256", checksum)
+		}
+		o.SHA256 = hex.EncodeToString(sum)
+	}
+	return o, nil
 }
 
 // presign signs method on key with query signing. query holds further
@@ -148,6 +170,11 @@ func (s *S3) presign(method, endpoint, key string, query url.Values, headers map
 	base, err := url.Parse(endpoint)
 	if err != nil {
 		return "", time.Time{}, err
+	}
+	// A scheme's own port is not part of the Host header a client sends,
+	// so it must not be part of what is signed.
+	if port := base.Port(); (base.Scheme == "https" && port == "443") || (base.Scheme == "http" && port == "80") {
+		base.Host = strings.TrimSuffix(base.Host, ":"+port)
 	}
 	host, path := base.Host, "/"+key
 	if s.PathStyle {

@@ -44,8 +44,22 @@ func (d Desktop) Size() (width, height int, err error) {
 	return width, height, nil
 }
 
-// Run keeps the desktop up until ctx is done: a server or a session that
-// exits is started again.
+func (d Desktop) log() *slog.Logger {
+	if d.Logger != nil {
+		return d.Logger
+	}
+	return slog.Default()
+}
+
+// socket is where the X server of Display listens: /tmp/.X11-unix/X<n>.
+func (d Desktop) socket() string {
+	n, _, _ := strings.Cut(strings.TrimPrefix(d.Display, ":"), ".")
+	return "/tmp/.X11-unix/X" + n
+}
+
+// Run starts the desktop and returns; it is kept up until ctx is done: a
+// server or a session that exits is started again. A server that never
+// comes up holds nothing else up.
 func (d Desktop) Run(ctx context.Context) {
 	keep := func(name string, args ...string) {
 		for ctx.Err() == nil {
@@ -59,7 +73,7 @@ func (d Desktop) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			d.Logger.Warn("desktop process exited; starting it again", "command", name, "error", err)
+			d.log().Warn("desktop process exited; starting it again", "command", name, "error", err)
 			select {
 			case <-ctx.Done():
 			case <-time.After(time.Second):
@@ -79,17 +93,19 @@ func (d Desktop) Run(ctx context.Context) {
 	if d.Session == "" {
 		return
 	}
-	// The session needs the display to be there.
-	for ctx.Err() == nil {
-		if conn, err := net.DialTimeout("tcp", d.Addr(), time.Second); err == nil {
-			conn.Close()
-			break
+	go func() {
+		// The session needs the display to be there. Its socket says so
+		// without a connection the VNC server would take for a viewer.
+		for {
+			if _, err := os.Stat(d.socket()); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	go keep("/bin/sh", "-c", d.Session)
+		keep("/bin/sh", "-c", d.Session)
+	}()
 }

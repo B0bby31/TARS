@@ -34,6 +34,8 @@ const (
 
 	maxMessage = 16 << 20
 	writeWait  = 30 * time.Second
+	// defaultPingEvery is how often a viewer is pinged.
+	defaultPingEvery = 30 * time.Second
 )
 
 // Upstream says how views inside sandboxes are reached.
@@ -56,6 +58,10 @@ type Upstream struct {
 func (u Upstream) Dial(ctx context.Context, c viewtoken.Claims) (*websocket.Conn, error) {
 	if !dnsLabel(c.Sandbox) {
 		return nil, fmt.Errorf("%q is not a sandbox name", c.Sandbox)
+	}
+	// The kind becomes part of the path.
+	if c.Kind != kindVNC && c.Kind != kindTerminal {
+		return nil, fmt.Errorf("%q is not a kind of view", c.Kind)
 	}
 	header := http.Header{}
 	target := u.Router
@@ -95,8 +101,11 @@ type Proxy struct {
 	Dial func(ctx context.Context, c viewtoken.Claims) (*websocket.Conn, error)
 	// MaxViewers bounds the connections served at once; 0 means no bound.
 	MaxViewers int
-	Now        func() time.Time
-	Logger     *slog.Logger
+	// PingEvery is how often a viewer is pinged; one that has answered
+	// nothing for more than twice as long is taken for gone. 0 means 30s.
+	PingEvery time.Duration
+	Now       func() time.Time
+	Logger    *slog.Logger
 
 	viewers atomic.Int64
 }
@@ -175,9 +184,36 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) {
 	upstream.SetReadLimit(maxMessage)
 	p.log().Info("viewer connected", "view", claims.View, "session", claims.Session, "kind", claims.Kind)
 
+	// A viewer that went away without saying so answers no ping: its read
+	// times out, which ends the connection and frees its place.
+	every := p.PingEvery
+	if every <= 0 {
+		every = defaultPingEvery
+	}
+	alive := func() { _ = client.SetReadDeadline(time.Now().Add(2*every + every/2)) }
+	alive()
+	client.SetPongHandler(func(string) error { alive(); return nil })
+	stopPings := make(chan struct{})
+	defer close(stopPings)
+	go func() {
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stopPings:
+				return
+			case <-tick.C:
+				// Control frames may be written beside the copy to the client.
+				if client.WriteControl(websocket.PingMessage, nil, time.Now().Add(every)) != nil {
+					return
+				}
+			}
+		}
+	}()
+
 	done := make(chan error, 2)
 	go func() { done <- toClient(client, upstream) }()
-	go func() { done <- fromClient(client, upstream, claims.Kind) }()
+	go func() { done <- fromClient(client, upstream, claims.Kind, alive) }()
 	err = <-done
 	// Whichever side ended, the other is told and both are closed, which
 	// ends the second copy.
@@ -217,7 +253,8 @@ func toClient(client, upstream *websocket.Conn) error {
 // fromClient reads what the viewer sends, so that pings and closes are
 // handled, and passes on only what its kind of view needs in order to be
 // watched: for a terminal nothing, for a screen what rfbFilter lets through.
-func fromClient(client, upstream *websocket.Conn, kind string) error {
+// alive is told of every message: a viewer that sends is there.
+func fromClient(client, upstream *websocket.Conn, kind string, alive func()) error {
 	var filter *rfbFilter
 	if kind == kindVNC {
 		filter = &rfbFilter{}
@@ -227,6 +264,7 @@ func fromClient(client, upstream *websocket.Conn, kind string) error {
 		if err != nil {
 			return err
 		}
+		alive()
 		if filter == nil || typ != websocket.BinaryMessage {
 			continue
 		}
