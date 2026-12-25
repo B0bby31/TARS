@@ -1,6 +1,7 @@
 {{- $root := . -}}
 {{- $ns := .Values.sandboxes.namespace -}}
 {{- $internal := printf "%s:8081" (include "tars.host" .) -}}
+{{- $managed := eq (include "tars.sandboxPolicyMode" .) "managed" -}}
 {{- $agy := false -}}
 {{- range $key, $values := .Values.sandboxes.pools }}
 {{- $pool := include "tars.pool" (list $root $values) | fromYaml }}
@@ -20,6 +21,9 @@ metadata:
   labels:
     {{- include "tars.labels" $root | nindent 4 }}
 spec:
+  # Always said: left out, agent-sandbox manages a policy of its own that
+  # blocks private addresses and points the pods at public DNS.
+  networkPolicyManagement: {{ $managed | ternary "Managed" "Unmanaged" }}
   podTemplate:
     metadata:
       labels:
@@ -134,6 +138,11 @@ spec:
               mountPath: /var/run/secrets/tars/attach
               readOnly: true
             {{- if and $persistent (not $isAgy) }}
+            # A volume of its own for the directory the claim below is
+            # mounted in. Without it the runtime makes that directory, as
+            # root, and the harness cannot write its other files there.
+            - name: brain-claude
+              mountPath: /home/brain/.claude
             # Where the harness keeps its sessions, which it loads again
             # when the session wakes. Only this of its home outlives the pod.
             - name: brain-state
@@ -228,6 +237,11 @@ spec:
         - name: brain-home
           emptyDir:
             sizeLimit: 256Mi
+        {{- if and $persistent (not $isAgy) }}
+        - name: brain-claude
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- end }}
         - name: brain-tmp
           emptyDir:
             sizeLimit: 256Mi
@@ -296,10 +310,31 @@ spec:
             storage: {{ $pool.persistence.stateSize }}
     {{- end }}
   {{- end }}
-  {{- if $root.Values.sandboxes.networkPolicy.managed }}
-  # In place of agent-sandbox's default policy, which blocks private
-  # addresses and forces public DNS.
+  {{- if $managed }}
+  # The rules of the managed policy. Whatever is not named is refused, in
+  # and out.
   networkPolicy:
+    {{- $router := $root.Values.networkPolicies.sandboxRouter }}
+    {{- $viewed := and $root.Values.views.enabled $hands.enabled $hands.views }}
+    {{- if or $viewed $root.Values.sandboxes.networkPolicy.extraIngress }}
+    ingress:
+      {{- if $viewed }}
+      # The sandbox router, on the view port, for the stream proxy.
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: {{ $router.namespace }}
+            podSelector:
+              matchLabels:
+                {{- toYaml $router.podLabels | nindent 16 }}
+        ports:
+          - protocol: TCP
+            port: 8001
+      {{- end }}
+      {{- with $root.Values.sandboxes.networkPolicy.extraIngress }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+    {{- end }}
     egress:
       - to:
           - namespaceSelector:

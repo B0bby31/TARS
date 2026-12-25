@@ -76,8 +76,8 @@ spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: true
       enableServiceLinks: false
-      # Longer than a shutdown takes: every worker stores what it has and
-      # lets its relay go.
+      # Longer than a shutdown takes: the delay, then every worker stores
+      # what it has and lets its relay go, then requests under way finish.
       terminationGracePeriodSeconds: {{ .Values.orchestrator.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -101,6 +101,9 @@ spec:
               value: {{ .Release.Namespace }}
             - name: TARS_SANDBOX_NAMESPACE
               value: {{ .Values.sandboxes.namespace }}
+            # Only pods of this service account attach or get a token.
+            - name: TARS_SANDBOX_SERVICE_ACCOUNT
+              value: {{ .Values.sandboxes.serviceAccountName }}
             # Names this replica in the leader election.
             - name: POD_NAME
               valueFrom:
@@ -121,6 +124,9 @@ spec:
               value: {{ .Values.orchestrator.maxQueuedSessions | quote }}
             - name: TARS_RELAY_GRACE_SECONDS
               value: {{ .Values.orchestrator.relayGraceSeconds | quote }}
+            # In place of a preStop sleep, which the image has no binary for.
+            - name: TARS_SHUTDOWN_DELAY_SECONDS
+              value: {{ .Values.orchestrator.shutdownDelaySeconds | quote }}
             {{- with .Values.orchestrator.logLevel }}
             - name: TARS_LOG_LEVEL
               value: {{ . | quote }}
