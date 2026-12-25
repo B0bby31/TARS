@@ -1,0 +1,25 @@
+# Local kind / non-Kata overlay: strips runtimeClassName, nodeSelector, and
+# tolerations from all seven SandboxTemplates so sandboxes schedule on normal
+# nodes during development.
+#
+# Note: for plain git:// or http:// test repositories in kind, also set
+# HANDS_INSECURE_REPOSITORIES="true" on Hands containers (and
+# TARS_INSECURE_WORKSPACES="true" on the orchestrator).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+patches:
+  - target:
+      group: extensions.agents.x-k8s.io
+      version: v1beta1
+      kind: SandboxTemplate
+    patch: |-
+      - op: remove
+        path: /spec/podTemplate/spec/runtimeClassName
+      - op: remove
+        path: /spec/podTemplate/spec/nodeSelector
+      - op: remove
+        path: /spec/podTemplate/spec/tolerations

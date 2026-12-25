@@ -1,0 +1,249 @@
+# Seven AgentProfiles for developing TARS with agy-brain.
+# Each profile binds to a matching warm pool in sandboxes.yaml.
+# Note: agy reads policy, capabilities, and skills from /profile-cfg and
+# /skill-packs/tars-dev via seed-home (ADR 0017), not brain.sessionMeta.
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tars-lead
+  namespace: agent-orchestrator
+spec:
+  description: "Meta-orchestrator (agy): decomposes TARS development into waves across specialized child profiles."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: none
+  sandbox:
+    warmPool: tars-dev-lead
+  orchestration:
+    allowSpawn: true
+    maxChildren: 6
+    allowedChildProfiles:
+      - tars-architect
+      - tars-go-engineer
+      - tars-k8s-ops
+      - tars-web-qa
+      - tars-spec-docs
+      - tars-security-reviewer
+  limits:
+    defaultRunTimeoutSeconds: 3600
+    maxRunTimeoutSeconds: 7200
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900
+    maxLifetimeSeconds: 14400
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tars-architect
+  namespace: agent-orchestrator
+spec:
+  description: "Read-only architect (agy): explores the codebase and emits a structured implementation plan."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: agent-sandbox
+    readOnly: true
+  sandbox:
+    warmPool: tars-dev-architect
+  limits:
+    defaultRunTimeoutSeconds: 600
+    maxRunTimeoutSeconds: 1800
+    defaultIdleTtlSeconds: 120
+    maxIdleTtlSeconds: 600
+    maxLifetimeSeconds: 7200
+  outputSchema:
+    type: object
+    required: [summary, tasks, risks]
+    properties:
+      summary:
+        type: string
+      tasks:
+        type: array
+        items:
+          type: object
+          required: [id, profile, title, files, verification]
+          properties:
+            id:
+              type: string
+            profile:
+              type: string
+              enum: [tars-go-engineer, tars-k8s-ops, tars-web-qa, tars-spec-docs, tars-security-reviewer]
+            title:
+              type: string
+            files:
+              type: array
+              items:
+                type: string
+            dependsOn:
+              type: array
+              items:
+                type: string
+            verification:
+              type: array
+              items:
+                type: string
+      risks:
+        type: array
+        items:
+          type: string
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tars-go-engineer
+  namespace: agent-orchestrator
+spec:
+  description: "Go 1.26 backend engineer (agy): implements and tests cmd/, internal/, pkg/, and conformance with rootless Postgres."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: agent-sandbox
+  sandbox:
+    warmPool: tars-dev-go
+    liveViews: [terminal_pty]
+  limits:
+    defaultRunTimeoutSeconds: 1200
+    maxRunTimeoutSeconds: 3600
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900
+    maxLifetimeSeconds: 14400
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tars-k8s-ops
+  namespace: agent-orchestrator
+spec:
+  description: "Kubernetes & platform ops engineer (agy): manifests, Helm chart, Kustomize overlays, Dockerfiles, and E2E scripts."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: agent-sandbox
+  sandbox:
+    warmPool: tars-dev-k8s
+    liveViews: [terminal_pty]
+  limits:
+    defaultRunTimeoutSeconds: 900
+    maxRunTimeoutSeconds: 3600
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900
+    maxLifetimeSeconds: 14400
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tars-web-qa
+  namespace: agent-orchestrator
+spec:
+  description: "Web, Chromium CDP, and AG-UI client QA engineer (agy): Xvnc desktop, Node 22 stock-client, and visual artifact capture."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: agent-sandbox
+  sandbox:
+    warmPool: tars-dev-web
+    liveViews: [vnc, terminal_pty]
+  limits:
+    defaultRunTimeoutSeconds: 900
+    maxRunTimeoutSeconds: 3600
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900
+    maxLifetimeSeconds: 14400
+  outputSchema:
+    type: object
+    required: [passed, checks, artifacts, summary]
+    properties:
+      passed:
+        type: boolean
+      checks:
+        type: array
+        items:
+          type: object
+          required: [name, passed, details]
+          properties:
+            name:
+              type: string
+            passed:
+              type: boolean
+            details:
+              type: string
+      artifacts:
+        type: array
+        items:
+          type: string
+      summary:
+        type: string
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tars-spec-docs
+  namespace: agent-orchestrator
+spec:
+  description: "API contract and documentation engineer (agy): edits docs/api and docs/architecture, lints OpenAPI, runs hack/typegen."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: agent-sandbox
+  sandbox:
+    warmPool: tars-dev-docs
+    liveViews: [terminal_pty]
+  limits:
+    defaultRunTimeoutSeconds: 600
+    maxRunTimeoutSeconds: 1800
+    defaultIdleTtlSeconds: 180
+    maxIdleTtlSeconds: 600
+    maxLifetimeSeconds: 14400
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: tars-security-reviewer
+  namespace: agent-orchestrator
+spec:
+  description: "Read-only zero-trust security reviewer (agy): audits code, manifests, RBAC, and trust boundaries with a structured verdict."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: agent-sandbox
+    readOnly: true
+  sandbox:
+    warmPool: tars-dev-security
+  limits:
+    defaultRunTimeoutSeconds: 600
+    maxRunTimeoutSeconds: 1800
+    defaultIdleTtlSeconds: 120
+    maxIdleTtlSeconds: 600
+    maxLifetimeSeconds: 7200
+  outputSchema:
+    type: object
+    required: [risk_level, approved, findings]
+    properties:
+      risk_level:
+        type: string
+        enum: [low, medium, high, critical]
+      approved:
+        type: boolean
+      findings:
+        type: array
+        items:
+          type: object
+          required: [severity, file, summary, remediation]
+          properties:
+            severity:
+              type: string
+              enum: [low, medium, high, critical]
+            file:
+              type: string
+            summary:
+              type: string
+            remediation:
+              type: string
