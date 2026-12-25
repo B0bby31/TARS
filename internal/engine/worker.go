@@ -294,14 +294,15 @@ func (w *worker) recover() bool {
 	w.open, w.usage, w.reported, w.result, w.asks = c.Open, c.Usage, c.Reported, c.Result, c.Asks
 	w.suspended, w.heldEvents, w.heldAsks, w.heldEnd, w.draining = c.Suspended, c.HeldEvents, c.HeldAsks, c.HeldEnd, c.Draining
 	if w.draining {
-		w.drainAt = time.Now().Add(w.e.cfg.StopTimeout)
+		// Asked to stop again, in case the last worker never got to it.
+		w.abandonTurn()
 	}
 	if run == nil {
 		return true
 	}
 	var input agui.RunAgentInput
 	_ = json.Unmarshal(run.Input, &input)
-	w.deadline = *run.DeadlineAt
+	w.deadline = w.timerAt(*run.DeadlineAt)
 	abandoned := false
 	switch {
 	case len(input.Resume) > 0 && w.suspended:
@@ -377,6 +378,29 @@ func (w *worker) unlink() {
 	}
 }
 
+// timerAt is the moment on this process's clock at which the engine's clock
+// reaches at. The worker's timers run on the former; what is stored is
+// written by the latter, which a test or a skewed host may set apart.
+func (w *worker) timerAt(at time.Time) time.Time {
+	return time.Now().Add(at.Sub(w.e.now()))
+}
+
+// abandonTurn gives up a turn in flight that nothing waits for any more:
+// its open questions are answered as abandoned and the agent is asked to
+// stop. Until it has, no other turn starts.
+func (w *worker) abandonTurn() {
+	var err error
+	if a, ok := w.link.(interface{ Abandon(context.Context) error }); ok {
+		err = a.Abandon(w.e.ctx)
+	} else {
+		err = w.link.Cancel(w.e.ctx)
+	}
+	if err != nil {
+		w.e.log.Warn("turn not abandoned", "session", w.id, "error", err)
+	}
+	w.draining, w.drainAt = true, time.Now().Add(w.e.cfg.StopTimeout)
+}
+
 // nextTimer is how long until the earliest pending deadline.
 func (w *worker) nextTimer() time.Duration {
 	next := time.Time{}
@@ -447,13 +471,35 @@ func (w *worker) failed(err error, doing string) bool {
 // false when the worker should exit.
 func (w *worker) sync() bool {
 	var start *Turn
-	var cancel, resume bool
+	var cancel, resume, stale, giveUp bool
 	var answers []answer
+	// Nothing of the worker's changes before the transaction has committed:
+	// it may run more than once, and not to the same end.
+	var deadline time.Time
 	err := w.update(func(t *txn) error {
-		start, cancel, resume, answers, w.next = nil, false, false, nil, nil
+		start, cancel, resume, stale, giveUp, answers, w.next = nil, false, false, false, false, nil, nil
+		deadline = time.Time{}
 		cmds, err := t.tx.Commands()
 		if err != nil {
 			return err
+		}
+		if w.suspended && w.runID == "" && t.s.Status != api.SessionStatusAwaitingInterrupt {
+			// The turn waits for answers and the session no longer does,
+			// unless a run is on its way with them.
+			stale = true
+			for _, c := range cmds {
+				stale = stale && !(c.Kind == store.CommandResume && c.RunID == t.s.ActiveRunID)
+			}
+		}
+		if stale {
+			// The run that brought the answers was cancelled before it
+			// began. The turn is given up; the agent, unless its turn ended
+			// while it waited, has to stop before it takes another.
+			giveUp = w.heldEnd == nil
+			after := w.state()
+			after.Suspended, after.HeldEvents, after.HeldAsks, after.HeldEnd = false, nil, nil, nil
+			after.Draining = giveUp || w.draining
+			w.next = &after
 		}
 		for _, c := range cmds {
 			switch c.Kind {
@@ -463,7 +509,7 @@ func (w *worker) sync() bool {
 				}
 				t.tx.DeleteCommand(c.ID)
 			case store.CommandPrompt, store.CommandResume:
-				if w.runID != "" || w.draining || start != nil {
+				if w.runID != "" || w.draining || giveUp || start != nil {
 					continue // waits for the turn in flight
 				}
 				run, err := t.tx.Run(c.RunID)
@@ -490,7 +536,7 @@ func (w *worker) sync() bool {
 					w.schemaRead = true
 				}
 				start = &Turn{RunID: run.ID, Messages: input.Messages, Input: input}
-				w.deadline = *run.DeadlineAt
+				deadline = *run.DeadlineAt
 				if c.Kind == store.CommandPrompt {
 					// A new turn starts from nothing.
 					w.next = &carry{}
@@ -511,6 +557,15 @@ func (w *worker) sync() bool {
 	})
 	if err != nil {
 		return !w.failed(err, "sync")
+	}
+	if stale {
+		w.suspended, w.heldEvents, w.heldAsks, w.heldEnd = false, nil, nil, nil
+	}
+	if giveUp {
+		w.abandonTurn()
+	}
+	if start != nil {
+		w.deadline = w.timerAt(deadline)
 	}
 	switch {
 	case start != nil && resume:
@@ -605,14 +660,38 @@ func (w *worker) handle(sig Signal) bool {
 	if sig.Seq > 0 {
 		w.seq, w.linkState = sig.Seq, sig.State
 	}
+	if w.runID == "" && w.suspended && w.draining {
+		// The turn outgrew what is kept of it and was given up: the rest of
+		// what it does is dropped, and it is over once the agent says so.
+		if sig.Ask != nil {
+			w.reply(sig.Ask.RequestID, Answer{Cancelled: true})
+		}
+		if sig.End != nil {
+			w.draining, w.drainAt = false, time.Time{}
+			return w.sync()
+		}
+		w.soon()
+		return true
+	}
+	if w.runID == "" && w.suspended && len(w.heldEvents)+len(sig.Events) > maxHeld {
+		// Dropping some of it would leave the resuming run with events that
+		// do not add up. The turn is given up whole instead, and the run
+		// that brings the answers is told why; it waits for the agent to
+		// stop, as any run after a turn that was given up.
+		w.e.log.Warn("agent turn given up: too much output while awaiting an interrupt", "session", w.id, "held", len(w.heldEvents))
+		w.heldAsks = nil
+		w.heldEnd = &TurnEnd{Err: &api.RunError{Code: RunErrorAgent, Message: "The agent produced more output while it waited for these answers than is kept; its turn was stopped."}}
+		w.abandonTurn()
+		if sig.End != nil {
+			w.draining, w.drainAt = false, time.Time{}
+		}
+		w.soon()
+		return true
+	}
 	if w.runID == "" && w.suspended {
 		// The turn waits for answers: what it does is kept for the run
 		// that brings them.
-		if room := maxHeld - len(w.heldEvents); room >= len(sig.Events) {
-			w.heldEvents = append(w.heldEvents, sig.Events...)
-		} else {
-			w.e.log.Warn("agent events dropped while awaiting an interrupt", "session", w.id, "events", len(sig.Events))
-		}
+		w.heldEvents = append(w.heldEvents, sig.Events...)
 		if sig.Usage != nil {
 			w.usage = sig.Usage
 		}

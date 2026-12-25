@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +23,9 @@ type sleeper struct {
 	mu      sync.Mutex
 	calls   []string
 	suspend func(n int) error // n counts from 1
-	asked   int
+	// suspendCtx, when set, is suspend with the context it was called with.
+	suspendCtx func(ctx context.Context, n int) error
+	asked      int
 }
 
 func (r *sleeper) note(call string) {
@@ -42,13 +45,16 @@ func (r *sleeper) Provision(ctx context.Context, s *store.Session) error {
 	return r.stubRuntime.Provision(ctx, s)
 }
 
-func (r *sleeper) Suspend(context.Context, string) error {
+func (r *sleeper) Suspend(ctx context.Context, _ string) error {
 	r.mu.Lock()
 	r.asked++
 	n := r.asked
 	r.mu.Unlock()
 	var err error
-	if r.suspend != nil {
+	switch {
+	case r.suspendCtx != nil:
+		err = r.suspendCtx(ctx, n)
+	case r.suspend != nil:
 		err = r.suspend(n)
 	}
 	if err != nil {
@@ -154,4 +160,114 @@ func TestHibernationIsTheProfilesToOffer(t *testing.T) {
 	_, err := h.submit(body("s", "r1", "go", nap))
 	wantCode(t, err, http.StatusUnprocessableEntity, api.CodeInvalidInput)
 	h.mustSubmit(body("s", "r1", "go", map[string]any{"onIdle": "close"}))
+}
+
+// TestCancelledWakeSleepsOn: a hibernated session whose waking run is
+// cancelled before it was let in goes back to sleep instead of taking a
+// sandbox it has no run for.
+func TestCancelledWakeSleepsOn(t *testing.T) {
+	h, rt := newSleeper(t, time.Hour, nil)
+	h.mustSubmit(body("s", "r1", "go", nap))
+	h.waitStatus("s", api.SessionStatusHibernated)
+	h.eventually("the suspension", func() bool { return rt.said() == "provision suspend" })
+
+	// Admission is busy: the wake waits in the queue.
+	entered, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = h.st.WithAdmission(h.ctx, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	defer free()
+	sub := h.mustSubmit(body("s", "r2", "again", nil, h.messages("s")...))
+	if sub.Session.Status != api.SessionStatusQueued {
+		t.Fatalf("a waking session is %s", sub.Session.Status)
+	}
+	s, r, err := h.e.Cancel(h.ctx, "s", "r2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status != api.RunStatusCancelled || s.Status != api.SessionStatusHibernated || s.ActiveRunID != "" {
+		t.Fatalf("after the cancel: run %s, session %s", r.Status, s.Status)
+	}
+	free()
+	time.Sleep(300 * time.Millisecond) // several admission rounds
+	if got := h.session("s").Status; got != api.SessionStatusHibernated {
+		t.Fatalf("the session is %s", got)
+	}
+	if got := rt.said(); got != "provision suspend" {
+		t.Fatalf("a sandbox was asked for with nothing to run: %s", got)
+	}
+	// It still wakes for a run that stays.
+	h.mustSubmit(body("s", "r3", "once more", nil, h.messages("s")...))
+	h.waitRun("s", "r3", api.RunStatusSucceeded)
+}
+
+// countingStore counts the calls for the admission lock.
+type countingStore struct {
+	store.Store
+	admissions atomic.Int32
+}
+
+func (c *countingStore) WithAdmission(ctx context.Context, fn func() error) error {
+	c.admissions.Add(1)
+	return c.Store.WithAdmission(ctx, fn)
+}
+
+// TestSlowSuspensionHoldsAdmissionOnlySoLong: a suspension the runtime does
+// not finish is given up after SuspendRetry, so that admission goes on, and
+// while it lasts the reaper does not pile further attempts up behind it.
+func TestSlowSuspensionHoldsAdmissionOnlySoLong(t *testing.T) {
+	const retry = 400 * time.Millisecond
+	st := &countingStore{Store: memory.New()}
+	rt := &sleeper{}
+	rt.play = func(turn engine.Turn) []engine.Signal {
+		return []engine.Signal{{Events: say("m-"+turn.RunID, "ok")}, {End: &engine.TurnEnd{}}}
+	}
+	entered, over := make(chan struct{}, 16), make(chan struct{})
+	rt.suspendCtx = func(ctx context.Context, n int) error {
+		if n > 1 {
+			return nil
+		}
+		entered <- struct{}{}
+		select { // a runtime that does not answer
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-over:
+			return errors.New("the test is over")
+		}
+	}
+	ps := profiles()
+	ps[0].Capabilities.Custom = map[string]any{"hibernation": true}
+	e := engine.New(st, ps, rt, engine.Config{
+		ReapInterval: 20 * time.Millisecond, PollInterval: time.Hour, FlushInterval: 2 * time.Millisecond, SuspendRetry: retry,
+	})
+	rt.attach = e.Attach
+	e.Start()
+	t.Cleanup(e.Stop)
+	t.Cleanup(func() { close(over) })
+	h := &harness{t: t, e: e, st: st, ctx: context.Background()}
+
+	h.mustSubmit(body("s", "r1", "go", nap))
+	<-entered
+	before := st.admissions.Load()
+	asked := time.Now()
+	// Another session arrives while the lock is held for the suspension.
+	h.mustSubmit(body("other", "r1", "go", nil))
+	h.waitRun("other", "r1", api.RunStatusSucceeded)
+	if waited := time.Since(asked); waited > retry+2*time.Second {
+		t.Fatalf("admission waited %s for a suspension that does not end", waited)
+	}
+	// One call is the admission loop's, woken by the new session. The reaper
+	// found the session due some twenty times meanwhile.
+	if n := st.admissions.Load() - before; n > 3 {
+		t.Fatalf("the admission lock was asked for %d times while one suspension held it", n)
+	}
+	// It is asked for again, and then goes through.
+	h.eventually("the suspension to go through", func() bool { return strings.HasSuffix(rt.said(), " suspend") })
 }

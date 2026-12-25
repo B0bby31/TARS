@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -71,6 +72,12 @@ func ParseRequest(body []byte) (*Request, error) {
 	if raw, ok := members["messages"]; !ok || isNull(raw) {
 		return nil, invalid("messages is required")
 	}
+	// AG-UI 1.0 lets these be left out, and none of them be null.
+	for _, name := range []string{"state", "tools", "context", "resume"} {
+		if raw, ok := members[name]; ok && isNull(raw) {
+			return nil, invalid("%s must not be null", name)
+		}
+	}
 
 	// Activity messages are never part of the conversation.
 	kept := make([]agui.Message, 0, len(in.Messages))
@@ -87,16 +94,31 @@ func ParseRequest(body []byte) (*Request, error) {
 			return nil, invalid("messages[%d].toolCallId is required for a tool message", i)
 		}
 		seen[m.ID] = true
+		content := bytes.TrimSpace(m.Content)
+		given := len(content) > 0 && !isNull(content)
 		if m.Role == "activity" {
+			switch {
+			case m.ActivityType == "":
+				return nil, invalid("messages[%d].activityType is required for an activity message", i)
+			case !given || content[0] != '{':
+				return nil, invalid("messages[%d].content must be an object for an activity message", i)
+			}
 			continue
 		}
-		if len(m.Content) > 0 && !isNull(m.Content) {
-			first := bytes.TrimSpace(m.Content)[0]
-			if first != '"' && !(first == '[' && m.Role == "user") {
-				return nil, invalid("messages[%d].content has the wrong type", i)
+		switch {
+		case !given:
+			// Only an assistant may have said nothing.
+			if m.Role != "assistant" {
+				return nil, invalid("messages[%d].content is required", i)
 			}
-		} else if m.Role == "user" || m.Role == "system" || m.Role == "developer" || m.Role == "tool" {
-			return nil, invalid("messages[%d].content is required", i)
+		case content[0] == '"':
+		case content[0] == '[' && (m.Role == "user" || m.Role == "tool"):
+			// What a person sends and what a tool returns may come in parts.
+			if err := checkParts(content); err != nil {
+				return nil, invalid("messages[%d].content%s", i, err)
+			}
+		default:
+			return nil, invalid("messages[%d].content has the wrong type", i)
 		}
 		kept = append(kept, m)
 	}
@@ -145,6 +167,27 @@ func ParseRequest(body []byte) (*Request, error) {
 	sum := sha256.Sum256(sorted)
 	req.Hash = hex.EncodeToString(sum[:])
 	return req, nil
+}
+
+// checkParts checks that an array content is made of ContentParts: objects
+// that say what type of part they are. The error continues the member's name.
+func checkParts(content []byte) error {
+	var parts []json.RawMessage
+	if err := json.Unmarshal(content, &parts); err != nil {
+		return errors.New(" has the wrong type")
+	}
+	for n, raw := range parts {
+		var part struct {
+			Type *string `json:"type"`
+		}
+		if raw = bytes.TrimSpace(raw); len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &part) != nil {
+			return fmt.Errorf("[%d] must be a content part object", n)
+		}
+		if part.Type == nil || *part.Type == "" {
+			return fmt.Errorf("[%d].type is required", n)
+		}
+	}
+	return nil
 }
 
 func isNull(raw json.RawMessage) bool { return string(bytes.TrimSpace(raw)) == "null" }

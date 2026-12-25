@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -94,6 +95,10 @@ func (e *Engine) ControlToken(ctx context.Context, sessionID string) (string, er
 		issued = false
 		if t.s == nil {
 			return NotFound("session", sessionID)
+		}
+		if t.s.Status == api.SessionStatusClosed || t.s.Status == api.SessionStatusError {
+			// Its token died with it and no other is minted.
+			return conflict(api.CodeSessionClosed, "Session %q is %s.", sessionID, t.s.Status)
 		}
 		if _, ok := maySpawn(t.s); !ok {
 			return nil
@@ -214,7 +219,13 @@ func (e *Engine) Spawn(ctx context.Context, c Caller, in SpawnRequest) (*Submiss
 	}
 	session := map[string]any{"profile": in.Profile}
 	if in.IdleTTLSeconds != nil {
-		session["lifecycle"] = map[string]any{"idleTtlSeconds": *in.IdleTTLSeconds}
+		ttl := *in.IdleTTLSeconds
+		// A parent agent asking for more than the child's profile allows
+		// gets what it allows; it has no way to read the limit first.
+		if profile, ok := e.profiles.Get(in.Profile); ok && ttl > profile.Limits.MaxIdleTTLSeconds {
+			ttl = profile.Limits.MaxIdleTTLSeconds
+		}
+		session["lifecycle"] = map[string]any{"idleTtlSeconds": ttl}
 	}
 	if in.WorkspaceID != "" {
 		workspace := map[string]any{"workspaceId": in.WorkspaceID}
@@ -306,23 +317,44 @@ func (e *Engine) tree(ctx context.Context, s *store.Session) (api.SessionTreeNod
 	return node, nil
 }
 
-// closeChildren closes the children of a session that has ended.
-func (e *Engine) closeChildren(sessionID string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), time.Minute)
-	defer cancel()
+// closeChildren closes the children of a session that has ended, and says
+// which of them it could not close.
+func (e *Engine) closeChildren(ctx context.Context, sessionID string) error {
 	children, err := e.Children(ctx, sessionID)
 	if err != nil {
-		e.log.Error("children not closed", "session", sessionID, "error", err)
-		return
+		return err
 	}
+	var failed error
 	for _, child := range children {
 		if child.Status == api.SessionStatusClosed {
 			continue
 		}
 		if _, err := e.Close(ctx, child.ID, true); err != nil {
-			e.log.Error("child not closed", "session", child.ID, "parent", sessionID, "error", err)
+			failed = errors.Join(failed, fmt.Errorf("close child %q: %w", child.ID, err))
 		}
 	}
+	return failed
+}
+
+// orphaned closes the children of a session that has ended, behind whoever
+// ended it. Stop waits for it, so it never runs on a store that has closed.
+func (e *Engine) orphaned(sessionID string) {
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		e.log.Warn("children not closed: the replica is stopping", "session", sessionID)
+		return
+	}
+	e.wg.Add(1)
+	e.mu.Unlock()
+	go func() {
+		defer e.wg.Done()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), time.Minute)
+		defer cancel()
+		if err := e.closeChildren(ctx, sessionID); err != nil {
+			e.log.Error("children not closed", "session", sessionID, "error", err)
+		}
+	}()
 }
 
 // ChildStatus is where a child and one of its runs stand.
@@ -371,29 +403,61 @@ type RunRef struct{ SessionID, RunID string }
 
 // WaitRuns blocks until every named run has ended, one of them stops for an
 // interrupt, or the wait is over. It returns where each stands; done says
-// whether the wait ended for a reason other than time.
+// whether the wait ended for a reason other than time. It ends with an error
+// when the caller's own session does.
 func (e *Engine) WaitRuns(ctx context.Context, c Caller, refs []RunRef, wait time.Duration) (out []ChildStatus, done bool, err error) {
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
-	// Sessions announce every change of status on the fleet feed.
-	wake, cancel := e.store.Subscribe(store.TopicFleet)
-	defer cancel()
+	// A run's end is an event of its session; nothing else in the fleet
+	// wakes this wait.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	wake := make(chan struct{}, 1)
+	watched := map[string]bool{}
+	for _, ref := range refs {
+		if watched[ref.SessionID] {
+			continue
+		}
+		watched[ref.SessionID] = true
+		events, cancel := e.store.Subscribe(store.TopicSessionEvents(ref.SessionID))
+		defer cancel()
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-events:
+					select {
+					case wake <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+	}
 	poll := time.NewTicker(e.cfg.PollInterval)
 	defer poll.Stop()
 	for {
+		parent, err := e.store.GetSession(ctx, c.SessionID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, false, err
+		}
+		if err != nil || parent.Status == api.SessionStatusClosed || parent.Status == api.SessionStatusError {
+			return nil, false, conflict(api.CodeSessionClosed, "The calling session has ended.")
+		}
 		out, done = out[:0], true
+		interrupted := false
 		for _, ref := range refs {
 			st, err := e.ChildStatus(ctx, c, ref.SessionID, ref.RunID)
 			if err != nil {
 				return nil, false, err
 			}
 			out = append(out, st)
-			if st.Run != nil && st.Run.Status == api.RunStatusInterrupted && len(st.Interrupts) > 0 {
-				return out, true, nil // someone has to answer before this goes on
-			}
+			// Someone has to answer before this one goes on.
+			interrupted = interrupted || (st.Run != nil && st.Run.Status == api.RunStatusInterrupted && len(st.Interrupts) > 0)
 			done = done && st.Settled()
 		}
-		if done {
+		if done || interrupted {
 			return out, true, nil
 		}
 		select {

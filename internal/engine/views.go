@@ -29,8 +29,11 @@ func ProfileViews(p api.Profile) []string {
 		}
 	}
 	// A profile built in this process has the list as it was written.
-	if typed, ok := p.Capabilities.Custom["liveViews"].([]string); ok {
-		out = append(out, typed...)
+	typed, _ := p.Capabilities.Custom["liveViews"].([]string)
+	for _, kind := range typed {
+		if !slices.Contains(out, kind) {
+			out = append(out, kind)
+		}
 	}
 	return out
 }
@@ -160,7 +163,17 @@ func (e *Engine) ViewOf(ctx context.Context, sessionID, viewID string) (*store.S
 	return nil, nil, NotFound("view", viewID)
 }
 
-// LiveViewOf is a view as the API shows it.
+// terminalCols and terminalRows are the size of the terminal Hands shows,
+// which is fixed (internal/hands: NewTerminal).
+const terminalCols, terminalRows = 120, 40
+
+// LiveViewOf is a view as the API shows it. Its metadata is what is known
+// of it here: a terminal's size, which is fixed. A desktop's is set in its
+// sandbox and not reported, so it is left out.
 func LiveViewOf(v *store.View) api.LiveView {
-	return api.LiveView{ViewID: v.ID, SessionID: v.SessionID, Kind: v.Kind, Interactive: false, Status: v.Status, Metadata: v.Metadata}
+	metadata := v.Metadata
+	if metadata == nil && v.Kind == ViewTerminal {
+		metadata = map[string]any{"cols": terminalCols, "rows": terminalRows}
+	}
+	return api.LiveView{ViewID: v.ID, SessionID: v.SessionID, Kind: v.Kind, Interactive: false, Status: v.Status, Metadata: metadata}
 }
