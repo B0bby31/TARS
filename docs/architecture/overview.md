@@ -32,8 +32,8 @@ flowchart LR
 
 | Component | Namespace | Role | Today |
 | --- | --- | --- | --- |
-| [`tars-orchestrator`](./components/orchestrator.md) | `agent-orchestrator` | Stateless control plane. Serves the API and `/mcp`, drives harnesses over ACP, translates to AG-UI. | Built; not yet run on a cluster. |
-| [Session sandbox](./components/session-sandbox.md) | `agent-sandboxes` | One per session: `brain` and `hands` containers sharing a workspace. | Built; not yet run on a cluster. |
+| [`tars-orchestrator`](./components/orchestrator.md) | `agent-orchestrator` | Stateless control plane. Serves the API and `/mcp`, drives harnesses over ACP, translates to AG-UI. | Built; run once on a cluster, from the chart. |
+| [Session sandbox](./components/session-sandbox.md) | `agent-sandboxes` | One per session: `brain` and `hands` containers sharing a workspace. | Built; run once on a cluster, without Kata. |
 | [`tars-stream-proxy`](./components/stream-proxy.md) | `agent-orchestrator` | Verifies viewer tokens, forwards view-only streams. | New. |
 | PostgreSQL (CloudNativePG) | `agent-orchestrator` | The only durable store; coordinates replicas. | Exists; new schema. |
 | `agent-sandbox` controller, `sandbox-router` | `agent-sandbox-system` | Third-party. Manages sandboxes; the router carries live views. | Exists. |

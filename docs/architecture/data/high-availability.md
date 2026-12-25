@@ -25,9 +25,13 @@ The orchestrator runs two or more replicas with no sticky sessions. All state th
 The relay keeps the harness alive across orchestrator restarts and makes delivery lossless.
 
 - It buffers unacknowledged harness output and replays it after reconnecting.
+- **It never waits on the harness to read the orchestrator.** Input for the harness is queued, so acknowledgements and pings are taken while the harness is slow or not up yet.
 - **A full buffer means backpressure, never drop:** it stops reading the harness.
 - **Acknowledge after commit.** The orchestrator stores the last applied relay `seq` in the transaction that writes the events, so a replayed frame is recognised and skipped.
-- **Orchestrator → Brain is idempotent.** The handshake and each prompt use fixed JSON-RPC ids (`tars-prompt:<runId>`), and the relay drops a request or an answer whose id it has already forwarded. A new worker repeats what the last one may not have sent.
+- **Orchestrator → Brain is idempotent.** `initialize` and each prompt use fixed JSON-RPC ids (`tars-prompt:<runId>`), and the relay drops a request or an answer whose id it has already forwarded; it remembers the newest 4096. A new worker repeats what the last one may not have sent, and decides again what the last one decided: a turn with one abandoned question is cancelled, not answered in part.
+- **A session request is never repeated.** `session/new` and `session/load` get a new id each time. A replica that takes over a harness another replica was still setting up opens an ACP session of its own.
+- **A resumed link reads nothing until its worker has recovered** and started the stored turn again, so what the relay replays finds its turn.
+- **The harness's last words are kept.** When the harness exits, the relay stays, reconnecting if it must, until an orchestrator has taken it in and stored its output, or 5 s have passed.
 - **The close code says what next.** `1012`: attach again. `1000` or `1011`: the session is over; stop the harness. Anything else is a lost connection: retry with backoff for 10 minutes, then give up.
 - **A lost link has a grace period.** The session row records when its link dropped. If no relay attaches within `TARS_RELAY_GRACE_SECONDS` (60), the reaper fails the session with `AGENT_LOST`.
 
@@ -39,9 +43,10 @@ One replica, chosen by a Kubernetes `Lease`, runs lifecycle reaping, reconciliat
 
 ## Rolling upgrades
 
-- On `SIGTERM` a replica stops accepting relays, then each worker stores its state and closes its relay with `1012` so it attaches elsewhere, then the API stops. Clients reconnect.
+- On `SIGTERM` a replica reports not ready and serves on for `TARS_SHUTDOWN_DELAY_SECONDS`. Then it stops accepting relays, each worker stores its state and closes its relay with `1012` so it attaches elsewhere, the API finishes its requests and ends its streams, and the store is closed last. Clients reconnect.
 - The release keeps `unavailable: 0`, so a replica is always there to take the relays.
 - Migrations are additive within a release.
+- The admission lock's key depends on the schema. Replicas from before that change use another key, so while both run the concurrency cap can be exceeded.
 - The relay envelope is versioned separately, since sandboxes started under one orchestrator release keep running under the next.
 
 ## Failures

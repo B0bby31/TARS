@@ -41,8 +41,8 @@ A notification means "look again" and nothing more.
 - It carries only `(sessionId, seq)`; payloads are capped near 8 KB.
 - **It is sent outside the write transaction.** A transaction that issues `NOTIFY` takes a database-wide lock at commit, which would serialise every event commit. Instead a replica hands the hint to one notifier connection after its batch commits; that connection coalesces and sends.
 - A replica wakes its own client streams directly after commit, without the round trip.
-- Notifications are lost while a listener is disconnected, so listeners re-query on reconnect and poll slowly as a backstop.
-- Each replica holds one dedicated `LISTEN` connection; it cannot go through a transaction-mode pooler.
+- Notifications are lost while a listener is disconnected, so listeners re-query on reconnect and poll slowly as a backstop. A listener reconnects with a backoff from 1 s to 30 s.
+- Each replica holds two dedicated connections, one for `LISTEN` and one for the admission lock; neither can go through a transaction-mode pooler.
 
 A broker could replace this later without touching the log.
 

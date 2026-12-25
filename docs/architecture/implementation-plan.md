@@ -141,7 +141,7 @@ Sizes are relative. Phases 5 to 7 are independent of each other, as are 9 to 12.
 
 If pod identity fails, fall back to a cold start with a per-session Secret.
 
-**Status:** built and tested without a cluster; `workspaces` is on when a workspaces file is configured. None of "done when" or "verify first" has been run: see [open question 6](./open-questions.md#6-the-kubernetes-runtime-has-not-run-on-a-cluster). The manifests are in `deploy/`.
+**Status:** built and tested without a cluster; `workspaces` is on when a workspaces file is configured. A chart install has run one `agy` session under runc; "done when" and "verify first" are still open: see [open question 6](./open-questions.md#6-what-has-not-run-on-a-cluster). The manifests are in `deploy/`.
 
 ## Phase 5: Interrupts
 
@@ -188,7 +188,7 @@ Remove the task handlers, engine, store, migrations and `fake-agy`. Rename confi
 
 **Build:** object storage, artifact endpoints, [presigned uploads from Hands](./components/hands.md#artifacts), presigned downloads, `artifact.created`.
 
-**Status:** done as Go tests: Hands' publisher against the orchestrator and an S3-compatible store (SeaweedFS locally, a stand-in in CI), with the signing checked against AWS's documented example. Not run on a cluster, with a real harness calling the tool, or against Amazon S3. See [open questions](./open-questions.md#6-the-kubernetes-runtime-has-not-run-on-a-cluster).
+**Status:** done as Go tests: Hands' publisher against the orchestrator and an S3-compatible store (SeaweedFS locally, a stand-in in CI), with the signing checked against AWS's documented example. Not run on a cluster, with a real harness calling the tool, or against Amazon S3. See [open questions](./open-questions.md#6-what-has-not-run-on-a-cluster).
 
 ## Phase 10: Live views
 
@@ -212,7 +212,7 @@ The harness-state volume is mounted on the session subdirectory only, so credent
 
 **Build:** the image for whichever of `agy` and Claude phase 3 did not target, passing [harness verification](./open-questions.md#1-harness-verification). Multiple repositories.
 
-**Status:** the `agy` image is built; harness verification is **not passed**, because every remaining check needs a login and none was used. Done: `build/agy-brain.Dockerfile` is a session Brain (`agy` 1.6.1 behind the relay), `seed-home` and `pkg/contract` are cut down to what a session needs, and `deploy/agy/` has its pool and profile ([ADR 0017](./decisions/0017-agy-session-harness.md)). Run in the image with a read-only root, no capabilities and no network: `seed-home`, then `agy acp` on the seeded settings, which answers `initialize` and refuses `session/new` with "Authentication required"; TARS's ACP link gets the same from the binary. Multiple repositories needed no new code: a session works in one repository out of many, each with its own token Secret, which is now tested.
+**Status:** the `agy` image is built; harness verification is **not passed**: one turn ran on a cluster from a seeded login, and the remaining checks have not been made. Done: `build/agy-brain.Dockerfile` is a session Brain (`agy`, pinned to 1.6.4, behind the relay), `seed-home` and `pkg/contract` are cut down to what a session needs, and `deploy/agy/` has its pool and profile ([ADR 0017](./decisions/0017-agy-session-harness.md)). Run in the image (1.6.1) with a read-only root, no capabilities and no network: `seed-home`, then `agy acp` on the seeded settings, which answers `initialize` and refuses `session/new` with "Authentication required"; TARS's ACP link gets the same from the binary. Multiple repositories needed no new code: a session works in one repository out of many, each with its own token Secret, which is now tested.
 
 ## What is reused
 

@@ -2,7 +2,7 @@
 
 The control plane: a stateless Go service with two or more replicas. It serves the public API, owns every session's state machine, and is the only component that speaks both AG-UI and ACP.
 
-**Today:** `cmd/tars-orchestrator` serves the session API and `/mcp` as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. Agents are fake harnesses inside the process by default. `TARS_HARNESS_COMMAND` runs each session as a `tars-brain-runner relay` and that harness as local processes, with no isolation. `TARS_RUNTIME=kubernetes` runs each session in a [session sandbox](./session-sandbox.md) (`internal/runtime/kube`); the manifests in `deploy/` do that and **have not been run on a cluster**. Relays attach through `TARS_INTERNAL_ADDR`, which also serves `/healthz` and `/readyz`.
+**Today:** `cmd/tars-orchestrator` serves the session API and `/mcp` as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. Agents are fake harnesses inside the process by default. `TARS_HARNESS_COMMAND` runs each session as a `tars-brain-runner relay` and that harness as local processes, with no isolation. `TARS_RUNTIME=kubernetes` runs each session in a [session sandbox](./session-sandbox.md) (`internal/runtime/kube`); the manifests in `deploy/` do that and **have not been run on a cluster**. Relays attach through `TARS_INTERNAL_ADDR`, which also serves `/healthz` and `/readyz`: a replica is ready while it is not shutting down, its profiles and warm pools are listed and its store answers.
 
 ## Structure
 
@@ -67,7 +67,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 | Transition | Cause |
 | --- | --- |
 | → `queued` | `POST /v1/sessions` with a new `threadId`. |
-| `queued` → `starting` | Admission: a replica counts the sessions holding a sandbox and claims the oldest queued one, under one advisory lock so the cap holds across replicas, and creates a `SandboxClaim`. |
+| `queued` → `starting` | Admission: a replica counts the sessions holding a sandbox and claims the oldest queued one, under one advisory lock, held on a connection outside the pool, so the cap holds across replicas, and creates a `SandboxClaim`. |
 | `starting` → `running` | The claimed sandbox's relay is attached; workspace prepared; ACP handshake; first prompt sent. |
 | `running` → `idle` / `closed` | The prompt turn ends. With `idleTtlSeconds: 0` the session closes. |
 | `running` → `awaiting_interrupt` | A permission request arrives. |
@@ -85,7 +85,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 
 ## Logs
 
-`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API: `brain`, then `hands`, each line prefixed with its container. Following (`follow=true` or `Accept: text/event-stream`) streams the Brain's lines as SSE `log` events. No route into the sandbox is needed.
+`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API: `brain`, then `hands`, each line prefixed with its container. With `tail` it is the pod's last lines, whichever container wrote them, in the order written. Following (`follow=true` or `Accept: text/event-stream`) streams every container's lines as SSE `log` events. No route into the sandbox is needed.
 
 - Logs exist only while the pod does: nothing after close, hibernation or eviction. The event log is the durable record.
 - Anything a container writes to stdout or stderr is visible to every API client. The runner and Hands must never log credentials. A redaction filter for the harness's stderr in the runner is **not built yet**.

@@ -9,11 +9,11 @@ What the design does not settle, and which [phase](./implementation-plan.md) eac
 | 3 | [Sandbox egress](#3-sandbox-egress) | Hardening |
 | 4 | [User identity](#4-user-identity) | Multi-tenant use |
 | 5 | [Specification gaps](#5-specification-gaps) | Nothing |
-| 6 | [The Kubernetes runtime has not run on a cluster](#6-the-kubernetes-runtime-has-not-run-on-a-cluster) | Phase 4's done-when |
+| 6 | [What has not run on a cluster](#6-what-has-not-run-on-a-cluster) | Phase 4's done-when |
 
 ## 1. Harness verification
 
-TARS supports two harnesses for now: `agy` and Claude. The table was checked on 2026-12-21 against their documentation and source. Claude is the first harness ([ADR 0011](./decisions/0011-claude-first-harness.md)) and has been [run locally](#run-locally); `agy` has been started, never with a login.
+TARS supports two harnesses for now: `agy` and Claude. The table was checked on 2026-12-21 against their documentation and source. Claude is the first harness ([ADR 0011](./decisions/0011-claude-first-harness.md)) and has been [run locally](#run-locally); `agy` has run one turn [on a cluster](#on-a-cluster), from a seeded login.
 
 | Check | `agy` 1.5.30 | Claude (`claude-agent-acp` 0.118.1) |
 | --- | --- | --- |
@@ -49,9 +49,17 @@ In the image (`build/session-brain.Dockerfile`, linux/arm64, Docker): with a rea
 - `seed-home` builds the home, and `agy --settings <seeded file> acp --disable-telemetry` accepts those settings and answers `initialize`. Without the seeded file it exits.
 - It advertises `loadSession`, HTTP MCP servers, and `_meta.antigravity.systemPrompt.append`; it offers Google OAuth, a Gemini API key and Agent Platform as ways to log in.
 - `session/new`, sent under the string id TARS uses, is answered `-32000 Authentication required`. TARS's ACP link reports exactly that as the reason a session cannot start.
-- Not known: whether a seeded OAuth login is enough or `authenticate` must be called (TARS never calls it), whether `--settings` and the deny rules hold under ACP, and what `_meta` of `session/new` accepts.
+- Not known: whether `--settings` and the deny rules hold under ACP, and what `_meta` of `session/new` accepts.
 
-Still to do, hands-on, per harness: a model turn in the image; confirm the model sees no write or execute tool with the profile's `sessionMeta`; plant the symlink; plant hostile project configuration; confirm `session/load` replay; HTTP MCP servers with headers; thought chunks and plans from a real harness; a permission request.
+### On a cluster
+
+On 2026-12-24 a session on the chart's `agy` pool, its home seeded from an OAuth bundle, ran a turn end to end ([6](#6-what-has-not-run-on-a-cluster)). Seeded login files suffice: no ACP `authenticate` call was needed.
+
+- The image is now pinned to `agy` 1.6.4, which has not run with a login.
+- Whether `agy` confines reads against symlinks, and whether it honours configuration in the workspace, are still unverified.
+- The Claude harness has not run on a cluster with a real credential.
+
+Still to do, hands-on, per harness: a model turn in the image (Claude, and `agy` 1.6.4); confirm the model sees no write or execute tool with the profile's `sessionMeta`; plant the symlink; plant hostile project configuration; confirm `session/load` replay; HTTP MCP servers with headers; thought chunks and plans from a real harness; a permission request.
 
 ## 2. Workspace changes are not in the API
 
@@ -86,22 +94,25 @@ None blocks a phase. TARS's behaviour is stated for each.
 - **Unknown routes and methods.** The error table has no `405`. TARS answers `404 NOT_FOUND`.
 - **`sessions: false`.** The flag exists, but no session endpoint documents `501`. TARS always reports `true`.
 
-## 6. The Kubernetes runtime has not run on a cluster
+## 6. What has not run on a cluster
 
 Phase 4 was built without a cluster. Tested: the runtime against fake Kubernetes clients, with a real relay and harness process attaching warm, being claimed, preparing a workspace and being released; Hands' clone against a local repository; the manifests against the runtime's constants; both kustomizations render.
 
-Not done, and all of it is in phase 4's "done when" and "verify first":
+On 2026-12-24 the chart (0.1.0, images tagged `pr-21`) was installed on a cluster with agent-sandbox v1.0.14 and Cilium, under runc. A session on the `agy` pool ran a turn end to end, once the sandbox templates' network policy was set ([ADR 0018](./decisions/0018-sandbox-network-policy-management.md)); until then sessions hung.
 
-- Nothing was applied to kind or to a Kata cluster. Two containers sharing a volume and `localhost` under Kata, projected tokens with audiences under Pod Security `restricted`, and the pod name in a token review are assumed from documentation.
+Not done, and most of it is in phase 4's "done when" and "verify first":
+
+- That run did not cover Kata, the chart's Cilium policies (`networkPolicies.enabled` was off), live views, artifacts, hibernation, the Claude harness with a real credential, or pushing a branch from a session.
+- `deploy/` has been applied nowhere, kind included. Two containers sharing a volume and `localhost` under Kata, and projected tokens with audiences under Pod Security `restricted`, are assumed from documentation.
+- Pod identity as it is checked since that run (the pod's UID in the token review, the `Sandbox` as the pod's controlling owner) has run against fake clients only.
 - `agent-sandbox` behaviour is assumed from its API types: that a claim's `status.sandbox.name` names the bound `Sandbox`, that the pod is owned by that `Sandbox`, and that a warm pod keeps running when claimed.
 - The kind end-to-end run, the container-separation and symlink security tests, and conformance against a cluster.
-- The Cilium policies in `deploy/networkpolicies/`. `ingress: [{}]` as a deny-all is from Cilium's documentation.
+- The Cilium policies, in `deploy/networkpolicies/` and in the chart. `ingress: [{}]` as a deny-all is from Cilium's documentation.
 - Clone time for a real repository.
-- CI builds `agy-brain`, which is now the `agy` session image, and no `session-brain`: workflow files could not be changed in this work.
 - Since cutover the kind environment (`hack/e2e/`, `deploy/e2e/app/`) and its smoke test are rewritten for sessions and have not been run.
 - Two replicas (phase 7): the rolling update, relays re-attaching through the Service, the `Lease` against a real API server, and the chart values for `strategy`, `terminationGracePeriodSeconds` and `POD_NAME`. A real harness has not been sent string JSON-RPC ids.
 - Artifacts (phase 9): the upload from a sandbox through the network policy, the optional `tars-artifact-store` Secret in the release, and any store other than SeaweedFS. Objects are never deleted by TARS: pruning a session removes its rows, and the bucket needs a lifecycle rule. An upload that is begun and never confirmed stays pending and counts towards the session's 200.
-- Live views (phase 10): the sandbox router between proxy and sandbox (its header contract and WebSocket support are from its README at v1.0.14, and it must be allowed to reach sandboxes on `8001`), the per-sandbox DNS name, `Xvnc` under Kata, the ingress controller's namespace in the proxy's policy, and a browser client. CI builds neither `tars-stream-proxy` nor `hands-desktop`.
+- Live views (phase 10): the sandbox router between proxy and sandbox (its header contract and WebSocket support are from its README at v1.0.14, and it must be allowed to reach sandboxes on `8001`), the per-sandbox DNS name, `Xvnc` under Kata, the ingress controller's namespace in the proxy's policy, and a browser client.
 - Hibernation (phase 11): that `operatingMode` may be patched on a claimed `Sandbox` and that the controller starts a new pod on the same volume claims; warm pools of templates with volume claim templates; `fsGroup` on those volumes; the mount on `~/.claude/projects` (a new filesystem's `lost+found` sits beside the sessions); and `session/load` with a real harness, whose replay has not been seen. If a replica dies between marking a session hibernated and suspending it, the pod stays for up to 30 s more.
 - The `lead` sandbox (phase 6): a Brain-only pod reaching `/mcp` on the API's port, and a real harness accepting an HTTP MCP server with an `Authorization` header from `session/new`.
 

@@ -26,12 +26,13 @@ sequenceDiagram
 - The orchestrator mints signed viewer tokens (five minutes by default) scoped to one view and sandbox. `streamUrl` is `TARS_STREAM_URL` + `/v1/views/{viewId}` and never points at the orchestrator.
 - The proxy holds only public keys. It checks the token before it connects anywhere, answers `live-view-v1` alone, and sends neither the token nor the client's headers upstream. Non-browser clients may use `Authorization: Bearer`.
 - Tokens are never written to events or returned by a `GET`.
+- The proxy pings each viewer every 30 s and drops one that has answered nothing for 75 s, which frees its place.
 
 ## View-only enforcement
 
 | Kind | Enforcement |
 | --- | --- |
-| `vnc` | Drop client RFB `KeyEvent`, `PointerEvent`, `ClientCutText`, `SetDesktopSize` and QEMU key events; pass the handshake, pixel format, encodings and update requests. Close on anything that cannot be measured. |
+| `vnc` | Drop client RFB `KeyEvent`, `PointerEvent`, `ClientCutText`, `SetDesktopSize` and QEMU key events; pass the handshake, pixel format, encodings and update requests. Set the shared flag of `ClientInit`, so one viewer never displaces the others. Close on anything that cannot be measured. |
 | `terminal_pty` | Forward nothing from the client. |
 
 The sandbox is not trusted to enforce this, so Hands does not try. See [ADR 0015](../decisions/0015-live-views.md).
@@ -43,7 +44,7 @@ The sandbox is not trusted to enforce this, so Hands does not try. See [ADR 0015
 
 | Variable | Purpose |
 | --- | --- |
-| `TARS_VIEWER_PUBLIC_KEYS_FILE` | PEM file of the Ed25519 public keys tokens are checked with. Required. |
+| `TARS_VIEWER_PUBLIC_KEYS_FILE` | PEM file of the Ed25519 public keys tokens are checked with. Required. Read again every 30 s, so a key is replaced without a restart; a file that does not parse changes nothing. |
 | `TARS_SANDBOX_ROUTER_URL` | The sandbox router, told the sandbox in `X-Sandbox-*` headers. Unset, the sandbox's own DNS name is dialled. |
 | `TARS_SANDBOX_NAMESPACE`, `TARS_VIEW_PORT` | Where sandboxes are (`agent-sandboxes`) and the port Hands serves views on (`8001`). |
 | `TARS_LISTEN_ADDR`, `TARS_MAX_VIEWERS` | `:8082`; connections served at once (unbounded). |

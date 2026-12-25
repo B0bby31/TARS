@@ -8,9 +8,10 @@ Claude takes its tool restrictions and policy in `_meta` of `session/new` ([ADR 
 
 - **An init container of the Brain image runs `tars-brain-runner seed-home`.** It alone mounts the OAuth bundle. It writes the login, the settings, the policy and the skills into the home the `brain` container then starts with.
 - **What a profile configures comes from a ConfigMap** mounted at `/profile-cfg`: `capabilities.json`, `POLICY.md`, `skills.json`, each optional. `pkg/contract` is those three and nothing else. Capabilities only tighten the image's settings.
-- **MCP servers and policy in the OAuth bundle are discarded.** Servers come in `session/new` only.
+- **MCP servers, policy, rules and skills in the OAuth bundle are discarded.** Servers come in `session/new` only. The bundle is extracted beneath the home, as `0600` files in `0700` directories whatever it says, and one with a link that leads outside is refused.
 - **The harness is started as `agy --settings <seeded file> acp`.** Without a seeded home that file is missing and `agy` exits.
-- **`seed-home` refuses an `agy` older than 1.5.30**, so such an image never gets a login.
+- **`seed-home` refuses an `agy` older than 1.5.30**, a pre-release of 1.5.30 included, so such an image never gets a login.
+- **The image pins `agy`**, now 1.6.4, by archive URL and SHA-512 per architecture. The vendor's manifest is not read at build time.
 - **The image's settings** allow reading and the session's MCP servers (`hands`, `tars`, `tars-result`) without asking, deny commands and writes, and keep the harness inside the workspace. Anything else asks, which becomes an interrupt.
 
 ## Consequences
