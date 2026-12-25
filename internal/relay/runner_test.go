@@ -3,11 +3,14 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,7 +87,7 @@ func start(t *testing.T, o *orchestrator, script string, tune func(*Runner)) cha
 	t.Helper()
 	r := &Runner{
 		URL: o.url(), Token: func() (string, error) { return "secret", nil },
-		Harness: []string{"sh", "-c", script}, Dir: t.TempDir(), Reconnect: 5 * time.Second,
+		Harness: []string{"sh", "-c", script}, Dir: t.TempDir(), Reconnect: 5 * time.Second, Linger: time.Second,
 	}
 	if tune != nil {
 		tune(r)
@@ -299,4 +302,178 @@ func TestRelayEndings(t *testing.T) {
 			t.Fatal("the relay kept trying")
 		}
 	})
+}
+
+// TestLastWordsAfterReconnect: the harness says something and exits while
+// no orchestrator is connected. The next one takes its time to say where to
+// resume. The relay waits for that, sends what the harness said and leaves
+// only once it is stored.
+func TestLastWordsAfterReconnect(t *testing.T) {
+	o := newOrchestrator(t)
+	done := start(t, o, `IFS= read -r line; sleep 0.3; printf '%s\n' '{"last":"words"}'`, nil)
+	ws, _ := o.accept()
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	send(t, ws, Frame{Start: &Start{}})
+	send(t, ws, Frame{Payload: msg("", "go")})
+	time.Sleep(100 * time.Millisecond)
+	_ = ws.UnderlyingConn().Close()
+
+	ws, hello := o.accept()
+	if !hello.Started {
+		t.Fatalf("the relay came back as %+v", hello)
+	}
+	// The harness is long gone; the orchestrator is still finding the session.
+	time.Sleep(2 * time.Second)
+	select {
+	case err := <-done:
+		t.Fatalf("the relay left before it was taken in: %v", err)
+	default:
+	}
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	if f := read(t, ws); f.Seq != 1 || !strings.Contains(string(f.Payload), "words") {
+		t.Fatalf("the harness's last words came as %+v", f)
+	}
+	send(t, ws, Frame{Ack: seqPtr(1)})
+	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, _, err := ws.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+		t.Fatalf("the relay left with %v, want a going-away close", err)
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "the harness ended") {
+		t.Fatalf("Run returned %v", err)
+	}
+	done <- nil
+}
+
+// TestLastWordsSurviveALostConnection: the connection on which the relay
+// was sending the harness's last words dies before they are stored. It
+// comes back with them.
+func TestLastWordsSurviveALostConnection(t *testing.T) {
+	o := newOrchestrator(t)
+	start(t, o, `printf '%s\n' '{"last":"words"}'`, func(r *Runner) { r.Linger = 5 * time.Second })
+	ws, _ := o.accept()
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	send(t, ws, Frame{Start: &Start{}})
+	if f := read(t, ws); f.Seq != 1 {
+		t.Fatalf("last words: %+v", f)
+	}
+	_ = ws.UnderlyingConn().Close() // received, never stored
+
+	ws, hello := o.accept()
+	if !hello.Started || *hello.LastAckedSeq != 0 {
+		t.Fatalf("the relay came back as %+v", hello)
+	}
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	if f := read(t, ws); f.Seq != 1 || !strings.Contains(string(f.Payload), "words") {
+		t.Fatalf("the harness's last words came again as %+v", f)
+	}
+	send(t, ws, Frame{Ack: seqPtr(1)})
+	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, _, err := ws.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+		t.Fatalf("the relay left with %v, want a going-away close", err)
+	}
+}
+
+// TestHarnessThatDoesNotReadItsInput: the harness is busy writing and does
+// not read what it is sent, more of it than a pipe holds. The relay must go
+// on reading the orchestrator all the same: the acknowledgements that keep
+// its buffer from filling up, and the harness from stopping, come the same
+// way.
+func TestHarnessThatDoesNotReadItsInput(t *testing.T) {
+	o := newOrchestrator(t)
+	line := `{"x":"` + strings.Repeat("y", 90) + `"}`
+	// Never reads its input; writes without end.
+	start(t, o, `while :; do printf '%s\n' '`+line+`'; done`, func(r *Runner) { r.BufferBytes = 256 << 10 })
+	ws, _ := o.accept()
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	send(t, ws, Frame{Start: &Start{}})
+	// More than a pipe to the harness holds, and less than the relay may
+	// keep for it.
+	note := json.RawMessage(`{"jsonrpc":"2.0","method":"session/cancel","params":{"pad":"` + strings.Repeat("z", 4000) + `"}}`)
+	for i := 0; i < 40; i++ {
+		send(t, ws, Frame{Payload: note})
+	}
+	// Several times what the buffer holds arrives, which it only can if the
+	// acknowledgements are taken.
+	for got := int64(0); got < 10000; {
+		f := read(t, ws)
+		if f.Seq != got+1 {
+			t.Fatalf("frame %d followed %d", f.Seq, got)
+		}
+		got = f.Seq
+		send(t, ws, Frame{Ack: seqPtr(got)})
+	}
+}
+
+// TestHarnessChildrenEndWithIt: what the harness started does not outlive
+// it, and does not keep the relay waiting for the end of its output.
+func TestHarnessChildrenEndWithIt(t *testing.T) {
+	o := newOrchestrator(t)
+	// A child that holds the harness's output open, and its pid.
+	done := start(t, o, `sleep 300 & printf '{"pid":%d}\n' $!; exec cat`, nil)
+	ws, _ := o.accept()
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	send(t, ws, Frame{Start: &Start{}})
+	var child struct {
+		PID int `json:"pid"`
+	}
+	if err := json.Unmarshal(read(t, ws).Payload, &child); err != nil || child.PID == 0 {
+		t.Fatalf("the harness did not name its child: %v", err)
+	}
+	send(t, ws, Frame{Ack: seqPtr(1)})
+	time.Sleep(50 * time.Millisecond)
+	_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(CloseEnded, "over"), time.Now().Add(time.Second))
+	select {
+	case err := <-done:
+		done <- err
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relay kept going")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !errors.Is(syscall.Kill(child.PID, 0), syscall.ESRCH) {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(child.PID, syscall.SIGKILL)
+			t.Fatalf("the harness's child %d outlived it", child.PID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestResultSocketIsThereFirst: a harness finds the result socket from its
+// first instruction on.
+func TestResultSocketIsThereFirst(t *testing.T) {
+	o := newOrchestrator(t)
+	socket := filepath.Join(t.TempDir(), "r.sock")
+	start(t, o, `if [ -S '`+socket+`' ]; then printf '%s\n' '{"socket":true}'; else printf '%s\n' '{"socket":false}'; fi; exec cat`,
+		func(r *Runner) { r.ResultSocket = socket })
+	ws, _ := o.accept()
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	send(t, ws, Frame{Start: &Start{}})
+	if f := read(t, ws); !strings.Contains(string(f.Payload), "true") {
+		t.Fatalf("the harness started before its result socket was there: %s", f.Payload)
+	}
+}
+
+// TestSeenIsBounded: the relay remembers the newest requests and answers it
+// passed on, not all of them for ever.
+func TestSeenIsBounded(t *testing.T) {
+	s := &run{r: &Runner{}, seen: map[string]struct{}{}}
+	s.cond = sync.NewCond(&s.mu)
+	for i := 0; i < maxSeen+100; i++ {
+		if err := s.toHarness(msg(fmt.Sprintf(`"p%d"`, i), "session/prompt")); err != nil {
+			t.Fatal(err)
+		}
+		s.input, s.inputBytes = nil, 0 // taken by the harness
+	}
+	if len(s.seen) != maxSeen || len(s.seenRing) != maxSeen {
+		t.Fatalf("the relay remembers %d ids, want %d", len(s.seen), maxSeen)
+	}
+	// The newest are still told apart from new ones.
+	_ = s.toHarness(msg(fmt.Sprintf(`"p%d"`, maxSeen+99), "session/prompt"))
+	if len(s.input) != 0 {
+		t.Fatal("a request the relay had just passed on was passed on again")
+	}
+	_ = s.toHarness(msg(`"new"`, "session/prompt"))
+	if len(s.input) != 1 {
+		t.Fatal("a new request was not passed on")
+	}
 }

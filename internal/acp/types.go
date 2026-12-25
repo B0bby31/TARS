@@ -44,11 +44,12 @@ const (
 	ToolFailed     = "failed"
 )
 
-// Implementation names a client or an agent.
+// Implementation names a client or an agent. ACP requires the version, so
+// it is written even when it is empty.
 type Implementation struct {
 	Name    string `json:"name"`
 	Title   string `json:"title,omitempty"`
-	Version string `json:"version,omitempty"`
+	Version string `json:"version"`
 }
 
 // FSCapabilities are the file operations a client offers an agent.
@@ -99,7 +100,7 @@ type NameValue struct {
 }
 
 // MCPServer is an MCP server an agent is told to connect to. Type is "http"
-// or "sse"; empty means a stdio server started from Command.
+// or "sse"; empty or "stdio" means a stdio server started from Command.
 type MCPServer struct {
 	Type    string      `json:"type,omitempty"`
 	Name    string      `json:"name"`
@@ -119,7 +120,8 @@ func (s MCPServer) MarshalJSON() ([]byte, error) {
 		}
 		return v
 	}
-	if s.Type == "" {
+	if s.Stdio() {
+		// ACP's stdio shape has no type member.
 		args := s.Args
 		if args == nil {
 			args = []string{}
@@ -138,6 +140,10 @@ func (s MCPServer) MarshalJSON() ([]byte, error) {
 		Headers []NameValue `json:"headers"`
 	}{s.Type, s.Name, s.URL, nv(s.Headers)})
 }
+
+// Stdio says whether the server is started as a process, which every agent
+// supports, rather than reached over HTTP.
+func (s MCPServer) Stdio() bool { return s.Type == "" || s.Type == "stdio" }
 
 // SessionRequest is the body of session/new and, with SessionID, of
 // session/load.
@@ -167,6 +173,19 @@ type ContentBlock struct {
 	Resource json.RawMessage `json:"resource,omitempty"`
 }
 
+// MarshalJSON writes the members ACP requires of the block's type even when
+// they are empty: mimeType on an image or audio block.
+func (b ContentBlock) MarshalJSON() ([]byte, error) {
+	type plain ContentBlock
+	if b.Type != "image" && b.Type != "audio" {
+		return json.Marshal(plain(b))
+	}
+	return json.Marshal(struct {
+		plain
+		MimeType string `json:"mimeType"`
+	}{plain(b), b.MimeType})
+}
+
 // TextBlock is a text content block.
 func TextBlock(text string) ContentBlock { return ContentBlock{Type: "text", Text: text} }
 
@@ -176,7 +195,9 @@ type PromptRequest struct {
 	Prompt    []ContentBlock `json:"prompt"`
 }
 
-// Usage is token usage as ACP reports it.
+// Usage is a count of tokens. ACP has it only in drafts: as the session's
+// running total in a usage_update (cumulativeUsage), which is what this
+// client reads.
 type Usage struct {
 	TotalTokens       *int64 `json:"totalTokens,omitempty"`
 	InputTokens       *int64 `json:"inputTokens,omitempty"`
@@ -194,10 +215,15 @@ type ModelUsage struct {
 	Usage Usage  `json:"usage"`
 }
 
-// PromptResponse ends a prompt turn.
+// PromptResponse ends a prompt turn. ACP reports no usage here.
 type PromptResponse struct {
 	StopReason string `json:"stopReason"`
-	Usage      *Usage `json:"usage,omitempty"`
+}
+
+// Cost is what a session has cost so far.
+type Cost struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency"`
 }
 
 // CancelNotification asks an agent to stop the turn in flight.
@@ -207,12 +233,14 @@ type CancelNotification struct {
 
 // ToolCallContent is one item of a tool call's output.
 type ToolCallContent struct {
-	// Type is "content", "diff" or "terminal".
-	Type    string        `json:"type"`
-	Content *ContentBlock `json:"content,omitempty"`
-	Path    string        `json:"path,omitempty"`
-	OldText *string       `json:"oldText,omitempty"`
-	NewText *string       `json:"newText,omitempty"`
+	// Type is "content", "diff", "terminal" or "session".
+	Type       string        `json:"type"`
+	Content    *ContentBlock `json:"content,omitempty"`
+	Path       string        `json:"path,omitempty"`
+	OldText    *string       `json:"oldText,omitempty"`
+	NewText    *string       `json:"newText,omitempty"`
+	TerminalID string        `json:"terminalId,omitempty"`
+	SessionID  string        `json:"sessionId,omitempty"`
 }
 
 // PlanEntry is one step of an agent's plan.
@@ -244,7 +272,15 @@ type Update struct {
 	// Plans.
 	Entries []PlanEntry `json:"entries,omitempty"`
 
-	// Usage.
+	// Usage. Used and Size are the tokens in the context window and its
+	// size, and Cost what the session has cost: none of them says what a
+	// turn consumed. CumulativeUsage, a draft of ACP, is the running total
+	// of the session and its subagents, from wherever the agent counts; a
+	// value replaces the one before, and a lower one means the agent began
+	// again.
+	Used            *int64 `json:"used,omitempty"`
+	Size            *int64 `json:"size,omitempty"`
+	Cost            *Cost  `json:"cost,omitempty"`
 	CumulativeUsage *Usage `json:"cumulativeUsage,omitempty"`
 }
 
