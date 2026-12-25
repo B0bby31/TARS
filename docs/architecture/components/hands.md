@@ -58,7 +58,7 @@ Enforced in Hands, whatever the Brain sends:
 
 The tool's result carries the artifact id and its download path, which is how an artifact is referenced from the run's events. Bytes never pass through the orchestrator or the Brain.
 
-Hands is not trusted with what it announces: a name is a file name without path or control characters, a session keeps at most 200 artifacts of at most `TARS_ARTIFACT_MAX_BYTES` (1 GiB) each, and a session that is over takes no more. On download only a short list of types (images other than SVG, PDF, plain text, MP4, WebM) is served inline; everything else is an attachment, and other `text/*` is served as `text/plain`, so HTML from a sandbox never renders from the store's origin.
+Hands is not trusted with what it announces: a name is a file name without path or control characters, a session keeps at most 200 artifacts of at most `TARS_ARTIFACT_MAX_BYTES` (1 GiB) each, and a session without a sandbox neither begins nor confirms one (`409 SESSION_CLOSED`). An upload not confirmed within an hour expires: it no longer counts towards the 200 and cannot be confirmed. On download only a short list of types (images other than SVG, PDF, plain text, MP4, WebM) is served inline; everything else is an attachment, and other `text/*` is served as `text/plain`, so HTML from a sandbox never renders from the store's origin.
 
 Sandboxes need egress to the object store: `world:443` covers an external one, an in-cluster store needs one more network rule.
 

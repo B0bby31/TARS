@@ -10,7 +10,7 @@ Every AG-UI event is written to `session_events` before any client sees it. Both
 
 | Binding | Reads |
 | --- | --- |
-| `POST /v1/sessions` with `Accept: text/event-stream` | From the new run's `startSeq` to its terminal event. `RUN_STARTED.input` is stripped on the way out; the stored row keeps it. |
+| `POST /v1/sessions` with `Accept: text/event-stream` | From the new run's `startSeq` to its terminal event, or until the run is over if retention has removed that event. `RUN_STARTED.input` is stripped on the way out; the stored row keeps it. An idempotent replay of a finished run whose events have been pruned is `410 CURSOR_EXPIRED`. |
 | `GET /v1/sessions/{sessionId}/events` | From a cursor, across runs, until the client disconnects. |
 
 ## Sequence numbers
@@ -58,10 +58,11 @@ A connection with no cursor replays from the earliest retained run, then goes li
 
 ## Fleet feed
 
-`GET /v1/events` follows `fleet_events` the same way, except that with no cursor it starts at the head. Clients list first, read `fleetSeq` from that snapshot, and subscribe from it. Fleet events are written in the transaction of the change they describe.
+`GET /v1/events` follows `fleet_events` the same way, except that with no cursor it starts at the head. Clients list first, read `fleetSeq` from that snapshot, and subscribe from it. Fleet events are written in the transaction of the change they describe. A stream whose cursor falls behind retention ends; the client reconnects, gets `410 CURSOR_EXPIRED` and lists again.
 
 ## Stream hygiene
 
+- `Accept` is read with its q-values: a stream is served when `text/event-stream` is named, not weighted `q=0`, and weighted no lower than the other representation.
 - `Cache-Control: no-cache`, `X-Accel-Buffering: no`, LF endings, periodic keepalives.
 - Every run gets a terminal event, so every `POST` stream ends with one.
 - A client whose send buffer stays full is dropped; it reconnects with `Last-Event-ID` and loses nothing.

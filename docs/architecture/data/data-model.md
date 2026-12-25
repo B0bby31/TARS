@@ -13,7 +13,7 @@ Only columns that carry design weight are listed. The rest mirror [api-spec.md Â
 | `sessions` | `session_id` | `Session`, plus the internal columns below. |
 | `runs` | `(session_id, run_id)` | `Run`, plus `request_hash` (idempotent replay versus `RUN_ID_CONFLICT`), `start_seq`, `deadline_at`. |
 | `session_events` | `(session_id, seq)` | The append-only AG-UI log: `run_id`, `type`, `payload` as `GET .../events` sends it. |
-| `session_messages` | `(session_id, message_id)` | The canonical conversation, ordered by `position`. Serves `GET .../messages` and prefix validation. |
+| `session_messages` | `(session_id, message_id)` | The canonical conversation, ordered by `position`. Serves `GET .../messages`, which reads without locking the session, and prefix validation. |
 | `session_commands` | `command_id` | Work for the replica holding a session's relay: `kind` (`prompt`, `resume`, `cancel`), `run_id`, `payload`. Read and deleted under the session lock, so there is no claim state. |
 | `interrupts` | `(session_id, interrupt_id)` | `Interrupt`, plus `acp_request_id` and `status`. |
 | `fleet_events` | `seq` | The log behind `GET /v1/events`. |

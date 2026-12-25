@@ -11,8 +11,8 @@ A Meta-Orchestrator is an agent that splits work and delegates it. It has no Han
 | `list_profiles` | same | Profiles the caller may spawn. |
 | `spawn_session` | `spawn_task` | Create a child session and its first run from `profile` and `prompt`. Optional `idleTtlSeconds`, capped by the child profile, and `workspaceId` with `ref`. Returns at once. |
 | `get_session` | `get_task` | Child status and latest run, including `Run.result`. |
-| `wait_for_runs` | `wait_for_tasks` | Block until the given runs finish or one is `awaiting_interrupt`. Without `runs`, the latest run of every child. `timeoutSeconds` defaults to 300 and is capped at 1800; `done: false` means time ran out. |
-| `get_session_logs` | `get_task_logs` | Recent output of a child. |
+| `wait_for_runs` | `wait_for_tasks` | Block until the given runs finish or one is `awaiting_interrupt`; the answer covers every run asked for, so each interrupted child is reported. Without `runs`, the latest run of every child. `timeoutSeconds` defaults to 300 and is capped at 1800; `done: false` means time ran out. It fails with `SESSION_CLOSED` when the calling session ends. |
+| `get_session_logs` | `get_task_logs` | Recent output of a child: `tailLines` lines, 200 by default; a negative number is `INVALID_INPUT`. |
 | `cancel_session` | `cancel_task` | Cancel a child's active run. |
 | `close_session` | new | Close a child and release its sandbox. |
 | `resolve_interrupt` | new | Answer a child's pending interrupts with `answers`, one per interrupt; this starts a run of the child. Only if the parent's profile allows it. |
@@ -28,11 +28,11 @@ Enforced by the orchestrator from the caller's identity and the parent's profile
 - `maxChildren` counts children that are neither `closed` nor `error`; closing one frees its place. Unset, it is 5. The parent's row is locked while a child is created, so concurrent spawns on any replicas are counted one at a time.
 - A parent sees and acts on only its own children; any other session is `NOT_FOUND` to it.
 
-A failed call is a tool error whose text starts with the API's error code.
+A failed call is a tool error whose text starts with the API's error code. A failure that is not the caller's is `INTERNAL_ERROR` without the cause, which is logged. A request body is at most 4 MiB.
 
 ## Authentication
 
-Calls must be attributable to one parent **session**, since parentage, `maxChildren` and isolation are per session. The orchestrator mints a token each time the session's agent attaches and passes it in ACP `session/new`, as an `Authorization` header on the MCP server entry named `tars` (`TARS_CONTROL_URL` is its address). Nothing is mounted. Only sessions at depth 0 whose profile sets `allowSpawn` get one; it dies with the session. Worker sandboxes get no token and cannot reach the public port.
+Calls must be attributable to one parent **session**, since parentage, `maxChildren` and isolation are per session. The orchestrator mints a token each time the session's agent attaches and passes it in ACP `session/new`, as an `Authorization` header on the MCP server entry named `tars` (`TARS_CONTROL_URL` is its address). Nothing is mounted. Only sessions at depth 0 whose profile sets `allowSpawn` get one; it dies with the session, and a session that is over is issued none. Worker sandboxes get no token and cannot reach the public port.
 
 The endpoint is stateless streamable HTTP: every call is authenticated by itself, and any replica answers.
 
@@ -42,4 +42,4 @@ A child needing approval moves to `awaiting_interrupt`; `wait_for_runs` reports 
 
 ## When a parent ends
 
-Closing a parent closes its children unless `?cascade=false`. A parent that ends any other way (idle TTL, lifetime, a lost agent) closes them too. The children are closed after the parent's own change has committed; a replica that dies in between leaves them to their own idle TTL and lifetime, and closing the parent again finishes the job.
+Closing a parent closes its children unless `?cascade=false`. A parent that ends any other way (idle TTL, lifetime, a lost agent) closes them too. The children are closed after the parent's own change has committed; a replica that dies in between leaves them to their own idle TTL and lifetime, and closing the parent again finishes the job. A close that could not close every child fails, so the caller can repeat it, and the replica tries once more behind it. A replica that shuts down waits for the closes it has begun.

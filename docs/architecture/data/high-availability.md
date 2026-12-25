@@ -43,7 +43,7 @@ One replica, chosen by a Kubernetes `Lease`, runs lifecycle reaping, reconciliat
 
 ## Rolling upgrades
 
-- On `SIGTERM` a replica reports not ready and serves on for `TARS_SHUTDOWN_DELAY_SECONDS`. Then it stops accepting relays, each worker stores its state and closes its relay with `1012` so it attaches elsewhere, the API finishes its requests and ends its streams, and the store is closed last. Clients reconnect.
+- On `SIGTERM` a replica reports not ready and serves on for `TARS_SHUTDOWN_DELAY_SECONDS`. Then it stops accepting relays, each worker stores its state and closes its relay with `1012` so it attaches elsewhere, the API finishes its requests and ends its streams, and the store is closed last. The replica then waits, up to 5 s, until its leader lease is released, so the others need not wait for it to run out. Clients reconnect.
 - The release keeps `unavailable: 0`, so a replica is always there to take the relays.
 - Migrations are additive within a release.
 - The admission lock's key depends on the schema. Replicas from before that change use another key, so while both run the concurrency cap can be exceeded.
