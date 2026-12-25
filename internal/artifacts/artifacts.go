@@ -114,12 +114,19 @@ func (s *Service) begin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the request is not a JSON object of the expected shape", http.StatusBadRequest)
 		return
 	}
+	// Signing is arithmetic on the configuration: a store that cannot sign
+	// now could not after a slot was taken either, and the slot would stay
+	// pending for good.
+	if _, err := s.Blobs.PresignUpload(engine.ArtifactKey(sessionID, "probe"), strings.Repeat("0", 64), 0, ttl(s.UploadTTL, 15*time.Minute)); err != nil {
+		s.fail(w, err)
+		return
+	}
 	a, err := s.Engine.BeginArtifact(r.Context(), sessionID, in)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	up, err := s.Blobs.PresignUpload(engine.ArtifactKey(sessionID, a.ID), a.SHA256, ttl(s.UploadTTL, 15*time.Minute))
+	up, err := s.Blobs.PresignUpload(engine.ArtifactKey(sessionID, a.ID), a.SHA256, a.SizeBytes, ttl(s.UploadTTL, 15*time.Minute))
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -142,7 +149,7 @@ func (s *Service) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.Status != store.ArtifactReady {
 		// Hands says it uploaded; the store says what is there.
-		size, err := s.Blobs.Size(r.Context(), engine.ArtifactKey(sessionID, id))
+		o, err := s.Blobs.Stat(r.Context(), engine.ArtifactKey(sessionID, id))
 		switch {
 		case errors.Is(err, blob.ErrNotFound):
 			http.Error(w, "nothing has been uploaded for this artifact", http.StatusConflict)
@@ -150,8 +157,13 @@ func (s *Service) complete(w http.ResponseWriter, r *http.Request) {
 		case err != nil:
 			s.fail(w, err)
 			return
-		case size != a.SizeBytes:
-			http.Error(w, fmt.Sprintf("the upload is %d bytes, not the %d announced", size, a.SizeBytes), http.StatusConflict)
+		case o.Size != a.SizeBytes:
+			http.Error(w, fmt.Sprintf("the upload is %d bytes, not the %d announced", o.Size, a.SizeBytes), http.StatusConflict)
+			return
+		case o.SHA256 != "" && o.SHA256 != a.SHA256:
+			// A store that holds a checksum holds the one it verified; a
+			// store that reports none is trusted to have checked the upload.
+			http.Error(w, "the upload does not have the SHA-256 announced", http.StatusConflict)
 			return
 		}
 		if a, err = s.Engine.CompleteArtifact(r.Context(), sessionID, id); err != nil {
