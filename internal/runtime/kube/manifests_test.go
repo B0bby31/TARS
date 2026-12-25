@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -372,6 +373,11 @@ func TestHibernationManifests(t *testing.T) {
 	if brain["brain-state"] != "/home/brain/.claude/projects" || brain["workspace"] != "/workspace" || hands["workspace"] != "/workspace" {
 		t.Errorf("mounts: brain %v, hands %v", brain, hands)
 	}
+	// The directory the claim is mounted in is a volume the Brain can
+	// write: one the runtime had to make would be root's.
+	if parent := filepath.Dir(brain["brain-state"]); brain["brain-claude"] != parent || dig(named(dig(pod, "volumes"), "brain-claude"), "emptyDir") == nil {
+		t.Errorf("%s is not an emptyDir of its own: brain mounts %v", parent, brain)
+	}
 	if _, ok := hands["brain-state"]; ok {
 		t.Error("Hands mounts the harness's sessions")
 	}
@@ -508,6 +514,133 @@ func TestAgyManifests(t *testing.T) {
 		if !strings.Contains(string(dockerfile), line) {
 			t.Errorf("the image has no %s", line)
 		}
+	}
+}
+
+// TestSandboxNetworkPolicies: no sandbox template leaves its network policy
+// to agent-sandbox's default, which cuts a sandbox off from the
+// orchestrator and from cluster DNS; and the Cilium policies that govern
+// instead let the kubelet probe Hands.
+func TestSandboxNetworkPolicies(t *testing.T) {
+	templates := 0
+	for _, file := range []string{"sandboxes/sandboxes.yaml", "views/views.yaml", "hibernation/hibernation.yaml", "agy/agy.yaml"} {
+		for _, doc := range documents(t, file) {
+			if doc["kind"] != "SandboxTemplate" {
+				continue
+			}
+			templates++
+			name := dig(doc, "metadata", "name")
+			// Unmanaged: the CiliumNetworkPolicy objects below are the policy.
+			if got := dig(doc, "spec", "networkPolicyManagement"); got != "Unmanaged" {
+				t.Errorf("%s/%v: networkPolicyManagement is %v", file, name, got)
+			}
+			if dig(doc, "spec", "networkPolicy") != nil {
+				t.Errorf("%s/%v: spec.networkPolicy is ignored when unmanaged", file, name)
+			}
+			probe := dig(named(dig(doc, "spec", "podTemplate", "spec", "containers"), "hands"), "readinessProbe", "httpGet", "port")
+			if probe != nil && probe != float64(8000) {
+				t.Errorf("%s/%v: Hands is probed on %v, which the policy does not admit", file, name, probe)
+			}
+		}
+	}
+	if templates != 6 {
+		t.Errorf("%d sandbox templates", templates)
+	}
+	// The e2e cluster has no Cilium: there the policy is managed, with rules.
+	for _, patch := range []string{"sandbox-template-patch.yaml", "lead-template-patch.yaml"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "e2e", "app", patch))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ops []map[string]any
+		if err := yaml.Unmarshal(raw, &ops); err != nil {
+			t.Fatal(err)
+		}
+		managed, rules := false, false
+		for _, op := range ops {
+			managed = managed || (op["op"] == "replace" && op["path"] == "/spec/networkPolicyManagement" && op["value"] == "Managed")
+			rules = rules || (op["op"] == "add" && op["path"] == "/spec/networkPolicy" && dig(op["value"], "egress") != nil)
+		}
+		if !managed || !rules {
+			t.Errorf("deploy/e2e/app/%s: managed %v, with rules %v", patch, managed, rules)
+		}
+	}
+
+	policies := map[string]map[string]any{}
+	for _, doc := range documents(t, "networkpolicies/network-policies.yaml") {
+		policies[dig(doc, "metadata", "name").(string)] = doc
+	}
+	ingress, _ := dig(policies["tars-session-sandbox"], "spec", "ingress").([]any)
+	if len(ingress) != 1 || fmt.Sprint(dig(ingress[0], "fromEntities")) != "[host]" ||
+		fmt.Sprint(dig(ingress[0], "toPorts")) != "[map[ports:[map[port:8000 protocol:TCP]]]]" {
+		t.Errorf("what reaches a sandbox: %v", ingress)
+	}
+	// Nothing serves metrics: no rule admits a monitoring stack.
+	if raw, _ := json.Marshal(policies["tars-orchestrator"]); strings.Contains(string(raw), "monitoring") {
+		t.Error("the orchestrator's policy still admits the monitoring namespace")
+	}
+	// With artifacts the orchestrator asks the store for sizes.
+	world := false
+	egress, _ := dig(policies["tars-orchestrator"], "spec", "egress").([]any)
+	for _, rule := range egress {
+		world = world || fmt.Sprint(dig(rule, "toEntities")) == "[world]"
+	}
+	if !world {
+		t.Error("the orchestrator cannot reach an artifact store")
+	}
+}
+
+// TestOrchestratorRole: the orchestrator reads pods and their logs by name
+// and nothing it has no use for, and has the time to shut down in order.
+func TestOrchestratorRole(t *testing.T) {
+	docs := documents(t, "helmrelease/orchestrator.yaml")
+	for _, doc := range docs {
+		if doc["kind"] != "Role" {
+			continue
+		}
+		for _, r := range doc["rules"].([]any) {
+			if rule := r.(map[string]any); strings.Contains(fmt.Sprint(rule["resources"]), "pods") && fmt.Sprint(rule["verbs"]) != "[get]" {
+				t.Errorf("pods: %v", rule["verbs"])
+			}
+		}
+	}
+	controller := dig(docs[0], "spec", "values", "controllers", "orchestrator")
+	rules, _ := json.Marshal(dig(docs[0], "spec", "values", "rbac"))
+	if strings.Contains(string(rules), "skillpacks") {
+		t.Error("the role still names skillpacks, which the orchestrator does not read")
+	}
+	delay, _ := dig(controller, "containers", "app", "env", "TARS_SHUTDOWN_DELAY_SECONDS").(string)
+	grace, _ := dig(controller, "pod", "terminationGracePeriodSeconds").(float64)
+	if n, err := strconv.Atoi(delay); err != nil || n < 1 || float64(n)+15 > grace {
+		t.Errorf("shutdown delay %q within a grace period of %v", delay, grace)
+	}
+}
+
+// TestChartSandboxPolicyDefault: the chart's default is one of the two
+// modes it writes out, never agent-sandbox's own.
+func TestChartSandboxPolicyDefault(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "charts", "tars")
+	raw, err := os.ReadFile(filepath.Join(root, "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(raw, &values); err != nil {
+		t.Fatal(err)
+	}
+	policy, _ := dig(values, "sandboxes", "networkPolicy").(map[string]any)
+	if mode := policy["mode"]; mode != "managed" && mode != "unmanaged" {
+		t.Errorf("sandboxes.networkPolicy.mode = %v", mode)
+	}
+	if _, old := policy["managed"]; old {
+		t.Error("sandboxes.networkPolicy.managed is the old key")
+	}
+	template, err := os.ReadFile(filepath.Join(root, "templates", "sandbox-pools.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(template), `networkPolicyManagement: {{ $managed | ternary "Managed" "Unmanaged" }}`) {
+		t.Error("the chart's sandbox templates do not always say who manages their network policy")
 	}
 }
 

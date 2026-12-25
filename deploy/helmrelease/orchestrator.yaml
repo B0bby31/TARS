@@ -22,9 +22,10 @@ spec:
           identifier: orchestrator
         pod:
           automountServiceAccountToken: true
-          # Longer than a shutdown takes: every worker stores what it has
-          # and lets its relay go.
-          terminationGracePeriodSeconds: 30
+          # Longer than a shutdown takes: the delay below, then every
+          # worker stores what it has and lets its relay go, then requests
+          # under way finish.
+          terminationGracePeriodSeconds: 45
           labels:
             app.kubernetes.io/name: tars-orchestrator
           securityContext:
@@ -58,6 +59,10 @@ spec:
               TARS_MAX_QUEUED_SESSIONS: "16"
               # How long a session waits for a relay that lost its replica.
               TARS_RELAY_GRACE_SECONDS: "60"
+              # Told to stop, a replica says it is not ready and serves on
+              # this long, until the cluster sends it no more requests. The
+              # image has no sleep for a preStop hook to run.
+              TARS_SHUTDOWN_DELAY_SECONDS: "5"
             envFrom:
               - secretRef:
                   name: tars-orchestrator-secrets # DATABASE_URL, TARS_API_TOKEN
@@ -121,7 +126,7 @@ spec:
           type: Role
           rules:
             - apiGroups: ["tars.io"]
-              resources: ["agentprofiles", "skillpacks"]
+              resources: ["agentprofiles"]
               verbs: ["get", "list", "watch"]
             # Repository tokens, by name: one entry per tokenSecret in the
             # workspaces file. No other Secret can be read.
@@ -164,9 +169,10 @@ rules:
     resources: ["sandboxwarmpools", "sandboxtemplates"]
     verbs: ["get", "list", "watch"]
   # A relay is identified by its pod: pod to sandbox to claim to session.
+  # Pods and their logs are read by name, never listed.
   - apiGroups: [""]
     resources: ["pods", "pods/log"]
-    verbs: ["get", "list"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

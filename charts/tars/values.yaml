@@ -45,7 +45,12 @@ orchestrator:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-  terminationGracePeriodSeconds: 30
+  # Told to stop, a replica reports not ready and serves on this long, until
+  # the cluster sends it no more requests; only then does it close anything.
+  shutdownDelaySeconds: 5
+  # Longer than a shutdown takes: the delay, then the relays are let go and
+  # requests under way finish.
+  terminationGracePeriodSeconds: 45
   serviceAccount:
     annotations: {}
   service:
@@ -176,14 +181,25 @@ sandboxes:
   # Let Hands clone over git:// and http://. For test clusters only.
   insecureRepositories: false
 
-  # agent-sandbox's own NetworkPolicy for each sandbox. Its default blocks
-  # private addresses, the orchestrator among them; managed, the chart
-  # writes one that allows DNS, the orchestrator and the internet over TLS.
-  # Leave it off where the Cilium policies below do this.
+  # agent-sandbox's own NetworkPolicy for the sandboxes of each pool
+  # (SandboxTemplate spec.networkPolicyManagement).
+  #   managed: the chart gives it the rules: out to cluster DNS, the
+  #     orchestrator's internal port (and the API's, for pools with
+  #     controlPlane) and, with internet, anything public over TLS; in from
+  #     the sandbox router on the view port when views are enabled.
+  #   unmanaged: agent-sandbox writes no policy. For clusters where the
+  #     Cilium policies below (networkPolicies.enabled) or policies of your
+  #     own govern the sandboxes, or nothing is meant to.
+  # The chart never leaves the choice to agent-sandbox: its default policy
+  # blocks private addresses, the orchestrator among them, and points the
+  # pods at public DNS, and no session starts.
   networkPolicy:
-    managed: false
+    mode: managed
     internet: true
+    # More rules, as in a NetworkPolicy: an artifact store or a git server
+    # inside the cluster.
     extraEgress: []
+    extraIngress: []
 
   # What every pool starts from; a pool overrides any of it.
   poolDefaults:
@@ -428,18 +444,29 @@ profiles:
 # restricts the network.
 networkPolicies:
   enabled: false
-  # Namespaces whose pods may call the API, such as an ingress controller's
-  # or a monitoring stack's.
-  apiClientNamespaces: [monitoring]
+  # Namespaces whose pods may call the API, such as an ingress
+  # controller's. Without any, only sandboxes that delegate reach it.
+  apiClientNamespaces: []
   # Namespaces whose pods may reach the stream proxy.
   streamClientNamespaces: [ingress-nginx]
   # The PostgreSQL pods, by label, in the release namespace.
   databasePodLabels:
     cnpg.io/cluster: tars-pg
   databasePort: 5432
+  # The artifact store, when artifacts are configured: the orchestrator
+  # asks it for the size of an upload, and Hands uploads to it directly.
+  # Without podLabels it is taken to be outside the cluster and reached on
+  # this port; with them, it is those pods, in namespace (empty: the
+  # release namespace).
+  artifactStore:
+    port: 443
+    namespace: ""
+    podLabels: {}
   # More egress rules for the orchestrator, in Cilium's form: an external
-  # database, the artifact store.
+  # database, an artifact store the above does not describe.
   orchestratorExtraEgress: []
+  # The same for session sandboxes.
+  sandboxExtraEgress: []
   sandboxRouter:
     namespace: agent-sandbox-system
     podLabels:

@@ -82,11 +82,11 @@ PY
 )"
 
 log "Starting session ${SESSION}; waiting up to ${TIMEOUT}s for its run"
-if ! curl -sS -N --max-time "${TIMEOUT}" -H "Authorization: Bearer ${TOKEN}" \
+if ! curl -fsS -N --max-time "${TIMEOUT}" -H "Authorization: Bearer ${TOKEN}" \
 	-H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
 	-d "${BODY}" "${BASE}/v1/sessions" >"${EVENTS}"; then
 	cat "${EVENTS}" >&2 || true
-	die "the event stream did not end within ${TIMEOUT}s"
+	die "the request failed, or its event stream did not end within ${TIMEOUT}s"
 fi
 
 if ! python3 - "${EVENTS}" <<'PY'; then

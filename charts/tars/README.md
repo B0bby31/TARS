@@ -2,8 +2,6 @@
 
 Installs TARS: the orchestrator, the session sandbox pools and the agent profiles. It renders the same objects as the manifests under `deploy/`.
 
-The chart has not been installed on a cluster yet.
-
 ## Before installing
 
 | Needed | For |
@@ -11,6 +9,7 @@ The chart has not been installed on a cluster yet.
 | [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) with its extensions (`SandboxTemplate`, `SandboxWarmPool`, `SandboxClaim`) | Every sandbox. The install fails without its CRDs. |
 | PostgreSQL, reachable directly (no transaction-mode pooler) | The orchestrator. |
 | A `kata` RuntimeClass and nodes labelled `tars.io/node-pool: sandboxes`, tainted `tars.io/sandbox` | The default sandbox placement. Clear `sandboxes.runtimeClassName`, `nodeSelector` and `tolerations` to do without. |
+| A CNI that enforces `NetworkPolicy` | `sandboxes.networkPolicy.mode: managed`, the default. Without one the policy is written and nothing enforces it. |
 | Cilium | `networkPolicies.enabled`. |
 | agent-sandbox's sandbox router | `views.enabled`. |
 | A StorageClass | Pools with `persistence.enabled` (hibernation). |
@@ -34,12 +33,14 @@ Helm creates the release namespace without Pod Security labels; the chart's pods
 | Values | Result |
 | --- | --- |
 | `image.tag` | The tag of every TARS image, such as a preview build: `--set image.tag=pr-21`. |
-| `workspaces.items` | The repositories sessions may work in. The orchestrator's Role is limited to the token Secrets they name. |
+| `workspaces.items` | The repositories sessions may work in. The orchestrator's Role is limited to the token Secrets they name, and a change restarts the orchestrator, which reads the list at start. |
 | `sandboxes.pools.<key>` | One `SandboxTemplate` and `SandboxWarmPool` named `tars-session-<key>`. `worker`, `readonly` and `lead` are on; `desktop`, `resumable` and `agy` are off. |
-| `profiles.<name>` | One `AgentProfile`, on the pool it names. The chart fills in what must agree with the pool: harness, Brain image, Hands, hibernation and views. Set a profile to `null` to drop it. |
+| `profiles.<name>` | One `AgentProfile`, on the pool it names. The chart fills in what must agree with the pool: harness, Brain image, Hands, hibernation and views; on a pool whose harness is not `claude` it leaves out `brain.sessionMeta.claudeCode`. Set a profile to `null` to drop it. |
 | `artifacts` | The S3-compatible bucket. Without one the artifacts capability is off. |
 | `views` | The stream proxy and the keys viewer tokens are signed with. |
-| `networkPolicies`, `sandboxes.networkPolicy` | Cilium policies, or agent-sandbox's own policy per sandbox. With neither, nothing here restricts the network. |
+| `sandboxes.networkPolicy.mode` | `managed` (default): agent-sandbox keeps one `NetworkPolicy` per pool with the chart's rules: cluster DNS, the orchestrator, the internet over TLS, and the sandbox router when views are on. `unmanaged`: it writes none. Every `SandboxTemplate` says which, because agent-sandbox's own default blocks the orchestrator and cluster DNS. |
+| `networkPolicies` | `CiliumNetworkPolicy` objects for the orchestrator, the stream proxy and the sandboxes, including the way to the artifact store (`networkPolicies.artifactStore`). With these, `sandboxes.networkPolicy.mode: unmanaged` leaves the sandboxes to Cilium alone. With neither, nothing here restricts the network. |
+| `orchestrator.shutdownDelaySeconds` | How long a replica told to stop serves on, not ready, before it closes anything. |
 
 ## A test cluster
 
@@ -70,8 +71,22 @@ sandboxes:
     brain:
       tag: pr-21-e2e
   networkPolicy:
-    managed: true
+    # The fixture is served over git://, inside the cluster.
+    extraEgress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: example
+        ports:
+          - protocol: TCP
+            port: 9418
 ```
+
+## Upgrading from 0.1
+
+- `sandboxes.networkPolicy.managed` became `sandboxes.networkPolicy.mode`, and the default went from no policy to `managed`. The old key still works: `true` is `managed`, `false` is `unmanaged`.
+- `networkPolicies.apiClientNamespaces` is empty by default: name your ingress controller's namespace.
+- The orchestrator no longer reads `SkillPack` objects or lists pods, and its Role says so.
 
 ## CRDs
 

@@ -17,8 +17,14 @@ metadata:
   namespace: {{ $root.Release.Namespace }}
   labels:
     {{- include "tars.labels" $root | nindent 4 }}
+{{- $merged := mergeOverwrite $spec (deepCopy ($profile.spec | default dict)) }}
+{{- /* Session meta under claudeCode is Claude's: a profile moved to a pool of another harness does not keep it. */}}
+{{- if and (ne $pool.harness "claude") (kindIs "map" $merged.brain.sessionMeta) }}
+{{- $_ := unset $merged.brain.sessionMeta "claudeCode" }}
+{{- if not $merged.brain.sessionMeta }}{{ $_ := unset $merged.brain "sessionMeta" }}{{ end }}
+{{- end }}
 spec:
-  {{- mergeOverwrite $spec (deepCopy ($profile.spec | default dict)) | toYaml | nindent 2 }}
+  {{- $merged | toYaml | nindent 2 }}
 {{- end }}
 {{- end }}
 {{- end }}

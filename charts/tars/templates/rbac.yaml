@@ -10,7 +10,7 @@ metadata:
     {{- include "tars.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["tars.io"]
-    resources: ["agentprofiles", "skillpacks"]
+    resources: ["agentprofiles"]
     verbs: ["get", "list", "watch"]
   {{- with ($tokenSecrets | uniq | sortAlpha) }}
   # Repository tokens, by name: the tokenSecret of each workspace. No other
@@ -65,9 +65,10 @@ rules:
     resources: ["sandboxwarmpools", "sandboxtemplates"]
     verbs: ["get", "list", "watch"]
   # A relay is identified by its pod: pod to sandbox to claim to session.
+  # Pods and their logs are read by name, never listed.
   - apiGroups: [""]
     resources: ["pods", "pods/log"]
-    verbs: ["get", "list"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

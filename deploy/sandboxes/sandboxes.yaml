@@ -10,6 +10,11 @@ metadata:
   name: tars-session-worker
   namespace: agent-sandboxes
 spec:
+  # The CiliumNetworkPolicy objects of deploy/networkpolicies govern these
+  # pods. Left to its default, Managed, agent-sandbox would add a policy of
+  # its own that blocks private addresses, the orchestrator's among them,
+  # and point the pods at public DNS.
+  networkPolicyManagement: Unmanaged
   podTemplate:
     metadata:
       labels:
@@ -172,6 +177,11 @@ metadata:
   name: tars-session-readonly
   namespace: agent-sandboxes
 spec:
+  # The CiliumNetworkPolicy objects of deploy/networkpolicies govern these
+  # pods. Left to its default, Managed, agent-sandbox would add a policy of
+  # its own that blocks private addresses, the orchestrator's among them,
+  # and point the pods at public DNS.
+  networkPolicyManagement: Unmanaged
   podTemplate:
     metadata:
       labels:
@@ -331,6 +341,11 @@ metadata:
   name: tars-session-lead
   namespace: agent-sandboxes
 spec:
+  # The CiliumNetworkPolicy objects of deploy/networkpolicies govern these
+  # pods. Left to its default, Managed, agent-sandbox would add a policy of
+  # its own that blocks private addresses, the orchestrator's among them,
+  # and point the pods at public DNS.
+  networkPolicyManagement: Unmanaged
   podTemplate:
     metadata:
       labels:

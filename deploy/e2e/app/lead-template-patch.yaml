@@ -13,7 +13,14 @@
   value: ghcr.io/b0bby31/tars/session-brain:e2e
 - op: remove
   path: /spec/podTemplate/spec/containers/0/envFrom
-# Cluster DNS, and the orchestrator's internal port and API port (/mcp).
+# kind has no Cilium: agent-sandbox manages the policy here, with rules for
+# cluster DNS and the orchestrator's internal port and API port (/mcp).
+- op: test
+  path: /spec/networkPolicyManagement
+  value: Unmanaged
+- op: replace
+  path: /spec/networkPolicyManagement
+  value: Managed
 - op: add
   path: /spec/networkPolicy
   value:

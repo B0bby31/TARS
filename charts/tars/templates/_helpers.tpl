@@ -72,6 +72,42 @@ tars-brain-credentials
 {{- toYaml $views -}}
 {{- end -}}
 
+{{/*
+Who writes the NetworkPolicy of sandboxes: managed or unmanaged. The key
+sandboxes.networkPolicy.managed of chart 0.1 is still read: true is managed,
+false unmanaged.
+*/}}
+{{- define "tars.sandboxPolicyMode" -}}
+{{- $np := .Values.sandboxes.networkPolicy -}}
+{{- if not (hasKey $np "managed") -}}
+{{- $np.mode -}}
+{{- else if kindIs "bool" $np.managed -}}
+{{- $np.managed | ternary "managed" "unmanaged" -}}
+{{- else -}}
+{{- fail "sandboxes.networkPolicy.managed was replaced by sandboxes.networkPolicy.mode: set mode to managed or unmanaged" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The egress rule to the artifact store, in Cilium's form; empty without artifacts. */}}
+{{- define "tars.artifactStoreEgress" -}}
+{{- if include "tars.artifactSecret" . -}}
+{{- $store := .Values.networkPolicies.artifactStore -}}
+{{- if $store.podLabels }}
+- toEndpoints:
+    - matchLabels:
+        k8s:io.kubernetes.pod.namespace: {{ $store.namespace | default .Release.Namespace }}
+        {{- toYaml $store.podLabels | nindent 8 }}
+{{- else }}
+- toEntities:
+    - world
+{{- end }}
+  toPorts:
+    - ports:
+        - port: {{ $store.port | quote }}
+          protocol: TCP
+{{- end -}}
+{{- end -}}
+
 {{- define "tars.securityContext" -}}
 allowPrivilegeEscalation: false
 readOnlyRootFilesystem: true
@@ -91,6 +127,8 @@ capabilities:
 {{- if and (not .Values.views.signingKey.existingSecret) (not .Values.views.signingKey.privateKey) }}{{ fail "views.enabled needs views.signingKey.existingSecret or views.signingKey.privateKey" }}{{ end -}}
 {{- if and (not .Values.views.existingPublicKeysConfigMap) (not .Values.views.publicKeys) }}{{ fail "views.enabled needs views.publicKeys or views.existingPublicKeysConfigMap" }}{{ end -}}
 {{- end -}}
+{{- $mode := include "tars.sandboxPolicyMode" . -}}
+{{- if not (has $mode (list "managed" "unmanaged")) }}{{ fail (printf "sandboxes.networkPolicy.mode must be managed or unmanaged, not %q" $mode) }}{{ end -}}
 {{- range $name, $profile := .Values.profiles -}}
 {{- if $profile -}}
 {{- if not (hasKey $.Values.sandboxes.pools $profile.pool) }}{{ fail (printf "profile %s names pool %q, which sandboxes.pools does not have" $name $profile.pool) }}{{ end -}}

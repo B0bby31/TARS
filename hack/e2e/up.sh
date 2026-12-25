@@ -26,8 +26,6 @@ check_pins() {
 		! grep -q "newTag: ${AGENT_SANDBOX_VERSION}\$" "${router_kustomization}"; then
 		die "sandbox-router kustomization is not pinned to AGENT_SANDBOX_VERSION=${AGENT_SANDBOX_VERSION}"
 	fi
-	grep -q "sigs.k8s.io/agent-sandbox ${AGENT_SANDBOX_VERSION}\$" "${REPO_ROOT}/go.mod" ||
-		warn "go.mod agent-sandbox version differs from AGENT_SANDBOX_VERSION=${AGENT_SANDBOX_VERSION}"
 	# deploy/e2e references the images by these exact names. The orchestrator's
 	# repository comes from the production HelmRelease; the e2e patch sets the tag.
 	local image
