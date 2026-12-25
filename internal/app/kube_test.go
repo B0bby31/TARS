@@ -58,8 +58,10 @@ func TestKubernetesSession(t *testing.T) {
 	)
 	client := fake.NewSimpleClientset(
 		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: sandboxes, OwnerReferences: []metav1.OwnerReference{{Kind: "Sandbox", Name: "sb-1"}}},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "brain"}, {Name: "hands"}}},
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: sandboxes, UID: "uid-1", OwnerReferences: []metav1.OwnerReference{
+				{APIVersion: "agents.x-k8s.io/v1beta1", Kind: "Sandbox", Name: "sb-1", Controller: new(true)},
+			}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "brain"}, {Name: "hands"}}},
 		},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "repo-app", Namespace: own}, Data: map[string][]byte{"token": []byte("repo-token")}},
 	)
@@ -71,7 +73,9 @@ func TestKubernetesSession(t *testing.T) {
 				Authenticated: true, Audiences: []string{audience},
 				User: authnv1.UserInfo{
 					Username: "system:serviceaccount:" + sandboxes + ":tars-sandbox",
-					Extra:    map[string]authnv1.ExtraValue{"authentication.kubernetes.io/pod-name": {"pod-1"}},
+					Extra: map[string]authnv1.ExtraValue{
+						"authentication.kubernetes.io/pod-name": {"pod-1"}, "authentication.kubernetes.io/pod-uid": {"uid-1"},
+					},
 				},
 			}
 		}
