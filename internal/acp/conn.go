@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"sync"
 )
@@ -64,6 +65,10 @@ var ErrClosed = errors.New("acp: connection closed")
 
 // Conn is one side of a JSON-RPC connection.
 type Conn struct {
+	// Logger, when set before Run, is told of messages that are refused.
+	// Their content is never logged: it may be a prompt.
+	Logger *slog.Logger
+
 	t Transport
 	h Handler
 
@@ -87,30 +92,7 @@ func (c *Conn) Run() error {
 		if raw, err = c.t.Recv(); err != nil {
 			break
 		}
-		var msg message
-		if json.Unmarshal(raw, &msg) != nil {
-			continue // not ours to answer: there is no id to answer to
-		}
-		hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
-		switch {
-		case msg.Method != "" && hasID:
-			c.h.Request(msg.ID, msg.Method, msg.Params)
-		case msg.Method != "":
-			c.h.Notification(msg.Method, msg.Params)
-		case hasID:
-			c.mu.Lock()
-			done := c.pending[string(msg.ID)]
-			delete(c.pending, string(msg.ID))
-			c.mu.Unlock()
-			if done == nil {
-				continue
-			}
-			if msg.Error != nil {
-				done(nil, msg.Error)
-			} else {
-				done(msg.Result, nil)
-			}
-		}
+		c.dispatch(raw)
 	}
 	if errors.Is(err, io.EOF) {
 		err = ErrClosed
@@ -124,6 +106,67 @@ func (c *Conn) Run() error {
 		done(nil, err)
 	}
 	return err
+}
+
+// null is the id of an answer to something that had none to answer to.
+var null = json.RawMessage("null")
+
+// refuse answers a message that is not JSON-RPC 2.0, as that asks.
+func (c *Conn) refuse(id json.RawMessage, code int, text string, size int) {
+	log := c.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	log.Warn("acp: message refused", "reason", text, "bytes", size)
+	_ = c.RespondError(id, code, text)
+}
+
+// dispatch routes one message.
+func (c *Conn) dispatch(raw json.RawMessage) {
+	if !json.Valid(raw) {
+		c.refuse(null, CodeParseError, "parse error", len(raw))
+		return
+	}
+	var msg message
+	if json.Unmarshal(raw, &msg) != nil {
+		c.refuse(null, CodeInvalidRequest, "not a JSON-RPC message", len(raw))
+		return
+	}
+	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
+	if msg.JSONRPC != "2.0" {
+		// An answer is never answered, whatever is wrong with it.
+		if msg.Method != "" {
+			id := null
+			if hasID {
+				id = msg.ID
+			}
+			c.refuse(id, CodeInvalidRequest, `jsonrpc must be "2.0"`, len(raw))
+		}
+		return
+	}
+	switch {
+	case msg.Method != "" && hasID:
+		c.h.Request(msg.ID, msg.Method, msg.Params)
+	case msg.Method != "" && len(msg.ID) > 0:
+		// A request under the id null: its answer could not be told from
+		// any other, and it is not a notification, which has no id at all.
+		c.refuse(null, CodeInvalidRequest, "a request needs an id that is not null", len(raw))
+	case msg.Method != "":
+		c.h.Notification(msg.Method, msg.Params)
+	case hasID:
+		c.mu.Lock()
+		done := c.pending[string(msg.ID)]
+		delete(c.pending, string(msg.ID))
+		c.mu.Unlock()
+		if done == nil {
+			return
+		}
+		if msg.Error != nil {
+			done(nil, msg.Error)
+		} else {
+			done(msg.Result, nil)
+		}
+	}
 }
 
 // Close ends the connection.
@@ -148,11 +191,14 @@ func marshalParams(params any) (json.RawMessage, error) {
 // Go sends a request. done is called exactly once, from the reading
 // goroutine, with the result or the error; unless Go itself fails.
 func (c *Conn) Go(method string, params any, done func(result json.RawMessage, err error)) error {
+	return c.goWith(c.newID(), method, params, done)
+}
+
+func (c *Conn) newID() string {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.nextID++
-	id := strconv.FormatInt(c.nextID, 10)
-	c.mu.Unlock()
-	return c.goWith(id, method, params, done)
+	return strconv.FormatInt(c.nextID, 10)
 }
 
 // GoAs is Go with an id of the caller's choosing, a string. A request
@@ -163,11 +209,32 @@ func (c *Conn) GoAs(id, method string, params any, done func(result json.RawMess
 }
 
 // Expect registers done for the answer to a request sent under id by an
-// earlier connection to the same peer.
+// earlier connection to the same peer, or about to be sent with SendAs. An
+// answer that may arrive at once, because the peer has kept it, is expected
+// before Run is started.
 func (c *Conn) Expect(id string, done func(result json.RawMessage, err error)) {
 	c.mu.Lock()
 	c.pending[strconv.Quote(id)] = done
 	c.mu.Unlock()
+}
+
+// SendAs sends a request whose answer Expect has been told to wait for.
+func (c *Conn) SendAs(id, method string, params any) error {
+	raw, err := marshalParams(params)
+	if err != nil {
+		return err
+	}
+	return c.send(message{ID: json.RawMessage(strconv.Quote(id)), Method: method, Params: raw})
+}
+
+// forget drops what waits for the answer to id. It reports whether anything
+// did: if not, done has been called or is about to be.
+func (c *Conn) forget(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, waiting := c.pending[id]
+	delete(c.pending, id)
+	return waiting
 }
 
 func (c *Conn) goWith(id, method string, params any, done func(result json.RawMessage, err error)) error {
@@ -183,10 +250,11 @@ func (c *Conn) goWith(id, method string, params any, done func(result json.RawMe
 	c.pending[id] = done
 	c.mu.Unlock()
 	if err := c.send(message{ID: json.RawMessage(id), Method: method, Params: raw}); err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		return err
+		if c.forget(id) {
+			return err
+		}
+		// The connection ended meanwhile and done was told so: the request
+		// must not fail twice.
 	}
 	return nil
 }
@@ -205,17 +273,17 @@ func (c *Conn) CallAs(ctx context.Context, id, method string, params, result any
 	}
 	ch := make(chan outcome, 1)
 	done := func(raw json.RawMessage, err error) { ch <- outcome{raw, err} }
-	var err error
 	if id == "" {
-		err = c.Go(method, params, done)
+		id = c.newID()
 	} else {
-		err = c.GoAs(id, method, params, done)
+		id = strconv.Quote(id)
 	}
-	if err != nil {
+	if err := c.goWith(id, method, params, done); err != nil {
 		return err
 	}
 	select {
 	case <-ctx.Done():
+		c.forget(id) // nobody waits for the answer any more
 		return ctx.Err()
 	case out := <-ch:
 		if out.err != nil {
