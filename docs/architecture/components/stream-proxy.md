@@ -51,4 +51,4 @@ The sandbox is not trusted to enforce this, so Hands does not try. See [ADR 0015
 
 ## Registering views
 
-The orchestrator cannot ask a sandbox what views exist, so a profile declares them (`spec.sandbox.liveViews`). They are active while the session has a sandbox. `view.updated` follows every change, and the first run after a view became active carries `ACTIVITY_SNAPSHOT` (`live_view`). A token for a view that has ended is `409 SESSION_CLOSED`.
+The orchestrator cannot ask a sandbox what views exist, so a profile declares them (`spec.sandbox.liveViews`). They are active while the session has a sandbox. A `terminal_pty` view carries `metadata` `{cols: 120, rows: 40}`, the fixed size of Hands' terminal; a `vnc` view carries none, since its size is set in the sandbox and not reported. `view.updated` follows every change, and the first run after a view became active carries `ACTIVITY_SNAPSHOT` (`live_view`). A token for a view that has ended is `409 SESSION_CLOSED`.

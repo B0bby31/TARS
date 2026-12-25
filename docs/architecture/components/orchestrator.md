@@ -72,20 +72,20 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 | `running` → `idle` / `closed` | The prompt turn ends. With `idleTtlSeconds: 0` the session closes. |
 | `running` → `awaiting_interrupt` | A permission request arrives. |
 | `awaiting_interrupt` / `idle` → `running` | A new or resuming run is accepted. |
-| `idle` → `hibernated` / `closed` | The reaper applies `onIdle`. Hibernating suspends the sandbox, under the admission lock so that a wake cannot overtake it ([ADR 0016](../decisions/0016-hibernation.md)). |
-| `hibernated` → `queued` → `starting` → `running` | A new run arrives. Waking goes through admission like a new session, so hibernation cannot be used to exceed the concurrency caps. |
+| `idle` → `hibernated` / `closed` | The reaper applies `onIdle`. Hibernating suspends the sandbox, under the admission lock so that a wake cannot overtake it ([ADR 0016](../decisions/0016-hibernation.md)). Since the lock stops all admission, a suspension gets 30 s (`SuspendRetry`) and is then asked for again; one is attempted per session at a time. |
+| `hibernated` → `queued` → `starting` → `running` | A new run arrives. Waking goes through admission like a new session, so hibernation cannot be used to exceed the concurrency caps. If the run is cancelled before the session is admitted, the session is `hibernated` again. |
 | any → `closed` | `POST .../close`, or lifetime exceeded. |
-| `starting` → `error` | Provisioning fails or the relay never attaches. |
+| `starting` → `error` | Provisioning fails or the relay never attaches. A replica that is stopping fails nothing it was still provisioning: the session starts elsewhere. |
 
 **Clocks.** `runTimeoutSeconds` is enforced by the replica holding the relay, with the reaper as backstop. `idleTtlSeconds` and `maxLifetimeSeconds` are enforced by the reaper from database timestamps. The sandbox's `shutdownTime` is a last resort if the orchestrator is down.
 
-**Admission.** Concurrency caps apply to sessions holding a sandbox. Sessions over the cap stay `queued`. A run cancelled while its session is `queued` does not close the session: it keeps its place and becomes `idle` once it has a sandbox. A run accepted for a session that has a sandbox but that no replica starts (cancel grace + stop timeout, plus a margin) fails with `AGENT_LOST` and the session goes to `error`.
+**Admission.** Concurrency caps apply to sessions holding a sandbox. Sessions over the cap stay `queued`. With `TARS_MAX_QUEUED_SESSIONS` set, a new session or the wake of a hibernated one that would exceed it is refused with `429 CONCURRENCY_LIMIT`; the queue is counted under the admission lock, so concurrent requests are counted one at a time. A run cancelled while its session is `queued` does not close the session: it keeps its place and becomes `idle` once it has a sandbox. A run accepted for a session that has a sandbox but that no replica starts (cancel grace + stop timeout, plus a margin) fails with `AGENT_LOST` and the session goes to `error`.
 
 **Reconciliation.** Claims whose session is closed, failed or unknown are deleted, a minute after their creation at the earliest. A session that lost its sandbox is noticed through its relay. **Today** every replica does this; it moves to the leader with [leader election](../data/high-availability.md).
 
 ## Logs
 
-`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API: `brain`, then `hands`, each line prefixed with its container. With `tail` it is the pod's last lines, whichever container wrote them, in the order written. Following (`follow=true` or `Accept: text/event-stream`) streams every container's lines as SSE `log` events. No route into the sandbox is needed.
+`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API: `brain`, then `hands`, each line prefixed with its container. With `tail` it is the pod's last lines, whichever container wrote them, in the order written. Following (`follow=true` or `Accept: text/event-stream`) streams every container's lines as SSE `log` events; a line longer than about 64 KiB is sent in pieces, and a source that fails ends the stream, so the client can follow again. No route into the sandbox is needed.
 
 - Logs exist only while the pod does: nothing after close, hibernation or eviction. The event log is the durable record.
 - Anything a container writes to stdout or stderr is visible to every API client. The runner and Hands must never log credentials. A redaction filter for the harness's stderr in the runner is **not built yet**.
