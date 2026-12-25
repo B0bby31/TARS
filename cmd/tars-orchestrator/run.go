@@ -131,6 +131,8 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var leading func() bool
+	// Closed once the lease, if held, is given up. Nil without an election.
+	var released <-chan struct{}
 	if path := os.Getenv("TARS_WORKSPACES_FILE"); path != "" {
 		workspaces, secrets, err := app.LoadWorkspaces(path, os.Getenv("TARS_INSECURE_WORKSPACES") == "true")
 		if err != nil {
@@ -153,7 +155,7 @@ func run() int {
 		}
 		cfg.Kube, cfg.Profiles, agent = k, profiles, "kubernetes"
 		// One replica at a time reaps, prunes and reconciles claims.
-		leading = leader.Elect(ctx, k.Client, env("TARS_NAMESPACE", "agent-orchestrator"), identity(), logger)
+		leading, released = leader.Start(ctx, k.Client, env("TARS_NAMESPACE", "agent-orchestrator"), identity(), logger, leader.Default)
 		cfg.Engine.Leader = leading
 		if cfg.Workspaces != nil {
 			cfg.Workspaces.Unused = func(p api.Profile) bool { return !profiles.UsesWorkspace(p.Name) }
@@ -223,6 +225,16 @@ func run() int {
 	case <-ctx.Done():
 	}
 	shutDown(a, srv, internal, endStreams, shutdownDelay)
+	if released != nil {
+		// Leaving before the lease is given up makes the others wait for
+		// it to run out. A server that failed has yet to end the election.
+		stop()
+		select {
+		case <-released:
+		case <-time.After(5 * time.Second):
+			logger.Warn("left without giving up the leader lease")
+		}
+	}
 	return code
 }
 
