@@ -302,6 +302,7 @@ func (w *worker) recover() bool {
 	var input agui.RunAgentInput
 	_ = json.Unmarshal(run.Input, &input)
 	w.deadline = *run.DeadlineAt
+	abandoned := false
 	switch {
 	case len(input.Resume) > 0 && w.suspended:
 		// The run was started and its answers never got as far as here.
@@ -310,6 +311,9 @@ func (w *worker) recover() bool {
 		}
 	case len(input.Resume) > 0:
 		w.runID = run.ID
+		// The answers are derived as begin derived them: whether the last
+		// worker's were heard, and what its link noted of them, is not known.
+		abandoned = abandon(answers)
 		for _, a := range answers {
 			_ = w.link.Answer(w.e.ctx, a.requestID, a.reply) // again, if it was heard at all
 		}
@@ -322,10 +326,26 @@ func (w *worker) recover() bool {
 	if w.runID != "" && len(w.asks) > 0 {
 		w.interruptAt = time.Now().Add(w.e.cfg.FlushInterval)
 	}
-	if w.runID != "" && run.CancelRequestedAt != nil {
+	if w.runID != "" && (run.CancelRequestedAt != nil || abandoned) {
 		w.stopTurn()
 	}
 	return true
+}
+
+// abandon makes every answer give its question up if one of them does, and
+// reports whether it did. Abandoning one question abandons the turn: ACP
+// has no way to decline an answer and go on.
+func abandon(answers []answer) bool {
+	abandoned := false
+	for _, a := range answers {
+		abandoned = abandoned || a.reply.Cancelled
+	}
+	if abandoned {
+		for i := range answers {
+			answers[i].reply = Answer{Cancelled: true}
+		}
+	}
+	return abandoned
 }
 
 // unlink stores what the worker has and notes that the session's link is
@@ -543,16 +563,7 @@ func (w *worker) begin(runID string, answers []answer) bool {
 	w.runID, w.open, w.buf = runID, bridge.Open{}, nil
 	w.graceAt, w.flushAt = time.Time{}, time.Time{}
 	if held.End == nil {
-		abandoned := false
-		for _, a := range answers {
-			abandoned = abandoned || a.reply.Cancelled
-		}
-		if abandoned {
-			// Abandoning one question abandons the turn: ACP has no way to
-			// decline an answer and go on.
-			for i := range answers {
-				answers[i].reply = Answer{Cancelled: true}
-			}
+		if abandon(answers) {
 			w.asks = asks
 			w.stopTurn()
 			asks = nil
