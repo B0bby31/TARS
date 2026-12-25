@@ -225,14 +225,47 @@ func cursorParam(r *http.Request) (seq int64, given bool, err error) {
 	return seq, true, nil
 }
 
-// accepts reports whether the request asks for a media type.
-func accepts(r *http.Request, mediaType string) bool {
+// accepts reports whether the request asks for a media type by name, and
+// wants it at least as much as otherwise, the type it gets when it names
+// none. A type weighted q=0 is refused, not asked for. otherwise may be
+// empty, when asking is enough.
+func accepts(r *http.Request, mediaType, otherwise string) bool {
+	want := quality(r, mediaType, false)
+	return want > 0 && (otherwise == "" || want >= quality(r, otherwise, true))
+}
+
+// quality is the weight the request's Accept header gives a media type, 0
+// when it does not accept it. Ranges such as */* count only with ranges; the
+// most specific entry that matches decides (RFC 9110 §12.5.1).
+func quality(r *http.Request, mediaType string, ranges bool) float64 {
+	major, _, _ := strings.Cut(mediaType, "/")
+	best, weight := 0, 0.0
 	for _, part := range strings.Split(r.Header.Get("Accept"), ",") {
-		if t, _, err := mime.ParseMediaType(strings.TrimSpace(part)); err == nil && t == mediaType {
-			return true
+		t, params, err := mime.ParseMediaType(strings.TrimSpace(part))
+		if err != nil {
+			continue
 		}
+		specificity := 0
+		switch {
+		case t == mediaType:
+			specificity = 3
+		case ranges && t == major+"/*":
+			specificity = 2
+		case ranges && t == "*/*":
+			specificity = 1
+		}
+		if specificity <= best {
+			continue
+		}
+		q := 1.0
+		if raw, ok := params["q"]; ok {
+			if q, err = strconv.ParseFloat(raw, 64); err != nil || q < 0 || q > 1 {
+				continue
+			}
+		}
+		best, weight = specificity, q
 	}
-	return false
+	return weight
 }
 
 // readBody reads a bounded request body.

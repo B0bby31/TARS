@@ -37,6 +37,15 @@ func Elect(ctx context.Context, client kubernetes.Interface, namespace, identity
 
 // ElectWith is Elect with a timing of the caller's choosing.
 func ElectWith(ctx context.Context, client kubernetes.Interface, namespace, identity string, logger *slog.Logger, timing Timing) func() bool {
+	leading, _ := Start(ctx, client, namespace, identity, logger, timing)
+	return leading
+}
+
+// Start is ElectWith for a caller that has to know when the election is
+// over: released is closed once ctx is done and the lease, if this replica
+// held it, has been given up. A process that exits before then leaves the
+// lease to run out, and the others without a leader until it has.
+func Start(ctx context.Context, client kubernetes.Interface, namespace, identity string, logger *slog.Logger, timing Timing) (leads func() bool, released <-chan struct{}) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -46,7 +55,9 @@ func ElectWith(ctx context.Context, client kubernetes.Interface, namespace, iden
 		Client:     client.CoordinationV1(),
 		LockConfig: resourcelock.ResourceLockConfig{Identity: identity},
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for ctx.Err() == nil {
 			elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 				Lock: lock, LeaseDuration: timing.Lease, RenewDeadline: timing.Renew, RetryPeriod: timing.Retry,
@@ -74,5 +85,5 @@ func ElectWith(ctx context.Context, client kubernetes.Interface, namespace, iden
 			}
 		}
 	}()
-	return leading.Load
+	return leading.Load, done
 }
