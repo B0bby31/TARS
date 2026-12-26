@@ -51,3 +51,31 @@ func TestKillReplicaWhileAToolCallWaitsForItsInput(t *testing.T) {
 		}
 	}
 }
+
+// TestUsageAcrossHibernation: a harness that loads its session goes on
+// counting where it was. The run that wakes the session is charged what it
+// added, not everything the session has used.
+func TestUsageAcrossHibernation(t *testing.T) {
+	a, srv := startLocal(t)
+	r := &replica{srv: srv, app: a}
+	used := func(in, out int64) fakeharness.Step {
+		return fakeharness.Step{Usage: &fakeharness.Usage{Model: "m", InputTokens: in, OutputTokens: out}}
+	}
+	want := func(run string, in, out float64) {
+		t.Helper()
+		list, _ := r.get(t, "/v1/sessions/nap-use/runs/"+run)["usage"].([]any)
+		if len(list) != 1 {
+			t.Fatalf("run %s has the usage %v", run, list)
+		}
+		if u := list[0].(map[string]any); u["inputTokens"] != in || u["outputTokens"] != out {
+			t.Fatalf("run %s used %v in, %v out; want %v and %v", run, u["inputTokens"], u["outputTokens"], in, out)
+		}
+	}
+	r.stream(t, sleepy("nap-use", "r1", "m1", used(100, 50), fakeharness.Step{Say: "one"}))
+	want("r1", 100, 50)
+	eventually(t, "the session to hibernate", func() bool { return r.status(t, "nap-use") == "hibernated" })
+	r.stream(t, r.next(t, "nap-use", "r2", "m2", used(130, 60), fakeharness.Step{Say: "two"}))
+	want("r2", 30, 10)
+	res := r.call(t, "POST", "/v1/sessions/nap-use/close", nil)
+	res.Body.Close()
+}

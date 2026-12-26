@@ -514,3 +514,118 @@ func TestSeed(t *testing.T) {
 		t.Fatal("the seed was cut inside a character")
 	}
 }
+
+// relayed opens a link over a relay's connection to an agent that answers
+// the handshake: session/load with load, the members of a JSON-RPC answer,
+// and session/new with a session named s. What else the link sends is left
+// in the connection's record.
+func relayed(t *testing.T, setup acplink.Setup, load string) (*acplink.Link, *replay) {
+	t.Helper()
+	r := &replay{frames: make(chan json.RawMessage, 16), sent: make(chan json.RawMessage, 16), closed: make(chan struct{})}
+	rest := make(chan json.RawMessage, 16)
+	go func() {
+		for {
+			select {
+			case raw := <-r.sent:
+				var msg rpc
+				_ = json.Unmarshal(raw, &msg)
+				switch msg.Method {
+				case acp.MethodInitialize:
+					r.frames <- json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`, msg.ID))
+				case acp.MethodSessionLoad:
+					r.frames <- json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,%s}`, msg.ID, load))
+				case acp.MethodSessionNew:
+					r.frames <- json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,%s}`, msg.ID, created))
+				default:
+					rest <- raw
+				}
+			case <-r.closed:
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	l, err := acplink.Open(ctx, r, setup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Close)
+	return l, r
+}
+
+// spend runs a turn in which the agent reports the totals given, one after
+// the other, and returns what the turn was charged and the link's
+// checkpoint after it.
+func spend(t *testing.T, l *acplink.Link, r *replay, run string, totals ...int64) (int64, json.RawMessage) {
+	t.Helper()
+	msg := agui.Message{ID: "m-" + run, Role: "user", Content: agui.Text("go")}
+	if err := l.StartTurn(context.Background(), engine.Turn{RunID: run, Messages: []agui.Message{msg}}); err != nil {
+		t.Fatal(err)
+	}
+	var charged int64 = -1
+	for _, total := range totals {
+		r.frames <- json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":1,"size":2,"cumulativeUsage":{"inputTokens":%d,"outputTokens":0,"totalTokens":%d}}}}`, total, total))
+		sig := signal(t, l)
+		if len(sig.Usage) != 1 || sig.Usage[0].InputTokens == nil {
+			t.Fatalf("run %s: a total of %d was reported as %+v", run, total, sig.Usage)
+		}
+		charged = *sig.Usage[0].InputTokens
+	}
+	r.frames <- json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":"tars-prompt:%s","result":{"stopReason":"end_turn"}}`, run))
+	sig := signal(t, l)
+	if sig.End == nil || len(sig.State) == 0 {
+		t.Fatalf("run %s ended with %+v", run, sig)
+	}
+	return charged, sig.State
+}
+
+// TestUsageAfterLoad: a harness that loads the session it had goes on
+// counting from the total it had, and so does the link that is set up from
+// the state of the one before: a turn is charged what it added. A harness
+// that could not load the session starts a new one, which is counted from
+// nothing.
+func TestUsageAfterLoad(t *testing.T) {
+	first, r := relayed(t, acplink.Setup{Cwd: "/w"}, "")
+	charged, asleep := spend(t, first, r, "r1", 60, 100)
+	if charged != 100 {
+		t.Fatalf("the first turn was charged %d of 100", charged)
+	}
+	loaded := `"result":{}`
+
+	// The total goes on.
+	l, r := relayed(t, acplink.Setup{Cwd: "/w", Rehydrate: asleep}, loaded)
+	if !l.Loaded {
+		t.Fatal("the session was not loaded")
+	}
+	charged, state := spend(t, l, r, "r2", 130)
+	if charged != 30 {
+		t.Errorf("the turn after the load was charged %d, want the 30 it added to 100", charged)
+	}
+	if charged, _ = spend(t, l, r, "r3", 150); charged != 20 {
+		t.Errorf("the turn after that was charged %d, want 20", charged)
+	}
+	// And goes on from a second sleep.
+	l, r = relayed(t, acplink.Setup{Cwd: "/w", Rehydrate: state}, loaded)
+	if charged, _ = spend(t, l, r, "r4", 135); charged != 5 {
+		t.Errorf("the turn after a second load was charged %d, want 5", charged)
+	}
+
+	// The harness loads the session and begins its total again.
+	l, r = relayed(t, acplink.Setup{Cwd: "/w", Rehydrate: asleep}, loaded)
+	if charged, _ = spend(t, l, r, "r2", 20, 45); charged != 45 {
+		t.Errorf("a turn under a total begun again was charged %d, want 45", charged)
+	}
+
+	// The harness has lost the session: the new one owes nothing to the old
+	// total, whether it counts higher or lower.
+	for _, total := range []int64{130, 20} {
+		l, r = relayed(t, acplink.Setup{Cwd: "/w", Rehydrate: asleep}, `"error":{"code":-32002,"message":"session not found"}`)
+		if l.Loaded {
+			t.Fatal("a session that was not there counts as loaded")
+		}
+		if charged, _ = spend(t, l, r, "r2", total); charged != total {
+			t.Errorf("the first turn of a new session was charged %d of %d", charged, total)
+		}
+	}
+}
