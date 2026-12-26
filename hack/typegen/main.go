@@ -684,7 +684,8 @@ func (g *generator) emitUnion(name string, s *node) {
 
 	// The discriminator is the property every member pins to a constant. With
 	// it, a value carries what its variant's own struct would write, and no
-	// more: required lists and maps as [] and {}, and nullable fields as null.
+	// more: the fields the variant declares, its required lists and maps as []
+	// and {}, and its nullable fields as null.
 	disc := ""
 	for _, key := range order {
 		pinned := 0
@@ -703,15 +704,40 @@ func (g *generator) emitUnion(name string, s *node) {
 	if disc == "" {
 		return
 	}
-	var cases []string
-	nulls := false
+	// Members that share a discriminator value cannot be told apart: such a
+	// value may carry the fields of any of them.
+	type variant struct {
+		val    string
+		fields []field
+		has    map[string]bool
+	}
+	var variants []*variant
+	byVal := map[string]*variant{}
 	for _, fs := range memberFields {
-		var val string
-		var fixes []string
+		val := ""
 		for _, f := range fs {
 			if f.json == disc {
 				val = f.constVal
 			}
+		}
+		vr := byVal[val]
+		if vr == nil {
+			vr = &variant{val: val, has: map[string]bool{}}
+			byVal[val] = vr
+			variants = append(variants, vr)
+		}
+		for _, f := range fs {
+			if !vr.has[f.json] {
+				vr.has[f.json] = true
+				vr.fields = append(vr.fields, f)
+			}
+		}
+	}
+	var cases []string
+	nulls := false
+	for _, vr := range variants {
+		var fixes []string
+		for _, f := range vr.fields {
 			m := byName[f.json]
 			goName := exported(f.json)
 			if empty := emptyOf(m.typ, m.conflict); empty != "" && f.required {
@@ -722,19 +748,30 @@ func (g *generator) emitUnion(name string, s *node) {
 				fixes = append(fixes, fmt.Sprintf("\t\tif p.%s == nil {\n\t\t\tnulls = append(nulls, %q)\n\t\t}\n", goName, f.json))
 			}
 		}
-		if len(fixes) > 0 {
-			cases = append(cases, fmt.Sprintf("\tcase %s:\n%s", val, strings.Join(fixes, "")))
+		// The fields of the other variants are left behind, whatever they hold.
+		var keep []string
+		for _, key := range order {
+			if vr.has[key] {
+				keep = append(keep, fmt.Sprintf("%s: v.%s", exported(key), exported(key)))
+			}
+		}
+		selected := ""
+		if len(keep) < len(order) {
+			selected = fmt.Sprintf("\t\tp = plain{%s}\n", strings.Join(keep, ", "))
+		}
+		if selected != "" || len(fixes) > 0 {
+			cases = append(cases, fmt.Sprintf("\tcase %s:\n%s%s", vr.val, selected, strings.Join(fixes, "")))
 		}
 	}
 	if len(cases) == 0 {
 		return
 	}
-	fmt.Fprintf(&g.out, "// MarshalJSON writes what the value's variant calls for: required lists and\n// maps as [] and {}, and its nullable fields as null when unset.\n")
+	fmt.Fprintf(&g.out, "// MarshalJSON writes what the value's variant calls for: the fields it\n// declares and no other variant's, required lists and maps as [] and {}, and\n// its nullable fields as null when unset. A value whose discriminator names no\n// variant is written as it is.\n")
 	fmt.Fprintf(&g.out, "func (v %s) MarshalJSON() ([]byte, error) {\n\ttype plain %s\n\tp := plain(v)\n", name, name)
 	if nulls {
 		fmt.Fprintf(&g.out, "\tvar nulls []string\n")
 	}
-	fmt.Fprintf(&g.out, "\tswitch p.%s {\n%s\t}\n", exported(disc), strings.Join(cases, ""))
+	fmt.Fprintf(&g.out, "\tswitch v.%s {\n%s\t}\n", exported(disc), strings.Join(cases, ""))
 	if !nulls {
 		fmt.Fprintf(&g.out, "\treturn json.Marshal(p)\n}\n\n")
 		return

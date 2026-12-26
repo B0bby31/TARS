@@ -137,3 +137,34 @@ Thing:
 		}
 	}
 }
+
+// A union value writes the fields its variant declares and no other
+// variant's: an empty list that one variant requires is not another's.
+func TestUnionOmitsFieldsOfOtherVariants(t *testing.T) {
+	if got := marshal(t, agui.RunFinishedOutcome{Type: "success", Interrupts: []agui.Interrupt{}}); got != `{"type":"success"}` {
+		t.Errorf("success with another variant's empty list = %s", got)
+	}
+	if got := marshal(t, agui.RunFinishedOutcome{Type: "interrupt", Interrupts: []agui.Interrupt{}, PendingToolCallIds: []string{"c"}}); got != `{"type":"interrupt","interrupts":[]}` {
+		t.Errorf("interrupt = %s", got)
+	}
+	if got := marshal(t, agui.RunFinishedOutcome{Type: "success", PendingToolCallIds: []string{"c"}}); got != `{"type":"success","pendingToolCallIds":["c"]}` {
+		t.Errorf("success keeps its own list: %s", got)
+	}
+	if got := marshal(t, agui.Event{Type: agui.EventTypeRunStarted, ThreadID: "t", RunID: "r", Messages: []agui.Message{}, Patch: []agui.JsonPatchOperation{}}); got != `{"type":"RUN_STARTED","threadId":"t","runId":"r"}` {
+		t.Errorf("RUN_STARTED with other variants' empty lists = %s", got)
+	}
+	// Scalars and objects of other variants stay behind as well.
+	if got := marshal(t, agui.Event{Type: agui.EventTypeTextMessageEnd, MessageID: "m", Delta: json.RawMessage(`"x"`), ToolCallID: "c", StepName: "s"}); got != `{"type":"TEXT_MESSAGE_END","messageId":"m"}` {
+		t.Errorf("TEXT_MESSAGE_END with other variants' fields = %s", got)
+	}
+	if got := marshal(t, agui.JsonPatchOperation{Op: "remove", Path: "/a", From: "/b", Value: json.RawMessage(`1`)}); got != `{"op":"remove","path":"/a"}` {
+		t.Errorf("remove = %s", got)
+	}
+	if got := marshal(t, api.FleetEvent{Seq: 1, Type: "run.updated", SessionID: "s", RunID: "r", Status: "running", ArtifactID: "a", Name: "n"}); strings.Contains(got, "artifactId") || strings.Contains(got, "name") {
+		t.Errorf("run.updated with an artifact's fields = %s", got)
+	}
+	// A discriminator that names no variant has nothing to select by.
+	if got := marshal(t, agui.RunFinishedOutcome{Type: "later", PendingToolCallIds: []string{"c"}}); got != `{"type":"later","pendingToolCallIds":["c"]}` {
+		t.Errorf("an unknown variant = %s", got)
+	}
+}
