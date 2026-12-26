@@ -236,6 +236,14 @@ func checkInvalidInput(ctx context.Context, e *Env) error {
 	invalid("forwardedProps: null", map[string]any{"threadId": "conformance-invalid-3", "runId": "r1", "messages": []any{message}, "forwardedProps": nil})
 	invalid("a message with an unknown role", map[string]any{"threadId": "conformance-invalid-4", "runId": "r1",
 		"messages": []any{map[string]any{"id": "m1", "role": "narrator", "content": "x"}}})
+	for what, part := range map[string]map[string]any{
+		"a text part without text":           {"type": "text"},
+		"a text part whose text is a number": {"type": "text", "text": 5},
+		"an image part without a source":     {"type": "image"},
+	} {
+		invalid(what, map[string]any{"threadId": "conformance-invalid-part", "runId": "r1",
+			"messages": []any{map[string]any{"id": "m1", "role": "user", "content": []any{part}}}})
+	}
 	invalid("session options of the wrong type", map[string]any{"threadId": "conformance-invalid-5", "runId": "r1", "messages": []any{message},
 		"forwardedProps": map[string]any{"session": map[string]any{"lifecycle": map[string]any{"idleTtlSeconds": "soon"}}}})
 
