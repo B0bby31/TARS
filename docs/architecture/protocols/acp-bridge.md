@@ -42,7 +42,7 @@ An HTTP or SSE server the harness's `mcpCapabilities` do not offer fails the set
 
 ## Runs and prompt turns
 
-AG-UI sends the full `messages` history with every run; a live ACP session wants only the new content. The orchestrator keeps the canonical message list in PostgreSQL and validates each request against it by id and order.
+AG-UI sends the full `messages` history with every run; a live ACP session wants only the new content. The orchestrator keeps the canonical message list in PostgreSQL and validates each request against it by id and order. Content given as parts is checked per part variant: members the variant does not define are stripped before anything is stored, and a part of an unknown type, or a media part whose source is of an unknown type, is dropped.
 
 | Case | Behaviour |
 | --- | --- |
@@ -71,14 +71,14 @@ AG-UI sends the full `messages` history with every run; a live ACP session wants
 
 Details ACP leaves open:
 
-- **Tool arguments are sent once.** AG-UI arguments can only be appended to, while a harness may revise `rawInput`. `TOOL_CALL_ARGS` and `TOOL_CALL_END` are emitted when the harness fills the input in after announcing the call, when the call starts running with its input known, or when it ends, whichever is first. An empty object is an input not yet known. Later revisions are dropped.
+- **A tool call is published whole, once.** AG-UI arguments can only be appended to, while a harness may revise `rawInput`. `TOOL_CALL_START`, `TOOL_CALL_ARGS` and `TOOL_CALL_END` are emitted together once the arguments are final: when the harness fills the input in after announcing the call, when the call starts running with its input known, when it ends, when it gets a permission request of its own, or when the turn ends, whichever is first. Until then the call is not in the stream, so a tool call is never left open. An empty object is an input not yet known. Later revisions are dropped.
 - **Tool names.** ACP has titles, not names. `toolCallName` is the harness's own name where it gives one, else the title.
 - **Message ids** are the harness's when it names its chunks and has not used the id before; otherwise the orchestrator's.
 - **Only text reaches a message.** Other content blocks in a chunk are dropped; in a tool result, a diff, an image, audio, a resource, a terminal or a session becomes a one-line note.
 - **Stop reasons.** `end_turn` ends the run as `success`, `cancelled` as cancelled. `refusal`, `max_tokens`, `max_turn_requests` and any unknown reason end it as `RUN_ERROR`, as a JSON-RPC error does.
-- **Usage** is read from `cumulativeUsage` in `usage_update`, the session's running total. Each turn is charged what it added, also across a total the harness starts again. A harness that counts the turn itself on the prompt response, as `claude-agent-acp` does, is taken at its word instead; neither field is in ACP v1.
+- **Usage** is read from `cumulativeUsage` in `usage_update`, the session's running total. Each turn is charged what it added, also across a total the harness starts again. After a successful `session/load` the total continues from what the previous link stored; a new session counts from zero. A harness that counts the turn itself on the prompt response, as `claude-agent-acp` does, is taken at its word instead; neither field is in ACP v1.
 
-The translator tracks open messages and tool calls so it can close them in order on cancel, timeout or failure. That state is persisted with the events, so another replica can take over mid-message.
+The translator tracks open messages, so it can close them in order on cancel, timeout or failure, and the tool calls announced but not yet published. That state is persisted with the events, so another replica can take over mid-message.
 
 ACP can carry file diffs, but harnesses emit them only for their own edit tools. While edits are MCP calls to Hands, no diffs arrive ([open questions](../open-questions.md#2-workspace-changes-are-not-in-the-api)).
 
@@ -92,7 +92,7 @@ ACP can carry file diffs, but harnesses emit them only for their own edit tools.
 - **Refused requests.** A permission request that is malformed or has no options is answered `-32602` and never becomes an interrupt.
 - **Answers.** `responseSchema` is generated from the ACP `options`: the payload is `{ "optionId": "..." }`, and the options with their kinds are in the interrupt's `metadata`. A payload outside the schema is refused with `422` before anything reaches the harness.
 - **Abandoning.** `cancelled` on any interrupt cancels the turn: `session/cancel`, then ACP's `cancelled` outcome for every open request. The resuming run ends `cancelled`, every interrupt it resumed is recorded as cancelled whatever was answered, and the session goes on. ACP has no way to decline an answer and continue. A resuming run cancelled while still queued gives the turn up the same way, and no other turn starts until the agent has stopped.
-- **Before the question.** The request's own tool call is translated first and its arguments closed, with open text and reasoning, so the interrupted run is complete by itself. Other calls keep their arguments open. The call's result arrives in a later run.
+- **Before the question.** The request's own tool call is published first, and open text and reasoning are closed, so the interrupted run is complete by itself. Other announced calls are not published yet: each appears whole in the run its arguments arrive in. The call's result arrives in a later run.
 - **Several questions.** Requests that arrive within one flush interval end the run together. One that arrives while the session already waits is held with the other output and ends the resuming run with a new interrupt.
 - **Expiry.** `TARS_INTERRUPT_TTL_SECONDS` sets `expiresAt`; unset, an interrupt lasts as long as its session. A session that ends cancels its interrupts.
 - **Usage** a harness reports per turn is split over the runs of that turn.

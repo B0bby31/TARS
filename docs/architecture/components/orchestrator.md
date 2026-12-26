@@ -67,7 +67,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 | Transition | Cause |
 | --- | --- |
 | → `queued` | `POST /v1/sessions` with a new `threadId`. |
-| `queued` → `starting` | Admission: a replica counts the sessions holding a sandbox and claims the oldest queued one, under one advisory lock, held on a connection outside the pool, so the cap holds across replicas, and creates a `SandboxClaim`. |
+| `queued` → `starting` | Admission: a replica counts the sessions holding a sandbox and claims the oldest queued one, under one advisory lock, held on a connection outside the pool, so the cap holds across replicas, and creates a `SandboxClaim`. It puts a start claim on the session and renews it while the session is `starting`. |
 | `starting` → `running` | The claimed sandbox's relay is attached; workspace prepared; ACP handshake; first prompt sent. |
 | `running` → `idle` / `closed` | The prompt turn ends. With `idleTtlSeconds: 0` the session closes. |
 | `running` → `awaiting_interrupt` | A permission request arrives. |
@@ -75,7 +75,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 | `idle` → `hibernated` / `closed` | The reaper applies `onIdle`. Hibernating suspends the sandbox, under the admission lock so that a wake cannot overtake it ([ADR 0016](../decisions/0016-hibernation.md)). Since the lock stops all admission, a suspension gets 30 s (`SuspendRetry`) and is then asked for again; one is attempted per session at a time. |
 | `hibernated` → `queued` → `starting` → `running` | A new run arrives. Waking goes through admission like a new session, so hibernation cannot be used to exceed the concurrency caps. If the run is cancelled before the session is admitted, the session is `hibernated` again. |
 | any → `closed` | `POST .../close`, or lifetime exceeded. |
-| `starting` → `error` | Provisioning fails or the relay never attaches. A replica that is stopping fails nothing it was still provisioning: the session starts elsewhere. |
+| `starting` → `error` | Provisioning fails or the relay never attaches. A replica that is stopping fails nothing it was still provisioning: it gives its start claim up, and another replica's admission pass provisions again at once. After a crash that happens once the claim has gone 15 s (`StartLease`) without renewal. The startup timeout (5 min) still bounds the whole start. |
 
 **Clocks.** `runTimeoutSeconds` is enforced by the replica holding the relay, with the reaper as backstop. `idleTtlSeconds` and `maxLifetimeSeconds` are enforced by the reaper from database timestamps. The sandbox's `shutdownTime` is a last resort if the orchestrator is down.
 
@@ -85,7 +85,7 @@ State machines are defined in [api-spec.md §3.4–3.5](../../api/api-spec.md). 
 
 ## Logs
 
-`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API: `brain`, then `hands`, each line prefixed with its container. With `tail` it is the pod's last lines, whichever container wrote them, in the order written. Following (`follow=true` or `Accept: text/event-stream`) streams every container's lines as SSE `log` events; a line longer than about 64 KiB is sent in pieces, and a source that fails ends the stream, so the client can follow again. No route into the sandbox is needed.
+`GET .../logs` reads the sandbox pod's container logs through the Kubernetes API: `brain`, then `hands`, each line prefixed with its container. With `tail` it is the pod's last lines, whichever container wrote them, in the order written. Following (`follow=true` or `Accept: text/event-stream`) streams every container's lines as SSE `log` events; a line longer than about 64 KiB is sent in pieces, characters kept whole, and one container's log failing ends the stream, so the client can follow again. No route into the sandbox is needed.
 
 - Logs exist only while the pod does: nothing after close, hibernation or eviction. The event log is the durable record.
 - Anything a container writes to stdout or stderr is visible to every API client. The runner and Hands must never log credentials. A redaction filter for the harness's stderr in the runner is **not built yet**.
