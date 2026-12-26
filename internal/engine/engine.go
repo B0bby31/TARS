@@ -14,9 +14,11 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/b0bby31/tars/internal/bridge"
+	"github.com/b0bby31/tars/internal/ids"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
@@ -133,6 +135,10 @@ type Config struct {
 	Leader func() bool
 	// StartupTimeout is how long a session may stay in starting.
 	StartupTimeout time.Duration
+	// StartLease is how long a replica's claim on a session it is starting
+	// holds without being renewed. After that another replica starts the
+	// session in its place.
+	StartLease time.Duration
 	// SuspendRetry is how long after a suspension that did not happen it
 	// is asked for again, and how long one attempt may take.
 	SuspendRetry time.Duration
@@ -176,6 +182,7 @@ func (c *Config) defaults() {
 	}
 	def(&c.RelayGrace, time.Minute)
 	def(&c.StartupTimeout, 5*time.Minute)
+	def(&c.StartLease, 15*time.Second)
 	def(&c.SuspendRetry, 30*time.Second)
 	def(&c.ReapInterval, time.Second)
 	def(&c.PollInterval, 2*time.Second)
@@ -192,7 +199,9 @@ func (c *Config) defaults() {
 
 // Engine is the session engine of one replica.
 type Engine struct {
-	cfg      Config
+	cfg Config
+	// id names this replica in the claims it puts on what it starts.
+	id       string
 	store    store.Store
 	profiles Profiles
 	runtime  Runtime
@@ -202,7 +211,11 @@ type Engine struct {
 	workers map[string]*worker
 	// hibernating are the sessions being put to sleep right now.
 	hibernating map[string]bool
-	stopped     bool
+	// starting are the sessions this replica is starting right now.
+	starting map[string]*startWatch
+	stopped  bool
+	// crashed is set by Abort: nothing is given up in an orderly way.
+	crashed atomic.Bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -217,8 +230,8 @@ func New(st store.Store, profiles Profiles, rt Runtime, cfg Config) *Engine {
 	// bring it back.
 	_, cfg.Capabilities.Hibernation = rt.(Suspender)
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{cfg: cfg, store: st, profiles: profiles, runtime: rt, log: cfg.Logger,
-		workers: map[string]*worker{}, hibernating: map[string]bool{}, ctx: ctx, cancel: cancel}
+	return &Engine{cfg: cfg, id: ids.New("replica"), store: st, profiles: profiles, runtime: rt, log: cfg.Logger,
+		workers: map[string]*worker{}, hibernating: map[string]bool{}, starting: map[string]*startWatch{}, ctx: ctx, cancel: cancel}
 }
 
 // Store returns the engine's store.
@@ -305,6 +318,7 @@ func (e *Engine) stop(graceful bool) {
 	}
 	e.mu.Unlock()
 	if !graceful {
+		e.crashed.Store(true)
 		e.cancel()
 	}
 	for _, w := range workers {
