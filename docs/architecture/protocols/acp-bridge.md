@@ -85,6 +85,8 @@ ACP can carry file diffs, but harnesses emit them only for their own edit tools.
 | `queued` | Never reaches the Brain. `RUN_STARTED` then `RUN_FINISHED (cancelled)` are appended. |
 | `running` | Send `session/cancel`, close open messages and tool calls, append `RUN_FINISHED (cancelled)`. After a grace period the run is closed regardless and late updates are dropped. |
 
+A run that times out is ended the same way, with `RUN_ERROR (RUN_TIMEOUT)`. In both cases the next run waits until the harness has ended its old turn; a harness that never does puts the session into `error`.
+
 `POST .../close` cancels any active run, then deletes the sandbox claim.
 
 ## Structured results

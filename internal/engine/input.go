@@ -1,0 +1,183 @@
+package engine
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+
+	"github.com/b0bby31/tars/pkg/agui"
+	"github.com/b0bby31/tars/pkg/api"
+)
+
+// Request is a validated POST /v1/sessions body.
+type Request struct {
+	Input   agui.RunAgentInput
+	Options api.SessionOptions
+	// Hash identifies the body, whatever its key order or spacing.
+	Hash string
+}
+
+var threadIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+var messageRoles = map[string]bool{
+	"developer": true, "system": true, "assistant": true, "user": true, "tool": true, "activity": true, "reasoning": true,
+}
+
+// typeError turns a decoding failure into a 422 naming the field.
+func typeError(err error) *Error {
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) && te.Field != "" {
+		return invalid("%s has the wrong type: expected %s", te.Field, te.Type)
+	}
+	return invalid("the request body is not a valid RunAgentInput: %v", err)
+}
+
+// ParseRequest validates a RunAgentInput. As AG-UI requires, only malformed
+// known members are rejected; unknown ones are dropped.
+func ParseRequest(body []byte) (*Request, error) {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(body, &members); err != nil {
+		var te *json.UnmarshalTypeError
+		if errors.As(err, &te) {
+			return nil, invalid("the request body must be a JSON object")
+		}
+		return nil, Errorf(http.StatusBadRequest, api.CodeInvalidInput, "the request body is not valid JSON: %v", err)
+	}
+	if members == nil {
+		return nil, invalid("the request body must be a JSON object")
+	}
+	req := &Request{}
+	if err := json.Unmarshal(body, &req.Input); err != nil {
+		return nil, typeError(err)
+	}
+	in := &req.Input
+	if !threadIDPattern.MatchString(in.ThreadID) {
+		return nil, invalid("threadId must match %s", threadIDPattern)
+	}
+	if in.RunID == "" || len(in.RunID) > 256 {
+		return nil, invalid("runId must be a string of 1 to 256 characters")
+	}
+	if v := in.ProtocolVersion; v != "" && v != "1" && !strings.HasPrefix(v, "1.") {
+		return nil, invalid("protocolVersion %q is not supported; this backend speaks AG-UI 1.0", v)
+	}
+	if raw, ok := members["messages"]; !ok || isNull(raw) {
+		return nil, invalid("messages is required")
+	}
+
+	// Activity messages are never part of the conversation.
+	kept := make([]agui.Message, 0, len(in.Messages))
+	seen := map[string]bool{}
+	for i, m := range in.Messages {
+		switch {
+		case m.ID == "":
+			return nil, invalid("messages[%d].id is required", i)
+		case !messageRoles[m.Role]:
+			return nil, invalid("messages[%d].role %q is not an AG-UI role", i, m.Role)
+		case seen[m.ID]:
+			return nil, invalid("messages[%d].id %q is used twice", i, m.ID)
+		case m.Role == "tool" && m.ToolCallID == "":
+			return nil, invalid("messages[%d].toolCallId is required for a tool message", i)
+		}
+		seen[m.ID] = true
+		if m.Role == "activity" {
+			continue
+		}
+		if len(m.Content) > 0 && !isNull(m.Content) {
+			first := bytes.TrimSpace(m.Content)[0]
+			if first != '"' && !(first == '[' && m.Role == "user") {
+				return nil, invalid("messages[%d].content has the wrong type", i)
+			}
+		} else if m.Role == "user" || m.Role == "system" || m.Role == "developer" || m.Role == "tool" {
+			return nil, invalid("messages[%d].content is required", i)
+		}
+		kept = append(kept, m)
+	}
+	in.Messages = kept
+
+	seenInterrupts := map[string]bool{}
+	for i, r := range in.Resume {
+		switch {
+		case r.InterruptID == "":
+			return nil, invalid("resume[%d].interruptId is required", i)
+		case r.Status != "resolved" && r.Status != "cancelled":
+			return nil, invalid("resume[%d].status must be \"resolved\" or \"cancelled\"", i)
+		case seenInterrupts[r.InterruptID]:
+			return nil, invalid("resume[%d].interruptId %q is used twice", i, r.InterruptID)
+		}
+		seenInterrupts[r.InterruptID] = true
+	}
+
+	if raw, ok := members["forwardedProps"]; ok {
+		if isNull(raw) {
+			return nil, invalid("forwardedProps must not be null")
+		}
+		var props map[string]json.RawMessage
+		if json.Unmarshal(raw, &props) == nil {
+			if session, ok := props["session"]; ok && !isNull(session) {
+				if err := json.Unmarshal(session, &req.Options); err != nil {
+					return nil, invalid("forwardedProps.session is not valid: %v", err)
+				}
+			}
+		}
+	}
+	if l := req.Options.Lifecycle; l != nil && l.OnIdle != "" && l.OnIdle != api.OnIdleClose && l.OnIdle != api.OnIdleHibernate {
+		return nil, invalid("forwardedProps.session.lifecycle.onIdle must be \"close\" or \"hibernate\"")
+	}
+	if w := req.Options.Workspace; w != nil && w.WorkspaceID == "" {
+		return nil, invalid("forwardedProps.session.workspace.workspaceId is required")
+	}
+
+	var canonical any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&canonical); err != nil {
+		return nil, invalid("the request body is not valid JSON: %v", err)
+	}
+	sorted, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(sorted)
+	req.Hash = hex.EncodeToString(sum[:])
+	return req, nil
+}
+
+func isNull(raw json.RawMessage) bool { return string(bytes.TrimSpace(raw)) == "null" }
+
+// resolveLifecycle applies the profile's defaults and limits to the options.
+func resolveLifecycle(limits api.ProfileLimits, o *api.SessionOptionsLifecycle) (api.Lifecycle, *Error) {
+	l := api.Lifecycle{
+		RunTimeoutSeconds:  limits.DefaultRunTimeoutSeconds,
+		IdleTTLSeconds:     limits.DefaultIdleTTLSeconds,
+		MaxLifetimeSeconds: limits.MaxLifetimeSeconds,
+		OnIdle:             api.OnIdleClose,
+	}
+	if o == nil {
+		return l, nil
+	}
+	if v := o.RunTimeoutSeconds; v != nil {
+		if *v < 1 || *v > limits.MaxRunTimeoutSeconds {
+			return l, invalid("lifecycle.runTimeoutSeconds must be between 1 and %d for this profile", limits.MaxRunTimeoutSeconds)
+		}
+		l.RunTimeoutSeconds = *v
+	}
+	if v := o.IdleTTLSeconds; v != nil {
+		if *v < 0 || *v > limits.MaxIdleTTLSeconds {
+			return l, invalid("lifecycle.idleTtlSeconds must be between 0 and %d for this profile", limits.MaxIdleTTLSeconds)
+		}
+		l.IdleTTLSeconds = *v
+	}
+	if v := o.MaxLifetimeSeconds; v != nil {
+		if *v < 1 {
+			return l, invalid("lifecycle.maxLifetimeSeconds must be at least 1")
+		}
+		// The profile's limit caps the request rather than refusing it.
+		l.MaxLifetimeSeconds = min(*v, limits.MaxLifetimeSeconds)
+	}
+	if o.OnIdle != "" {
+		l.OnIdle = o.OnIdle
+	}
+	return l, nil
+}

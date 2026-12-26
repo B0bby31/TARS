@@ -1,0 +1,589 @@
+// Package memory is the in-memory store, for tests and for running without a
+// database. It has the same transactional behaviour as the PostgreSQL store.
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/pkg/agui"
+	"github.com/b0bby31/tars/pkg/api"
+)
+
+type sessionData struct {
+	session    *store.Session
+	runs       map[string]*store.Run
+	events     []store.Event
+	messages   []store.Message
+	commands   []store.Command
+	interrupts map[string]*store.Interrupt
+}
+
+// Store is an in-memory store.Store.
+type Store struct {
+	mu          sync.Mutex
+	sessions    map[string]*sessionData
+	fleet       []store.FleetEvent
+	fleetHead   int64
+	idempotency map[string]store.IdempotencyRecord
+
+	admission sync.Mutex
+	hub       *store.Hub
+}
+
+// New returns an empty store.
+func New() *Store {
+	return &Store{
+		sessions:    map[string]*sessionData{},
+		idempotency: map[string]store.IdempotencyRecord{},
+		hub:         store.NewHub(),
+	}
+}
+
+var _ store.Store = (*Store)(nil)
+
+func idemKey(principal, path, key string) string { return principal + "\x00" + path + "\x00" + key }
+
+// tx stages one change. Nothing is visible until commit.
+type tx struct {
+	st   *Store
+	id   string
+	base *sessionData // nil when the session does not exist
+
+	session     *store.Session
+	sessionPut  bool
+	runs        map[string]*store.Run
+	events      []store.Event
+	nextSeq     int64
+	messages    []store.Message
+	messagesSet bool
+	commands    []store.Command
+	commandsSet bool
+	interrupts  map[string]*store.Interrupt
+	fleet       []stagedFleet
+	idempotency []store.IdempotencyRecord
+}
+
+type stagedFleet struct {
+	typ   string
+	build func(seq int64) json.RawMessage
+}
+
+func (t *tx) Session() *store.Session { return t.session }
+
+func (t *tx) PutSession(s *store.Session) {
+	t.session = s
+	t.sessionPut = true
+}
+
+func (t *tx) Run(runID string) (*store.Run, error) {
+	if r, ok := t.runs[runID]; ok {
+		return r, nil
+	}
+	if t.base != nil {
+		if r, ok := t.base.runs[runID]; ok {
+			return r.Clone(), nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func (t *tx) PutRun(r *store.Run) { t.runs[r.ID] = r }
+
+func (t *tx) AppendEvent(runID string, typ agui.EventType, payload json.RawMessage) int64 {
+	seq := t.nextSeq
+	t.nextSeq++
+	t.events = append(t.events, store.Event{SessionID: t.id, Seq: seq, RunID: runID, Type: typ, Payload: payload})
+	return seq
+}
+
+// loadMessages copies the conversation on first use; messages are few
+// compared with events.
+func (t *tx) loadMessages() {
+	if t.messagesSet {
+		return
+	}
+	t.messagesSet = true
+	if t.base != nil {
+		t.messages = make([]store.Message, len(t.base.messages))
+		for i, m := range t.base.messages {
+			t.messages[i] = store.CloneMessage(m)
+		}
+	}
+}
+
+func (t *tx) MessageIndex() ([]store.MessageRef, error) {
+	if !t.messagesSet && t.base != nil {
+		refs := make([]store.MessageRef, len(t.base.messages))
+		for i, m := range t.base.messages {
+			refs[i] = store.RefOf(m.Message)
+		}
+		return refs, nil
+	}
+	refs := make([]store.MessageRef, len(t.messages))
+	for i, m := range t.messages {
+		refs[i] = store.RefOf(m.Message)
+	}
+	return refs, nil
+}
+
+func (t *tx) InsertMessage(m store.Message, after string) error {
+	t.loadMessages()
+	at := len(t.messages)
+	if after != "" {
+		at = -1
+		for i := range t.messages {
+			if t.messages[i].Message.ID == after {
+				at = i + 1
+			}
+		}
+		if at < 0 {
+			return store.ErrNotFound
+		}
+	}
+	t.messages = append(t.messages, store.Message{})
+	copy(t.messages[at+1:], t.messages[at:])
+	t.messages[at] = store.CloneMessage(m)
+	return nil
+}
+
+func (t *tx) UpdateMessage(id string, mutate func(*agui.Message)) error {
+	t.loadMessages()
+	for i := range t.messages {
+		if t.messages[i].Message.ID == id {
+			mutate(&t.messages[i].Message)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+func (t *tx) Messages() ([]store.Message, error) {
+	t.loadMessages()
+	out := make([]store.Message, len(t.messages))
+	for i, m := range t.messages {
+		out[i] = store.CloneMessage(m)
+	}
+	return out, nil
+}
+
+func (t *tx) loadCommands() {
+	if t.commandsSet {
+		return
+	}
+	t.commandsSet = true
+	if t.base != nil {
+		t.commands = append([]store.Command(nil), t.base.commands...)
+	}
+}
+
+func (t *tx) PutCommand(c store.Command) {
+	t.loadCommands()
+	t.commands = append(t.commands, c)
+}
+
+func (t *tx) Commands() ([]store.Command, error) {
+	t.loadCommands()
+	return append([]store.Command(nil), t.commands...), nil
+}
+
+func (t *tx) DeleteCommand(id string) {
+	t.loadCommands()
+	kept := t.commands[:0]
+	for _, c := range t.commands {
+		if c.ID != id {
+			kept = append(kept, c)
+		}
+	}
+	t.commands = kept
+}
+
+func (t *tx) PutInterrupt(i *store.Interrupt) { t.interrupts[i.ID] = i }
+
+func (t *tx) Interrupts(status string) ([]*store.Interrupt, error) {
+	seen := map[string]bool{}
+	var out []*store.Interrupt
+	for id, i := range t.interrupts {
+		seen[id] = true
+		if status == "" || i.Status == status {
+			out = append(out, i)
+		}
+	}
+	if t.base != nil {
+		for id, i := range t.base.interrupts {
+			if !seen[id] && (status == "" || i.Status == status) {
+				out = append(out, i.Clone())
+			}
+		}
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if !out[a].CreatedAt.Equal(out[b].CreatedAt) {
+			return out[a].CreatedAt.Before(out[b].CreatedAt)
+		}
+		return out[a].ID < out[b].ID
+	})
+	return out, nil
+}
+
+func (t *tx) AppendFleet(typ string, build func(seq int64) json.RawMessage) {
+	t.fleet = append(t.fleet, stagedFleet{typ: typ, build: build})
+}
+
+func (t *tx) Idempotency(principal, path, key string) (*store.IdempotencyRecord, error) {
+	for _, rec := range t.idempotency {
+		if rec.Principal == principal && rec.Path == path && rec.Key == key {
+			c := rec
+			return &c, nil
+		}
+	}
+	if rec, ok := t.st.idempotency[idemKey(principal, path, key)]; ok && rec.ExpiresAt.After(time.Now()) {
+		return &rec, nil
+	}
+	return nil, store.ErrNotFound
+}
+
+func (t *tx) PutIdempotency(rec store.IdempotencyRecord) { t.idempotency = append(t.idempotency, rec) }
+
+func (t *tx) CountChildren() (int, error) {
+	n := 0
+	for _, d := range t.st.sessions {
+		if d.session.ParentID == t.id {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// WithSession implements store.Store.
+func (st *Store) WithSession(ctx context.Context, sessionID string, fn func(store.SessionTx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	st.mu.Lock()
+	t := &tx{st: st, id: sessionID, base: st.sessions[sessionID], nextSeq: 1,
+		runs: map[string]*store.Run{}, interrupts: map[string]*store.Interrupt{}}
+	if t.base != nil {
+		t.session = t.base.session.Clone()
+		t.nextSeq = t.session.NextSeq
+	}
+	if err := fn(t); err != nil {
+		st.mu.Unlock()
+		return err
+	}
+	topics := st.commit(t)
+	st.mu.Unlock()
+	for _, topic := range topics {
+		st.hub.Wake(topic)
+	}
+	return nil
+}
+
+// commit applies a transaction. The caller holds st.mu.
+func (st *Store) commit(t *tx) []string {
+	var topics []string
+	d := t.base
+	if d == nil {
+		if !t.sessionPut {
+			return nil // nothing can exist without its session
+		}
+		d = &sessionData{runs: map[string]*store.Run{}, interrupts: map[string]*store.Interrupt{}}
+		st.sessions[t.id] = d
+	}
+	if t.session != nil {
+		t.session.NextSeq = t.nextSeq
+		d.session = t.session.Clone()
+		if d.session.Status == api.SessionStatusQueued {
+			topics = append(topics, store.TopicAdmission)
+		}
+	}
+	for id, r := range t.runs {
+		d.runs[id] = r.Clone()
+	}
+	if len(t.events) > 0 {
+		d.events = append(d.events, t.events...)
+		topics = append(topics, store.TopicSessionEvents(t.id))
+	}
+	if t.messagesSet {
+		d.messages = t.messages
+	}
+	if t.commandsSet {
+		if len(t.commands) > 0 {
+			topics = append(topics, store.TopicSessionCommands(t.id))
+		}
+		d.commands = append([]store.Command(nil), t.commands...)
+	}
+	for id, i := range t.interrupts {
+		d.interrupts[id] = i.Clone()
+	}
+	for _, rec := range t.idempotency {
+		st.idempotency[idemKey(rec.Principal, rec.Path, rec.Key)] = rec
+	}
+	for _, f := range t.fleet {
+		st.fleetHead++
+		st.fleet = append(st.fleet, store.FleetEvent{Seq: st.fleetHead, Type: f.typ, SessionID: t.id, Payload: f.build(st.fleetHead)})
+	}
+	if len(t.fleet) > 0 {
+		topics = append(topics, store.TopicFleet)
+	}
+	return topics
+}
+
+// WithAdmission implements store.Store.
+func (st *Store) WithAdmission(ctx context.Context, fn func() error) error {
+	st.admission.Lock()
+	defer st.admission.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+// GetSession implements store.Store.
+func (st *Store) GetSession(_ context.Context, sessionID string) (*store.Session, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d, ok := st.sessions[sessionID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return d.session.Clone(), nil
+}
+
+// ListSessions implements store.Store.
+func (st *Store) ListSessions(_ context.Context, f store.SessionFilter, p store.Page) ([]*store.Session, int64, string, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var all []*store.Session
+	for _, d := range st.sessions {
+		if store.MatchSession(d.session, f) {
+			all = append(all, d.session)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return store.NewerSession(all[i], all[j]) })
+	page, next, err := store.PageByTime(all, p, func(s *store.Session) (time.Time, string) { return s.CreatedAt, s.ID })
+	if err != nil {
+		return nil, 0, "", err
+	}
+	out := make([]*store.Session, len(page))
+	for i, s := range page {
+		out[i] = s.Clone()
+	}
+	return out, st.fleetHead, next, nil
+}
+
+// CountSessions implements store.Store.
+func (st *Store) CountSessions(_ context.Context, statuses ...api.SessionStatus) (int, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	n := 0
+	for _, d := range st.sessions {
+		for _, s := range statuses {
+			if d.session.Status == s {
+				n++
+				break
+			}
+		}
+	}
+	return n, nil
+}
+
+// QueuedSessions implements store.Store.
+func (st *Store) QueuedSessions(_ context.Context, limit int) ([]string, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var queued []*store.Session
+	for _, d := range st.sessions {
+		if d.session.Status == api.SessionStatusQueued {
+			queued = append(queued, d.session)
+		}
+	}
+	sort.Slice(queued, func(i, j int) bool {
+		a, b := queued[i], queued[j]
+		at, bt := a.CreatedAt, b.CreatedAt
+		if a.QueuedAt != nil {
+			at = *a.QueuedAt
+		}
+		if b.QueuedAt != nil {
+			bt = *b.QueuedAt
+		}
+		if !at.Equal(bt) {
+			return at.Before(bt)
+		}
+		return a.ID < b.ID
+	})
+	var ids []string
+	for _, s := range queued {
+		if limit > 0 && len(ids) >= limit {
+			break
+		}
+		ids = append(ids, s.ID)
+	}
+	return ids, nil
+}
+
+// DueSessions implements store.Store.
+func (st *Store) DueSessions(_ context.Context, now time.Time, limit int) ([]string, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var ids []string
+	for id, d := range st.sessions {
+		if d.session.NextDeadlineAt != nil && !d.session.NextDeadlineAt.After(now) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	if limit > 0 && len(ids) > limit {
+		ids = ids[:limit]
+	}
+	return ids, nil
+}
+
+// GetRun implements store.Store.
+func (st *Store) GetRun(_ context.Context, sessionID, runID string) (*store.Run, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d, ok := st.sessions[sessionID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	r, ok := d.runs[runID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return r.Clone(), nil
+}
+
+// ListRuns implements store.Store.
+func (st *Store) ListRuns(_ context.Context, sessionID string, p store.Page) ([]*store.Run, string, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d, ok := st.sessions[sessionID]
+	if !ok {
+		return nil, "", store.ErrNotFound
+	}
+	after, err := store.DecodeOrdinalCursor(p.Cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	var runs []*store.Run
+	for _, r := range d.runs {
+		if r.Ordinal > after {
+			runs = append(runs, r)
+		}
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].Ordinal < runs[j].Ordinal })
+	next := ""
+	if p.Limit > 0 && len(runs) > p.Limit {
+		runs = runs[:p.Limit]
+		next = store.EncodeOrdinalCursor(runs[len(runs)-1].Ordinal)
+	}
+	out := make([]*store.Run, len(runs))
+	for i, r := range runs {
+		out[i] = r.Clone()
+	}
+	return out, next, nil
+}
+
+// ListMessages implements store.Store.
+func (st *Store) ListMessages(_ context.Context, sessionID string, beforeSeq int64) ([]agui.Message, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d, ok := st.sessions[sessionID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	var out []agui.Message
+	for _, m := range d.messages {
+		if beforeSeq > 0 && m.Seq >= beforeSeq {
+			continue
+		}
+		out = append(out, store.CloneMessage(m).Message)
+	}
+	return out, nil
+}
+
+// ReadEvents implements store.Store.
+func (st *Store) ReadEvents(_ context.Context, sessionID string, afterSeq int64, limit int) ([]store.Event, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d, ok := st.sessions[sessionID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	start := sort.Search(len(d.events), func(i int) bool { return d.events[i].Seq > afterSeq })
+	end := len(d.events)
+	if limit > 0 && end-start > limit {
+		end = start + limit
+	}
+	return append([]store.Event(nil), d.events[start:end]...), nil
+}
+
+// ListInterrupts implements store.Store.
+func (st *Store) ListInterrupts(_ context.Context, sessionID string, p store.Page) ([]*store.Interrupt, int64, string, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var all []*store.Interrupt
+	for id, d := range st.sessions {
+		if sessionID != "" && id != sessionID {
+			continue
+		}
+		for _, i := range d.interrupts {
+			if i.Status == store.InterruptPending {
+				all = append(all, i)
+			}
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			return all[i].CreatedAt.After(all[j].CreatedAt)
+		}
+		return all[i].ID > all[j].ID
+	})
+	page, next, err := store.PageByTime(all, p, func(i *store.Interrupt) (time.Time, string) { return i.CreatedAt, i.ID })
+	if err != nil {
+		return nil, 0, "", err
+	}
+	out := make([]*store.Interrupt, len(page))
+	for i, in := range page {
+		out[i] = in.Clone()
+	}
+	return out, st.fleetHead, next, nil
+}
+
+// ReadFleetEvents implements store.Store.
+func (st *Store) ReadFleetEvents(_ context.Context, afterSeq int64, limit int) ([]store.FleetEvent, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	start := sort.Search(len(st.fleet), func(i int) bool { return st.fleet[i].Seq > afterSeq })
+	end := len(st.fleet)
+	if limit > 0 && end-start > limit {
+		end = start + limit
+	}
+	return append([]store.FleetEvent(nil), st.fleet[start:end]...), nil
+}
+
+// FleetWatermark implements store.Store.
+func (st *Store) FleetWatermark(context.Context) (int64, int64, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	pruned := int64(0)
+	if len(st.fleet) > 0 {
+		pruned = st.fleet[0].Seq - 1
+	} else {
+		pruned = st.fleetHead
+	}
+	return st.fleetHead, pruned, nil
+}
+
+// Subscribe implements store.Store.
+func (st *Store) Subscribe(topic string) (<-chan struct{}, func()) { return st.hub.Subscribe(topic) }
+
+// Wake implements store.Store.
+func (st *Store) Wake(topic string) { st.hub.Wake(topic) }
+
+// Close implements store.Store.
+func (st *Store) Close() {}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 
 	"github.com/b0bby31/tars/pkg/api"
 )
@@ -83,7 +84,9 @@ func listAll[T any](ctx context.Context, e *Env, path string, limit int, decode 
 			q.Set("cursor", cursor)
 		}
 		full := path
-		if len(q) > 0 {
+		if len(q) > 0 && strings.Contains(path, "?") {
+			full += "&" + q.Encode()
+		} else if len(q) > 0 {
 			full += "?" + q.Encode()
 		}
 		res, err := e.Get(ctx, full)

@@ -21,6 +21,9 @@ import (
 )
 
 func main() {
+	if os.Getenv("TARS_MODE") == "sessions" {
+		os.Exit(runSessions())
+	}
 	cfg, err := orchestrator.LoadConfig(os.Getenv)
 	if err != nil {
 		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("invalid tars-orchestrator configuration", "error", err)
