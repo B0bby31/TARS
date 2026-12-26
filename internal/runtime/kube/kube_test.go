@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -27,6 +29,7 @@ import (
 
 	"github.com/b0bby31/tars/internal/attach"
 	"github.com/b0bby31/tars/internal/store"
+	"github.com/b0bby31/tars/internal/stream"
 	"github.com/b0bby31/tars/pkg/api"
 )
 
@@ -809,5 +812,253 @@ func TestPrefixLines(t *testing.T) {
 	}
 	if out.String() != "brain: one\nbrain: two\nbrain: three" {
 		t.Fatalf("%q", out.String())
+	}
+}
+
+// TestIdentityThatCannotBeChecked: an API server that cannot be asked is not
+// a credential that was refused. The relay and Hands are told to come back,
+// and do, where a refusal would end them.
+func TestIdentityThatCannotBeChecked(t *testing.T) {
+	ctx := context.Background()
+	ss := sessions{"s1": {ID: "s1", Profile: "worker", Status: api.SessionStatusStarting, Workspace: &api.SessionWorkspace{WorkspaceID: "ws_app"}}}
+	tk := tokens{
+		"brain": podToken("pod-a", AudienceAttach), "hands": podToken("pod-a", AudienceWorkspace),
+		"gone": podToken("pod-gone", AudienceAttach),
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "repo-token-app", Namespace: "agent-orchestrator"}, Data: map[string][]byte{"token": []byte("ghp_secret")}}
+	r := newRuntime(t, ss, tk, secret, sandboxPod("pod-a", "sb-a"))
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sb-a")
+	var mu sync.Mutex
+	down := map[string]bool{}
+	outage := func(what string, on bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		down[what] = on
+	}
+	failing := func(what string) clienttesting.ReactionFunc {
+		return func(clienttesting.Action) (bool, runtime.Object, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if down[what] {
+				return true, nil, apierrors.NewServiceUnavailable("the API server is restarting")
+			}
+			return false, nil, nil
+		}
+	}
+	client := r.Client.(*fake.Clientset)
+	client.PrependReactor("get", "pods", failing("pods"))
+	client.PrependReactor("create", "tokenreviews", failing("reviews"))
+	r.Dynamic.(*dynamicfake.FakeDynamicClient).PrependReactor("list", "sandboxclaims", failing("claims"))
+
+	auth := func(token string) error {
+		req := httptest.NewRequest(http.MethodGet, "/internal/acp/attach", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		_, err := r.Authenticate(req)
+		return err
+	}
+	hands := func() (int, string, string) {
+		req := httptest.NewRequest(http.MethodPost, WorkspaceTokenPath, nil)
+		req.Header.Set("Authorization", "Bearer hands")
+		rec := httptest.NewRecorder()
+		r.WorkspaceToken(rec, req)
+		return rec.Code, rec.Header().Get("Retry-After"), rec.Body.String()
+	}
+	for _, what := range []string{"pods", "reviews"} {
+		outage(what, true)
+		if err := auth("brain"); !errors.Is(err, attach.ErrUnavailable) {
+			t.Errorf("%s out of reach: Authenticate = %v, want one that can be tried again", what, err)
+		}
+		if code, after, body := hands(); code != http.StatusServiceUnavailable || after == "" || strings.Contains(body, "ghp_") {
+			t.Errorf("%s out of reach: the workspace token answered %d (Retry-After %q) %s", what, code, after, body)
+		}
+		outage(what, false)
+	}
+	// The claims tell which session a pod belongs to.
+	outage("claims", true)
+	if code, after, _ := hands(); code != http.StatusServiceUnavailable || after == "" {
+		t.Errorf("claims out of reach: the workspace token answered %d (Retry-After %q)", code, after)
+	}
+	outage("claims", false)
+	// What the API server did answer stays a refusal.
+	for _, bad := range []string{"unknown", "hands", "gone"} {
+		if err := auth(bad); err == nil || errors.Is(err, attach.ErrUnavailable) {
+			t.Errorf("token %q: %v, want a refusal", bad, err)
+		}
+	}
+	// And nothing was spent meanwhile: the same pod is served when it asks again.
+	if err := auth("brain"); err != nil {
+		t.Errorf("after the outage: %v", err)
+	}
+	if code, _, body := hands(); code != http.StatusOK || !strings.Contains(body, "ghp_secret") {
+		t.Errorf("after the outage: %d %s", code, body)
+	}
+}
+
+// failingLog is a log that breaks off after what it holds.
+type failingLog struct {
+	io.Reader
+	err error
+}
+
+func (f *failingLog) Read(p []byte) (int, error) {
+	n, err := f.Reader.Read(p)
+	if err == io.EOF {
+		err = f.err
+	}
+	return n, err
+}
+
+func (f *failingLog) Close() error { return nil }
+
+// TestFollowEndsWhenOneLogFails: a container whose log breaks off ends the
+// whole follow with its error, though another container's log stays open
+// and quiet. The client would otherwise go on with half of the logs.
+func TestFollowEndsWhenOneLogFails(t *testing.T) {
+	ss := sessions{"s1": {ID: "s1", Runtime: map[string]any{"sandboxPod": "pod-a"}}}
+	r := newRuntime(t, ss, nil, sandboxPod("pod-a", "sb-a"))
+	idle, held := io.Pipe() // never written to, closed only by Logs
+	defer held.Close()
+	r.logs = func(_ context.Context, _ string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
+		if opts.Container == "brain" {
+			return &failingLog{Reader: strings.NewReader("b1\n"), err: io.ErrUnexpectedEOF}, nil
+		}
+		return idle, nil
+	}
+	rc, err := r.Logs(context.Background(), "s1", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	type result struct {
+		text string
+		err  error
+	}
+	read := make(chan result, 1)
+	go func() {
+		raw, err := io.ReadAll(rc)
+		read <- result{string(raw), err}
+	}()
+	select {
+	case got := <-read:
+		if got.text != "brain: b1\n" || !errors.Is(got.err, io.ErrUnexpectedEOF) {
+			t.Errorf("follow ended with %q, %v", got.text, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("follow went on after one container's log had failed")
+	}
+	// The log that was still open has been closed.
+	if _, err := held.Write([]byte("x")); err == nil {
+		t.Error("the idle log is still open")
+	}
+
+	// As SSE, the stream ends, so that the client can tell and follow again.
+	idle2, held2 := io.Pipe()
+	defer held2.Close()
+	idle = idle2
+	rc, err = r.Logs(context.Background(), "s1", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	served := make(chan string, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		stream.ServeLines(context.Background(), rec, rc, stream.Options{})
+		served <- rec.Body.String()
+	}()
+	select {
+	case body := <-served:
+		if !strings.Contains(body, `data: "brain: b1"`) {
+			t.Errorf("served %q", body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the SSE stream went on after one container's log had failed")
+	}
+}
+
+// TestFollowKeepsCharactersWhole: a line longer than the buffer goes on as a
+// line of its own, and is cut between characters. A character cut in two has
+// a line end and the container's name between its halves, and is lost.
+func TestFollowKeepsCharactersWhole(t *testing.T) {
+	ss := sessions{"s1": {ID: "s1", Runtime: map[string]any{"sandboxPod": "pod-a"}}}
+	r := newRuntime(t, ss, nil, sandboxPod("pod-a", "sb-a"))
+	// The buffer ends after the first byte of the euro sign, of the 4-byte
+	// character after the next bufferful, and so on.
+	long := strings.Repeat("a", 64<<10-1) + "\u20ac" + strings.Repeat("b", 64<<10-3) + "\U0001F600" + "c\n"
+	r.logs = func(_ context.Context, _ string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
+		if opts.Container == "brain" {
+			// An unfinished character at the very end is passed on as it is.
+			return io.NopCloser(strings.NewReader(long + "end\xe2")), nil
+		}
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	rc, err := r.Logs(context.Background(), "s1", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text strings.Builder
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	for i, line := range lines {
+		rest, ok := strings.CutPrefix(line, "brain: ")
+		if !ok {
+			t.Fatalf("line %d is not the container's: %.40q", i, line)
+		}
+		if i < len(lines)-1 && !utf8.ValidString(rest) {
+			t.Errorf("line %d is not UTF-8: it ends in %q", i, rest[max(0, len(rest)-8):])
+		}
+		text.WriteString(rest)
+	}
+	if want := strings.ReplaceAll(long, "\n", "") + "end\xe2"; text.String() != want {
+		t.Errorf("the pieces do not add up to the line: %d bytes of %d in %d lines", text.Len(), len(want), len(lines))
+	}
+
+	// And so it reaches a client of the SSE stream.
+	rc, err = r.Logs(context.Background(), "s1", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer rc.Close()
+		stream.ServeLines(req.Context(), w, rc, stream.Options{})
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var sent strings.Builder
+	in := bufio.NewReaderSize(res.Body, 1<<20)
+	for !strings.Contains(sent.String(), "\U0001F600c") {
+		line, err := in.ReadString('\n')
+		if err != nil {
+			t.Fatalf("the stream ended early (%v) after %d bytes", err, sent.Len())
+		}
+		data, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "data: ")
+		if !ok {
+			continue
+		}
+		var piece string
+		if err := json.Unmarshal([]byte(data), &piece); err != nil {
+			t.Fatal(err)
+		}
+		if strings.ContainsRune(piece, utf8.RuneError) {
+			t.Fatalf("a character was lost: an event ends in %q", piece[max(0, len(piece)-12):])
+		}
+		sent.WriteString(piece)
+	}
+	if !strings.Contains(sent.String(), "brain: \u20acb") {
+		t.Error("the euro sign did not arrive whole")
 	}
 }

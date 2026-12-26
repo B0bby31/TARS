@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -272,7 +273,8 @@ func (r *Runtime) Release(ctx context.Context, sessionID string) error {
 // token of the sandboxes' service account for the given audience, bound to
 // a pod that lives in the sandbox namespace. A token outlives its pod, and
 // a pod's name may be given to another, so the pod is the one the token
-// names only when the UIDs agree.
+// names only when the UIDs agree. An error that wraps attach.ErrUnavailable
+// is not about the token: the API server could not be asked.
 func (r *Runtime) pod(ctx context.Context, req *http.Request, audience string) (*corev1.Pod, error) {
 	token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
 	if !ok || token == "" {
@@ -282,7 +284,7 @@ func (r *Runtime) pod(ctx context.Context, req *http.Request, audience string) (
 		Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{audience}},
 	}, metav1.CreateOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("token review: %w", err)
+		return nil, unavailable(fmt.Errorf("token review: %w", err))
 	}
 	st := review.Status
 	if !st.Authenticated {
@@ -308,14 +310,21 @@ func (r *Runtime) pod(ctx context.Context, req *http.Request, audience string) (
 		return nil, errors.New("the token is not bound to a pod")
 	}
 	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, names[0], metav1.GetOptions{})
-	if err != nil {
+	if apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("the token's pod: %w", err)
+	}
+	if err != nil {
+		return nil, unavailable(fmt.Errorf("the token's pod: %w", err))
 	}
 	if string(pod.UID) != uids[0] {
 		return nil, fmt.Errorf("the token is of an earlier pod named %s", names[0])
 	}
 	return pod, nil
 }
+
+// unavailable marks an error as the API server's, or the store's: whoever
+// asked may ask again.
+func unavailable(err error) error { return fmt.Errorf("%w: %w", attach.ErrUnavailable, err) }
 
 // Authenticate implements attach.Backend: a relay is its pod.
 func (r *Runtime) Authenticate(req *http.Request) (attach.Identity, error) {
@@ -367,7 +376,7 @@ func (r *Runtime) bound(ctx context.Context, podName string) (sessionID, sandbox
 func (r *Runtime) claimedBy(ctx context.Context, sandbox string) (string, error) {
 	list, err := r.claims().List(ctx, metav1.ListOptions{LabelSelector: LabelSession})
 	if err != nil {
-		return "", err
+		return "", unavailable(fmt.Errorf("list sandbox claims: %w", err))
 	}
 	for _, claim := range list.Items {
 		bound, _, _ := unstructured.NestedString(claim.Object, "status", "sandbox", "name")
@@ -478,17 +487,35 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 		r.log().Warn("workspace token refused", "reason", why, "error", err)
 		http.Error(w, why, status)
 	}
+	// later is no refusal: what was asked could not be looked up, and Hands
+	// asks again.
+	later := func(err error) {
+		w.Header().Set("Retry-After", attach.RetryAfter)
+		refuse(http.StatusServiceUnavailable, "unavailable", err)
+	}
 	pod, err := r.pod(ctx, req, AudienceWorkspace)
+	if errors.Is(err, attach.ErrUnavailable) {
+		later(err)
+		return
+	}
 	if err != nil {
 		refuse(http.StatusUnauthorized, "unauthorized", err)
 		return
 	}
 	sessionID, err := r.sessionOf(ctx, pod)
+	if errors.Is(err, attach.ErrUnavailable) {
+		later(err)
+		return
+	}
 	if err != nil || sessionID == "" {
 		refuse(http.StatusForbidden, "this sandbox belongs to no session", err)
 		return
 	}
 	s, err := r.Sessions.GetSession(ctx, sessionID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		later(err)
+		return
+	}
 	if err != nil || s.Workspace == nil {
 		refuse(http.StatusNotFound, "the session has no workspace", err)
 		return
@@ -500,14 +527,18 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 	had := map[string]any{issuedTo: s.Runtime[issuedTo], issuedToUID: s.Runtime[issuedToUID]}
 	if had[issuedTo] != nil {
 		again, leaving, err := r.successor(ctx, pod, had[issuedTo], had[issuedToUID])
-		if err == nil && leaving {
+		if err != nil {
+			later(err) // the pod that has the token could not be looked up
+			return
+		}
+		if leaving {
 			// Not a refusal: Hands asks again until the pod before it is gone.
 			w.Header().Set("Retry-After", "2")
 			refuse(http.StatusServiceUnavailable, "the pod that has the token is still terminating", nil)
 			return
 		}
-		if err != nil || !again {
-			refuse(http.StatusForbidden, "the token was already issued", err)
+		if !again {
+			refuse(http.StatusForbidden, "the token was already issued", nil)
 			return
 		}
 	}
@@ -682,25 +713,47 @@ func lastLines(dst io.Writer, logs []containerLog, n int64) error {
 }
 
 // followLines copies every log to dst as it grows, line by line, until all
-// of them end.
+// of them end. One that fails, or a reader that left, ends them all: a log
+// that goes on without one of its containers would look whole.
 func followLines(dst io.Writer, logs []containerLog) error {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var first error
+	var once sync.Once
+	// Closing a log is what ends a read that waits for its next line.
+	stop := func() {
+		once.Do(func() {
+			for _, l := range logs {
+				l.stream.Close()
+			}
+		})
+	}
 	for _, l := range logs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			// A line longer than the buffer goes on as a line of its own.
 			br := bufio.NewReaderSize(l.stream, 64<<10)
+			var rest []byte // the start of a character cut off by the buffer's end
 			for {
 				text, err := br.ReadSlice('\n')
-				if len(text) > 0 {
+				if len(text) > 0 || len(rest) > 0 {
+					line := text
+					if len(rest) > 0 {
+						line, rest = append(rest, text...), nil
+					}
+					if err == bufio.ErrBufferFull {
+						// Cut between characters, not inside one.
+						if cut := len(line) - incomplete(line); cut > 0 {
+							line, rest = line[:cut], append([]byte(nil), line[cut:]...)
+						}
+					}
 					mu.Lock()
-					_, werr := io.WriteString(dst, l.name+": "+strings.TrimSuffix(string(text), "\n")+"\n")
+					_, werr := io.WriteString(dst, l.name+": "+strings.TrimSuffix(string(line), "\n")+"\n")
 					mu.Unlock()
 					if werr != nil {
-						return // the reader left
+						stop() // the reader left
+						return
 					}
 				}
 				if err == bufio.ErrBufferFull {
@@ -710,9 +763,10 @@ func followLines(dst io.Writer, logs []containerLog) error {
 					if err != io.EOF {
 						mu.Lock()
 						if first == nil {
-							first = err
+							first = fmt.Errorf("read the logs of container %s: %w", l.name, err)
 						}
 						mu.Unlock()
+						stop()
 					}
 					return
 				}
@@ -721,6 +775,20 @@ func followLines(dst io.Writer, logs []containerLog) error {
 	}
 	wg.Wait()
 	return first
+}
+
+// incomplete returns how many bytes at the end of b begin a UTF-8 character
+// that the rest of b does not finish.
+func incomplete(b []byte) int {
+	for n := 1; n < utf8.UTFMax && n <= len(b); n++ {
+		if c := b[len(b)-n]; utf8.RuneStart(c) {
+			if !utf8.FullRune(b[len(b)-n:]) {
+				return n
+			}
+			return 0
+		}
+	}
+	return 0
 }
 
 // prefixLines copies src to dst with prefix before every line.
