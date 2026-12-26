@@ -175,10 +175,16 @@ func (t *txn) enforce() error {
 		}
 	}
 	run, err := t.activeRun()
-	if err != nil || run == nil || run.Status != api.RunStatusRunning {
+	if err != nil || run == nil {
 		return err
 	}
 	// These are backstops: the worker acts first when it is alive.
+	if run.Status == api.RunStatusQueued {
+		if s.Status == api.SessionStatusRunning && !run.CreatedAt.Add(t.e.pickupTimeout()).After(t.now) {
+			return t.failSession(RunErrorAgentLost, "No agent picked the run up.")
+		}
+		return nil
+	}
 	if run.DeadlineAt != nil && !run.DeadlineAt.Add(backstopMargin).After(t.now) {
 		if err := t.endRun(run, failed(api.RunErrorTimeout, "The run exceeded its time limit.")); err != nil {
 			return err
@@ -192,6 +198,22 @@ func (t *txn) enforce() error {
 		return t.failSession(RunErrorAgentLost, "The agent stopped responding.")
 	}
 	return nil
+}
+
+// prune applies the retention policy.
+func (e *Engine) prune(ctx context.Context) {
+	out, err := e.store.Prune(ctx, store.Retention{
+		Now: e.now(), Events: e.cfg.EventRetention, Fleet: e.cfg.FleetRetention, Sessions: e.cfg.SessionRetention,
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			e.log.Error("prune", "error", err)
+		}
+		return
+	}
+	if out != (store.Pruned{}) {
+		e.log.Info("pruned", "events", out.Events, "fleetEvents", out.FleetEvents, "sessions", out.Sessions, "idempotencyKeys", out.IdempotencyKeys)
+	}
 }
 
 // idleExpired applies onIdle.

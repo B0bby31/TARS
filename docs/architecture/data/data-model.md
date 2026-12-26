@@ -2,7 +2,7 @@
 
 PostgreSQL is the only durable store: resources, the per-session event log, the fleet feed, and the command queue between replicas ([ADR 0005](../decisions/0005-postgres-event-log.md)).
 
-**Today:** one `tasks` table, via `pgx/v5` and embedded `goose` migrations. The tooling is kept; the schema is new and no data is carried over.
+**Today:** `internal/store/postgres` holds this schema as its own `goose` series (version table `tars_schema_version`), used when `TARS_MODE=sessions` has a `DATABASE_URL`. The task API keeps its `tasks` table until cutover; no data is carried over.
 
 Only columns that carry design weight are listed. The rest mirror [api-spec.md ยง3](../../api/api-spec.md).
 
@@ -13,12 +13,12 @@ Only columns that carry design weight are listed. The rest mirror [api-spec.md ย
 | `sessions` | `session_id` | `Session`, plus the internal columns below. |
 | `runs` | `(session_id, run_id)` | `Run`, plus `request_hash` (idempotent replay versus `RUN_ID_CONFLICT`), `start_seq`, `deadline_at`. |
 | `session_events` | `(session_id, seq)` | The append-only AG-UI log: `run_id`, `type`, `payload` as `GET .../events` sends it. |
-| `session_messages` | `(session_id, position)` | The canonical conversation. Serves `GET .../messages` and prefix validation. |
-| `session_commands` | `command_id` | Work for the replica holding a session's relay: `kind` (`prompt`, `resume`, `cancel`, `close`), `payload`, `state`, `claimed_generation`. |
-| `interrupts` | `interrupt_id` | `Interrupt`, plus `acp_request_id` and `status`. |
+| `session_messages` | `(session_id, message_id)` | The canonical conversation, ordered by `position`. Serves `GET .../messages` and prefix validation. |
+| `session_commands` | `command_id` | Work for the replica holding a session's relay: `kind` (`prompt`, `resume`, `cancel`), `run_id`, `payload`. Read and deleted under the session lock, so there is no claim state. |
+| `interrupts` | `(session_id, interrupt_id)` | `Interrupt`, plus `acp_request_id` and `status`. |
 | `fleet_events` | `seq` | The log behind `GET /v1/events`. |
-| `fleet_counter` | single row | The next fleet sequence number. |
-| `idempotency_keys` | `(principal, key)` | Request hash and stored response, 24-hour expiry. |
+| `fleet_counter` | single row | The fleet's head and pruned-through sequence numbers. |
+| `idempotency_keys` | `(principal, path, key)` | Request hash and the session and run it produced, 24-hour expiry. |
 | `views`, `artifacts` | id | `LiveView` and `Artifact`. Bytes are never stored here. |
 
 Internal columns on `sessions`:
@@ -42,6 +42,8 @@ Internal columns on `sessions`:
 - **Derived tables are maintained in the write transaction.** `session_messages` is never rebuilt by replaying the log on the request path.
 - **No secrets are stored.** Only hashes of opaque tokens. `RUN_STARTED.input` is stored and visible to all viewers.
 - **Notifications are hints.** Every one is paired with rows that polling finds.
+- **A session is created under an advisory lock on its id,** since there is no row to lock yet.
+- **A transaction that loses a race is run again** (serialization failure, deadlock, unique violation), so a state change must be safe to repeat.
 
 ## Retention
 
@@ -53,4 +55,4 @@ Internal columns on `sessions`:
 | `idempotency_keys` | Deleted at expiry. |
 | Everything else | Kept until a configured age after `closedAt`. |
 
-Pruning runs on the leader.
+Any replica may prune; an advisory lock lets one do it at a time. Ages are set with `TARS_EVENT_RETENTION_DAYS` (30) and `TARS_SESSION_RETENTION_DAYS` (90); `0` keeps for ever.

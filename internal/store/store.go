@@ -221,6 +221,22 @@ type Page struct {
 	Cursor string
 }
 
+// Retention says what Prune removes. A zero age keeps that kind for ever.
+type Retention struct {
+	Now time.Time
+	// Events is how long after a session closed its events are kept.
+	Events time.Duration
+	// Fleet is how long fleet events are kept.
+	Fleet time.Duration
+	// Sessions is how long after a session closed it is kept at all.
+	Sessions time.Duration
+}
+
+// Pruned counts what one Prune removed.
+type Pruned struct {
+	Events, FleetEvents, Sessions, IdempotencyKeys int64
+}
+
 // SessionTx is one atomic state change on one session, under its lock.
 type SessionTx interface {
 	// Session returns the session, or nil when it does not exist yet. The
@@ -316,6 +332,10 @@ type Store interface {
 	// FleetWatermark returns the highest assigned fleet sequence number and
 	// the highest one removed by retention.
 	FleetWatermark(ctx context.Context) (head, prunedThrough int64, err error)
+
+	// Prune applies the retention policy. Pruned events advance their
+	// session's PrunedThroughSeq, and pruned fleet events the fleet's.
+	Prune(ctx context.Context, r Retention) (Pruned, error)
 
 	// Subscribe returns a channel that receives a value after topic is woken.
 	// Wake-ups coalesce. cancel releases the subscription.

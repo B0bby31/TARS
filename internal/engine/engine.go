@@ -126,7 +126,18 @@ type Config struct {
 	FlushInterval time.Duration
 	// IdempotencyTTL is how long an Idempotency-Key is remembered.
 	IdempotencyTTL time.Duration
-	Logger         *slog.Logger
+	// NoAdmission keeps this replica from admitting sessions, so their
+	// agents run on other replicas.
+	NoAdmission bool
+	// EventRetention and SessionRetention are how long after a session
+	// closed its events, and the session itself, are kept. FleetRetention is
+	// how long fleet events are kept. Zero keeps them for ever.
+	EventRetention   time.Duration
+	SessionRetention time.Duration
+	FleetRetention   time.Duration
+	// PruneInterval is how often retention is applied.
+	PruneInterval time.Duration
+	Logger        *slog.Logger
 	// Now is the clock; tests replace it.
 	Now func() time.Time
 }
@@ -144,6 +155,7 @@ func (c *Config) defaults() {
 	def(&c.PollInterval, 2*time.Second)
 	def(&c.FlushInterval, 20*time.Millisecond)
 	def(&c.IdempotencyTTL, 24*time.Hour)
+	def(&c.PruneInterval, 10*time.Minute)
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
@@ -190,9 +202,13 @@ func (e *Engine) now() time.Time { return e.cfg.Now().UTC() }
 
 // Start runs the admission and lifecycle loops until Stop.
 func (e *Engine) Start() {
+	if !e.cfg.NoAdmission {
+		e.wg.Add(1)
+		e.loop(store.TopicAdmission, e.cfg.PollInterval, e.admit)
+	}
 	e.wg.Add(2)
-	e.loop(store.TopicAdmission, e.cfg.PollInterval, e.admit)
 	e.loop("", e.cfg.ReapInterval, e.reap)
+	e.loop("", e.cfg.PruneInterval, e.prune)
 }
 
 // loop calls fn on every wake-up of topic and at least every interval.
