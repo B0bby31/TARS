@@ -51,20 +51,82 @@ type Event struct {
 	ParentToolCallID    string                         `json:"parentToolCallId,omitempty"`
 }
 
-// MarshalJSON writes what the value's variant calls for: required lists and
-// maps as [] and {}, and its nullable fields as null when unset.
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
 func (v Event) MarshalJSON() ([]byte, error) {
 	type plain Event
 	p := plain(v)
-	switch p.Type {
+	switch v.Type {
+	case "TEXT_MESSAGE_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role, Name: v.Name}
+	case "TEXT_MESSAGE_CONTENT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Delta: v.Delta}
+	case "TEXT_MESSAGE_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "TEXT_MESSAGE_CHUNK":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role, Name: v.Name, Delta: v.Delta}
+	case "TOOL_CALL_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, ToolCallID: v.ToolCallID, ToolCallName: v.ToolCallName, ParentMessageID: v.ParentMessageID}
+	case "TOOL_CALL_ARGS":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Delta: v.Delta, ToolCallID: v.ToolCallID}
+	case "TOOL_CALL_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, ToolCallID: v.ToolCallID}
+	case "TOOL_CALL_CHUNK":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Delta: v.Delta, ToolCallID: v.ToolCallID, ToolCallName: v.ToolCallName, ParentMessageID: v.ParentMessageID}
+	case "TOOL_CALL_RESULT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role, ToolCallID: v.ToolCallID, Content: v.Content}
+	case "STATE_SNAPSHOT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Snapshot: v.Snapshot}
+	case "STATE_DELTA":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Delta: v.Delta}
 	case "MESSAGES_SNAPSHOT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, Messages: v.Messages}
 		if p.Messages == nil {
 			p.Messages = []Message{}
 		}
+	case "ACTIVITY_SNAPSHOT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Content: v.Content, ActivityType: v.ActivityType, Replace: v.Replace}
 	case "ACTIVITY_DELTA":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, ActivityType: v.ActivityType, Patch: v.Patch}
 		if p.Patch == nil {
 			p.Patch = JsonPatch{}
 		}
+	case "RAW":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Event: v.Event, Source: v.Source}
+	case "CUSTOM":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Name: v.Name, Value: v.Value}
+	case "RUN_STARTED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, ThreadID: v.ThreadID, RunID: v.RunID, ProtocolVersion: v.ProtocolVersion, ParentRunID: v.ParentRunID, Input: v.Input}
+	case "RUN_FINISHED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, ThreadID: v.ThreadID, RunID: v.RunID, Result: v.Result, Outcome: v.Outcome, Usage: v.Usage}
+	case "RUN_ERROR":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, Usage: v.Usage, Message: v.Message, Code: v.Code}
+	case "STEP_STARTED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, StepName: v.StepName}
+	case "STEP_FINISHED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, StepName: v.StepName}
+	case "REASONING_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "REASONING_MESSAGE_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role}
+	case "REASONING_MESSAGE_CONTENT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Delta: v.Delta}
+	case "REASONING_MESSAGE_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "REASONING_MESSAGE_CHUNK":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Delta: v.Delta}
+	case "REASONING_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "REASONING_ENCRYPTED_VALUE":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Subtype: v.Subtype, EntityID: v.EntityID, EncryptedValue: v.EncryptedValue}
+	case "SUBAGENT_STARTED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Name: v.Name, ParentMessageID: v.ParentMessageID, Description: v.Description, ParentSubagentRunID: v.ParentSubagentRunID, ParentToolCallID: v.ParentToolCallID}
+	case "SUBAGENT_FINISHED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Result: v.Result, Outcome: v.Outcome}
+	case "SUBAGENT_ERROR":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Message: v.Message, Code: v.Code}
 	}
 	return json.Marshal(p)
 }
@@ -772,16 +834,23 @@ type RunFinishedOutcome struct {
 	Interrupts         []Interrupt `json:"interrupts,omitzero"`
 }
 
-// MarshalJSON writes what the value's variant calls for: required lists and
-// maps as [] and {}, and its nullable fields as null when unset.
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
 func (v RunFinishedOutcome) MarshalJSON() ([]byte, error) {
 	type plain RunFinishedOutcome
 	p := plain(v)
-	switch p.Type {
+	switch v.Type {
+	case "success":
+		p = plain{Type: v.Type, PendingToolCallIds: v.PendingToolCallIds}
 	case "interrupt":
+		p = plain{Type: v.Type, Interrupts: v.Interrupts}
 		if p.Interrupts == nil {
 			p.Interrupts = []Interrupt{}
 		}
+	case "cancelled":
+		p = plain{Type: v.Type}
 	}
 	return json.Marshal(p)
 }
@@ -835,6 +904,20 @@ func (v RunFinishedCancelledOutcome) MarshalJSON() ([]byte, error) {
 type SubagentFinishedOutcome struct {
 	Type         string   `json:"type"`
 	InterruptIds []string `json:"interruptIds,omitempty"`
+}
+
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v SubagentFinishedOutcome) MarshalJSON() ([]byte, error) {
+	type plain SubagentFinishedOutcome
+	p := plain(v)
+	switch v.Type {
+	case "success":
+		p = plain{Type: v.Type}
+	}
+	return json.Marshal(p)
 }
 
 // SubagentFinishedSuccessOutcome is generated from the schema of the same name.
@@ -910,6 +993,32 @@ type Message struct {
 	ToolCallID     string          `json:"toolCallId,omitempty"`
 	Error          string          `json:"error,omitempty"`
 	ActivityType   string          `json:"activityType,omitempty"`
+}
+
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v Message) MarshalJSON() ([]byte, error) {
+	type plain Message
+	p := plain(v)
+	switch v.Role {
+	case "developer":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	case "system":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	case "assistant":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content, ToolCalls: v.ToolCalls}
+	case "user":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	case "tool":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content, ToolCallID: v.ToolCallID, Error: v.Error}
+	case "activity":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Metadata: v.Metadata, Content: v.Content, ActivityType: v.ActivityType}
+	case "reasoning":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	}
+	return json.Marshal(p)
 }
 
 // BaseMessage is generated from the schema of the same name.
@@ -1091,6 +1200,28 @@ type ContentPart struct {
 	Source   *PartSource     `json:"source,omitempty"`
 }
 
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v ContentPart) MarshalJSON() ([]byte, error) {
+	type plain ContentPart
+	p := plain(v)
+	switch v.Type {
+	case "text":
+		p = plain{Type: v.Type, ID: v.ID, Text: v.Text, Metadata: v.Metadata}
+	case "image":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	case "audio":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	case "video":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	case "document":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	}
+	return json.Marshal(p)
+}
+
 // TextPart is generated from the schema of the same name.
 type TextPart struct {
 	Type     string          `json:"type"`
@@ -1178,6 +1309,22 @@ type PartSource struct {
 	Value    string `json:"value"`
 	MimeType string `json:"mimeType,omitempty"`
 	Provider string `json:"provider,omitempty"`
+}
+
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v PartSource) MarshalJSON() ([]byte, error) {
+	type plain PartSource
+	p := plain(v)
+	switch v.Type {
+	case "data":
+		p = plain{Type: v.Type, Value: v.Value, MimeType: v.MimeType}
+	case "url":
+		p = plain{Type: v.Type, Value: v.Value, MimeType: v.MimeType}
+	}
+	return json.Marshal(p)
 }
 
 // DataSource is generated from the schema of the same name.
@@ -1391,6 +1538,30 @@ type JsonPatchOperation struct {
 	Path  string          `json:"path"`
 	Value json.RawMessage `json:"value,omitempty"`
 	From  string          `json:"from,omitempty"`
+}
+
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v JsonPatchOperation) MarshalJSON() ([]byte, error) {
+	type plain JsonPatchOperation
+	p := plain(v)
+	switch v.Op {
+	case "add":
+		p = plain{Op: v.Op, Path: v.Path, Value: v.Value}
+	case "remove":
+		p = plain{Op: v.Op, Path: v.Path}
+	case "replace":
+		p = plain{Op: v.Op, Path: v.Path, Value: v.Value}
+	case "move":
+		p = plain{Op: v.Op, Path: v.Path, From: v.From}
+	case "copy":
+		p = plain{Op: v.Op, Path: v.Path, From: v.From}
+	case "test":
+		p = plain{Op: v.Op, Path: v.Path, Value: v.Value}
+	}
+	return json.Marshal(p)
 }
 
 // AddOperation is generated from the schema of the same name.
