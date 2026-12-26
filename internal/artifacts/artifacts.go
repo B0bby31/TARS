@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/b0bby31/tars/internal/attach"
 	"github.com/b0bby31/tars/internal/blob"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/store"
@@ -79,6 +80,13 @@ func (s *Service) Register(mux *http.ServeMux) {
 // session authenticates the caller and writes the refusal if there is one.
 func (s *Service) session(w http.ResponseWriter, r *http.Request) (string, bool) {
 	id, err := s.Caller(r.Context(), r)
+	if errors.Is(err, attach.ErrUnavailable) {
+		// Not a refusal: who is asking could not be checked just now.
+		s.log().Warn("artifact request could not be checked", "error", err)
+		w.Header().Set("Retry-After", attach.RetryAfter)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return "", false
+	}
 	if err != nil || id == "" {
 		s.log().Warn("artifact request refused", "error", err)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
