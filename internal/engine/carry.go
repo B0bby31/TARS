@@ -41,6 +41,16 @@ type carry struct {
 	// Unsuspended is set, beside Rehydrate, until the runtime has taken
 	// the compute away: when that was last asked for.
 	Unsuspended *time.Time `json:"unsuspended,omitempty"`
+	// Start is set from admission until the session's agent attaches: the
+	// replica that is starting the session.
+	Start *startClaim `json:"start,omitempty"`
+}
+
+// startClaim says which replica is starting a session, and when it last
+// said so. A claim with no owner was given up and is anyone's to take.
+type startClaim struct {
+	Owner string    `json:"owner,omitempty"`
+	At    time.Time `json:"at"`
 }
 
 func loadCarry(s *store.Session) (carry, error) {

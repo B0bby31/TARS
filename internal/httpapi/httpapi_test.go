@@ -300,3 +300,65 @@ func TestReplayOfAPrunedRunAnswersInsteadOfHanging(t *testing.T) {
 		t.Fatalf("the replay as JSON answered %d", res.StatusCode)
 	}
 }
+
+// TestContentPartsAreCheckedAndNormalized: a malformed content part is
+// refused before anything is stored or streamed, and of a well-formed one
+// only what AG-UI 1.0 defines reaches the history, the echoed input and
+// the agent.
+func TestContentPartsAreCheckedAndNormalized(t *testing.T) {
+	base := serve(t, engine.Config{})
+	parts := func(thread, list string) string {
+		return `{"threadId":"` + thread + `","runId":"r1","messages":[{"id":"u1","role":"user","content":[` + list + `]}]}`
+	}
+	for _, part := range []string{
+		`{"type":"text"}`,
+		`{"type":"text","text":5}`,
+		`{"type":"image"}`,
+		`{"type":"image","source":{"type":"data","value":"AAAA"}}`,
+	} {
+		for _, accept := range []string{"text/event-stream", "application/json"} {
+			res := request(t, http.MethodPost, base+"/v1/sessions", parts("bad", part), "Accept", accept)
+			wantError(t, res, http.StatusUnprocessableEntity, api.CodeInvalidInput)
+		}
+	}
+	if res := request(t, http.MethodGet, base+"/v1/sessions/bad", ""); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("a refused request left a session behind: %d", res.StatusCode)
+	}
+
+	body := parts("parts", `{"type":"text","text":"hello","strayMember":{"a":1}},{"type":"strayPart","text":"x"}`)
+	res := request(t, http.MethodPost, base+"/v1/sessions", body, "Accept", "text/event-stream")
+	if raw, _ := io.ReadAll(res.Body); res.StatusCode != http.StatusOK || !strings.Contains(string(raw), "RUN_FINISHED") {
+		t.Fatalf("the run: %d %s", res.StatusCode, raw)
+	}
+	res = request(t, http.MethodGet, base+"/v1/sessions/parts/messages", "")
+	history, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(history), `"content":[{"type":"text","text":"hello"}]`) {
+		t.Fatalf("the history is %s", history)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/sessions/parts/events?afterSeq=0", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	replay, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Body.Close()
+	next, echoed := lines(t, replay), ""
+	for line := next(); !strings.Contains(line, "RUN_FINISHED"); line = next() {
+		if strings.Contains(line, "RUN_STARTED") {
+			echoed = line
+		}
+		if strings.Contains(line, "stray") {
+			t.Fatalf("the replay has what was to be left out: %s", line)
+		}
+	}
+	if !strings.Contains(echoed, `"content":[{"type":"text","text":"hello"}]`) {
+		t.Fatalf("the echoed input is %s", echoed)
+	}
+	// The same body again is the same request, whatever was left out of it.
+	res = request(t, http.MethodPost, base+"/v1/sessions", body)
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("the replay answered %d", res.StatusCode)
+	}
+}

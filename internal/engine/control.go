@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/b0bby31/tars/internal/ids"
 	"github.com/b0bby31/tars/internal/store"
@@ -81,7 +82,8 @@ func (e *Engine) Close(ctx context.Context, sessionID string, cascade bool) (*st
 }
 
 // admit moves queued sessions to starting while capacity allows, oldest
-// first, and provisions them.
+// first, and starts them. It then takes over the sessions another replica
+// was starting when it went away.
 func (e *Engine) admit(ctx context.Context) {
 	var admitted []*store.Session
 	err := e.store.WithAdmission(ctx, func() error {
@@ -106,9 +108,7 @@ func (e *Engine) admit(ctx context.Context) {
 					return nil
 				}
 				t.setStatus(api.SessionStatusStarting)
-				s := t.s
-				t.later(func() { admitted = append(admitted, s) })
-				return nil
+				return t.claimStart(&admitted)
 			})
 			if err != nil {
 				return err
@@ -119,21 +119,223 @@ func (e *Engine) admit(ctx context.Context) {
 		e.log.Error("admission", "error", err)
 	}
 	for _, s := range admitted {
-		e.mu.Lock()
-		if e.stopped {
-			e.mu.Unlock()
+		e.start(s)
+	}
+	e.adopt(ctx)
+}
+
+// claimStart makes this replica the one that starts the session, and adds
+// the session to started once that is stored.
+func (t *txn) claimStart(started *[]*store.Session) error {
+	state, err := loadCarry(t.s)
+	if err != nil {
+		return err
+	}
+	state.Start = &startClaim{Owner: t.e.id, At: t.now}
+	if err := saveCarry(t.s, state); err != nil {
+		return err
+	}
+	t.touch()
+	s := t.s
+	t.later(func() { *started = append(*started, s) })
+	return nil
+}
+
+// startClaimOf returns the claim on a session that is being started, or
+// nil when it is not, or its agent has attached.
+func startClaimOf(s *store.Session) *startClaim {
+	if s == nil || s.Status != api.SessionStatusStarting {
+		return nil
+	}
+	state, err := loadCarry(s)
+	if err != nil {
+		return nil
+	}
+	return state.Start
+}
+
+// adopt starts the sessions whose start nobody is seeing through: the
+// replica that admitted them gave its claim up as it stopped, or has not
+// renewed it for StartLease. Provisioning again is safe: a runtime's
+// Provision takes over whatever an earlier one left.
+func (e *Engine) adopt(ctx context.Context) {
+	var adopted []*store.Session
+	page := store.Page{Limit: 200}
+	for {
+		starting, _, next, err := e.store.ListSessions(ctx, store.SessionFilter{Statuses: []api.SessionStatus{api.SessionStatusStarting}}, page)
+		if err != nil {
+			if ctx.Err() == nil {
+				e.log.Error("adopt starting sessions", "error", err)
+			}
 			return
 		}
-		e.wg.Add(1)
-		e.mu.Unlock()
-		go func() {
-			defer e.wg.Done()
-			// A replica that is stopping fails nothing: the provision it cut
-			// short says nothing about the session, which starts elsewhere.
-			if err := e.provision(e.ctx, s); err != nil && e.ctx.Err() == nil {
-				e.failStartup(s.ID, err)
+		for _, s := range starting {
+			e.mu.Lock()
+			mine := e.starting[s.ID] != nil
+			e.mu.Unlock()
+			if mine || !e.abandoned(startClaimOf(s), e.now()) {
+				continue
 			}
+			err := e.update(ctx, s.ID, func(t *txn) error {
+				// Read again under the lock: another replica may have taken
+				// it, or the agent may have attached.
+				if !e.abandoned(startClaimOf(t.s), t.now) {
+					return nil
+				}
+				return t.claimStart(&adopted)
+			})
+			if err != nil && ctx.Err() == nil {
+				e.log.Error("adopt starting session", "session", s.ID, "error", err)
+			}
+		}
+		if next == "" {
+			break
+		}
+		page.Cursor = next
+	}
+	for _, s := range adopted {
+		e.log.Info("taking over a session's start", "session", s.ID)
+		e.start(s)
+	}
+}
+
+// abandoned reports whether a claim is there and nobody stands behind it.
+func (e *Engine) abandoned(c *startClaim, now time.Time) bool {
+	return c != nil && (c.Owner == "" || !c.At.Add(e.cfg.StartLease).After(now))
+}
+
+// startWatch is a start this replica is seeing through.
+type startWatch struct{ cancel context.CancelFunc }
+
+// start provisions a session this replica has claimed, and keeps the claim
+// alive until the agent has attached or the start is over some other way.
+func (e *Engine) start(s *store.Session) {
+	ctx, cancel := context.WithCancel(e.ctx)
+	e.mu.Lock()
+	if e.stopped {
+		// The claim is left to run out.
+		e.mu.Unlock()
+		cancel()
+		return
+	}
+	// A start of the same session that is still being watched is of an
+	// earlier time the session was let in.
+	earlier, watch := e.starting[s.ID], &startWatch{cancel: cancel}
+	e.starting[s.ID] = watch
+	e.wg.Add(1)
+	e.mu.Unlock()
+	if earlier != nil {
+		earlier.cancel()
+	}
+	go func() {
+		defer e.wg.Done()
+		defer cancel()
+		defer func() {
+			e.mu.Lock()
+			if e.starting[s.ID] == watch {
+				delete(e.starting, s.ID)
+			}
+			e.mu.Unlock()
 		}()
+		provisioned := make(chan error, 1)
+		go func() { provisioned <- e.provision(ctx, s) }()
+		renew := time.NewTicker(e.cfg.StartLease / 3)
+		defer renew.Stop()
+		for {
+			select {
+			case err := <-provisioned:
+				provisioned = nil
+				if err != nil {
+					if ctx.Err() == nil {
+						e.failStart(s.ID, err)
+						return
+					}
+					continue // ctx says why
+				}
+			case <-renew.C:
+			case <-ctx.Done():
+				if provisioned != nil {
+					<-provisioned
+				}
+				// A replica that is stopping fails nothing: the provision it
+				// cut short says nothing about the session. It gives the
+				// session up, to be started elsewhere at once.
+				if e.ctx.Err() != nil && !e.crashed.Load() {
+					e.giveUpStart(s.ID)
+				}
+				return
+			}
+			if !e.renewStart(ctx, s.ID) {
+				// Attached, over, or another replica's now: whatever this
+				// one was still doing is not wanted.
+				cancel()
+				if provisioned != nil {
+					<-provisioned
+				}
+				return
+			}
+		}
+	}()
+}
+
+// ownStart runs fn on a session that this replica is still starting.
+func (e *Engine) ownStart(ctx context.Context, sessionID string, fn func(t *txn, state carry) error) (owned bool, err error) {
+	err = e.update(ctx, sessionID, func(t *txn) error {
+		owned = false
+		if c := startClaimOf(t.s); c == nil || c.Owner != e.id {
+			return nil
+		}
+		state, err := loadCarry(t.s)
+		if err != nil {
+			return err
+		}
+		owned = true
+		return fn(t, state)
+	})
+	return owned && err == nil, err
+}
+
+// renewStart renews this replica's claim. It reports whether the session is
+// still this replica's to start; a store that cannot be reached leaves that
+// as it was.
+func (e *Engine) renewStart(ctx context.Context, sessionID string) bool {
+	owned, err := e.ownStart(ctx, sessionID, func(t *txn, state carry) error {
+		state.Start.At = t.now
+		t.touch()
+		return saveCarry(t.s, state)
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			e.log.Warn("renew start claim", "session", sessionID, "error", err)
+		}
+		return true
+	}
+	return owned
+}
+
+// giveUpStart leaves a session this replica was starting to the others.
+func (e *Engine) giveUpStart(sessionID string) {
+	owned, err := e.ownStart(context.WithoutCancel(e.ctx), sessionID, func(t *txn, state carry) error {
+		state.Start = &startClaim{}
+		t.touch()
+		return saveCarry(t.s, state)
+	})
+	if err != nil {
+		e.log.Warn("give up start claim", "session", sessionID, "error", err)
+	}
+	if owned {
+		e.store.Wake(store.TopicAdmission)
+	}
+}
+
+// failStart puts a session this replica could not provision into error. A
+// session another replica has taken over is that replica's to judge.
+func (e *Engine) failStart(sessionID string, cause error) {
+	_, err := e.ownStart(context.WithoutCancel(e.ctx), sessionID, func(t *txn, _ carry) error {
+		return t.failSession(RunErrorStartupFailed, "The session could not start: "+cause.Error())
+	})
+	if err != nil {
+		e.log.Error("fail startup", "session", sessionID, "error", err)
 	}
 }
 

@@ -201,11 +201,12 @@ func ServeFleet(ctx context.Context, w http.ResponseWriter, st store.Store, afte
 		if err != nil {
 			return
 		}
-		if cursor > 0 && len(events) > 0 && events[0].Seq > cursor+1 {
-			// Events are missing between the cursor and what follows it. If
-			// retention took them from a stream that fell behind, the stream
-			// ends: reconnecting with the cursor says CURSOR_EXPIRED, which
-			// is how a client learns to list again.
+		if cursor > 0 && (len(events) == 0 || events[0].Seq > cursor+1) {
+			// Nothing directly follows the cursor. If retention took what
+			// did from a stream that fell behind, the stream ends:
+			// reconnecting with the cursor says CURSOR_EXPIRED, which is how
+			// a client learns to list again. An empty read is checked too,
+			// or a quiet fleet would leave the stream stale for good.
 			if _, pruned, err := st.FleetWatermark(ctx); err != nil || cursor < pruned {
 				_ = out.rc.Flush()
 				return
