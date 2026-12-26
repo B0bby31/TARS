@@ -17,7 +17,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/b0bby31/tars/internal/orchestrator"
-	"github.com/b0bby31/tars/internal/store"
+	store "github.com/b0bby31/tars/internal/taskstore"
 )
 
 func main() {

@@ -15,7 +15,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/tools/cache"
 
-	"github.com/b0bby31/tars/internal/store"
+	store "github.com/b0bby31/tars/internal/taskstore"
 )
 
 // Start runs the background worker pool, Kubernetes Job informer, reconciler loop,

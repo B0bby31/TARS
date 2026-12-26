@@ -12,7 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/b0bby31/tars/internal/store"
+	store "github.com/b0bby31/tars/internal/taskstore"
 )
 
 const (

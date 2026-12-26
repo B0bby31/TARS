@@ -10,7 +10,7 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 
-	"github.com/b0bby31/tars/internal/store"
+	store "github.com/b0bby31/tars/internal/taskstore"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 	"github.com/b0bby31/tars/pkg/contract"
 )

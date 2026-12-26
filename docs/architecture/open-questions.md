@@ -53,7 +53,11 @@ Authentication is one shared token, and clients choose `threadId`. Multi-tenant 
 
 ## 5. Specification gaps
 
-One remains: `GET .../logs` has no stated behaviour once the execution environment is gone, and no `501`. TARS returns an empty snapshot.
+None blocks a phase. TARS's behaviour is stated for each.
+
+- **Logs after the sandbox is gone.** `GET .../logs` has no stated behaviour once the execution environment is gone, and no `501`. TARS returns an empty snapshot.
+- **Malformed list and stream parameters.** `openapi.yaml` documents `422` for `GET /sessions` only. A bad `limit`, `cursor`, `afterSeq` or `Last-Event-ID` on any other endpoint has no documented response. TARS answers `422 INVALID_INPUT` everywhere, following [api-spec.md §2.6](../api/api-spec.md).
+- **`sessions: false`.** The flag exists, but no session endpoint documents `501`. TARS always reports `true`.
 
 ## Deferred
 
