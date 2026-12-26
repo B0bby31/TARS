@@ -413,3 +413,110 @@ func TestUsageAcrossTurns(t *testing.T) {
 		t.Fatalf("the session used %v in, %v out; the harness reported 510 and 201", in, out)
 	}
 }
+
+// announceCall has the agent announce a tool call before it knows what the
+// call is called with, and fillCall go on with it: its input, when there is
+// one, and its output.
+func announceCall(id string) fakeharness.Step {
+	return fakeharness.Step{Tool: &fakeharness.ToolStep{ID: id, Title: "Run " + id, Input: json.RawMessage(`{}`), Open: true}}
+}
+
+func fillCall(id, input string) fakeharness.Step {
+	return fakeharness.Step{Tool: &fakeharness.ToolStep{ID: id, Input: json.RawMessage(input), Output: id + " ran"}}
+}
+
+// toolCalls checks that every tool call in the frames is started once,
+// and given its arguments and ended once in the run that started it. It
+// returns the arguments by call.
+func toolCalls(t *testing.T, fs []frame) map[string]string {
+	t.Helper()
+	args, open := map[string]string{}, map[string]bool{}
+	for _, f := range fs {
+		id, _ := f.data["toolCallId"].(string)
+		switch f.typ {
+		case "RUN_STARTED", "RUN_FINISHED", "RUN_ERROR":
+			if len(open) > 0 {
+				t.Fatalf("%s with tool calls %v open", f.typ, open)
+			}
+		case "TOOL_CALL_START":
+			if _, again := args[id]; again {
+				t.Fatalf("tool call %q is started twice", id)
+			}
+			args[id], open[id] = "", true
+		case "TOOL_CALL_ARGS":
+			if !open[id] {
+				t.Fatalf("arguments for tool call %q, which is not open", id)
+			}
+			args[id] += f.data["delta"].(string)
+		case "TOOL_CALL_END":
+			if !open[id] {
+				t.Fatalf("tool call %q is ended and was not open", id)
+			}
+			delete(open, id)
+		}
+	}
+	return args
+}
+
+// TestToolInputAfterAnInterrupt: an agent announces two tool calls before it
+// knows what either is called with, and asks about the first. The run that
+// stops for the question must not have the second call in it, which it could
+// only close without arguments: that call is told once, with its arguments,
+// in the run they arrive in, whether that is while the session waits or
+// after the answer. The stream, its replay and the history agree.
+func TestToolInputAfterAnInterrupt(t *testing.T) {
+	r := memoryReplica(t, nil)
+	fill, finish := fillCall("b", `{"cmd":"two"}`), fillCall("a", "")
+	for thread, question := range map[string]fakeharness.Step{
+		// The second call's input comes after the answer.
+		"s-late": ask("a", fill, finish, fakeharness.Step{Say: "done"}),
+		// It comes while the session waits for the answer.
+		"s-held": {Permission: &fakeharness.PermissionStep{
+			ToolCallID: "a", Title: "May I a?", Meanwhile: []fakeharness.Step{{SleepMs: 300}, fill},
+			OnAllow: []fakeharness.Step{finish, {Say: "done"}},
+		}},
+	} {
+		first := r.stream(t, prompt(thread, "r1", "m1", announceCall("a"), announceCall("b"), question))
+		id := interruptIDs(t, first)[0]
+		if got := toolCalls(t, first); len(got) != 1 || got["a"] != "{}" {
+			t.Fatalf("%s: the interrupted run has the tool calls %v, want the one asked about", thread, got)
+		}
+		if thread == "s-held" {
+			time.Sleep(500 * time.Millisecond) // the input is with the worker now
+		}
+		second := r.stream(t, r.resume(t, thread, "r2", allow(id)))
+		if last := second[len(second)-1]; last.typ != "RUN_FINISHED" || textOf(second) != "done" {
+			t.Fatalf("%s: the resuming run ended with %s %v, said %q", thread, last.typ, last.data, textOf(second))
+		}
+		if got := toolCalls(t, second); len(got) != 1 || got["b"] != `{"cmd":"two"}` {
+			t.Fatalf("%s: the resuming run has the tool calls %v, want b with its arguments", thread, got)
+		}
+		results := map[string]string{}
+		for _, f := range second {
+			if f.typ == "TOOL_CALL_RESULT" {
+				results[f.data["toolCallId"].(string)], _ = f.data["content"].(string)
+			}
+		}
+		if results["a"] != "a ran" || results["b"] != "b ran" {
+			t.Fatalf("%s: the results are %v", thread, results)
+		}
+		// Read again from the log, both runs are as they were streamed.
+		if got := toolCalls(t, r.log(t, thread, finished("r2"))); len(got) != 2 || got["a"] != "{}" || got["b"] != `{"cmd":"two"}` {
+			t.Fatalf("%s: the replayed log has the tool calls %v", thread, got)
+		}
+		stored := map[string]string{}
+		for _, m := range r.get(t, "/v1/sessions/"+thread+"/messages")["messages"].([]any) {
+			list, _ := m.(map[string]any)["toolCalls"].([]any)
+			for _, c := range list {
+				call := c.(map[string]any)
+				if _, again := stored[call["id"].(string)]; again {
+					t.Fatalf("%s: the history has tool call %v twice", thread, call["id"])
+				}
+				stored[call["id"].(string)], _ = call["function"].(map[string]any)["arguments"].(string)
+			}
+		}
+		if len(stored) != 2 || stored["a"] != "{}" || stored["b"] != `{"cmd":"two"}` {
+			t.Fatalf("%s: the history has the tool calls %v", thread, stored)
+		}
+	}
+}

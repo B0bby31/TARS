@@ -343,13 +343,19 @@ func (l *Link) handshake(ctx context.Context, setup Setup, initialized <-chan re
 		var refused *acp.Error
 		switch {
 		case err == nil:
+			// The harness goes on counting where it was, so the link does
+			// too: only what a turn adds to the total it had is the turn's.
+			// A turn that was in flight then is not this harness's.
+			l.mu.Lock()
 			l.session, l.Loaded = before.Session, true
+			l.meter = bridge.Meter{Last: before.Meter.Last}
+			l.mu.Unlock()
 			return nil
 		case !errors.As(err, &refused):
 			return fmt.Errorf("session/load: %w", err)
 		}
 		// The harness does not have the session any more. It gets a new
-		// one and is told what was said.
+		// one and is told what was said; its count of tokens starts anew.
 	}
 	var created acp.NewSessionResponse
 	if err := request(idSessionNew, acp.MethodSessionNew, acp.SessionRequest{Cwd: setup.Cwd, MCPServers: servers, Meta: setup.Meta}, &created); err != nil {
