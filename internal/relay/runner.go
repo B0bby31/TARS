@@ -72,6 +72,9 @@ const (
 	// DefaultLinger is how long a relay whose harness has ended waits for
 	// its last output to be stored.
 	DefaultLinger = 5 * time.Second
+	// haltGrace is how long a harness whose input was closed has to leave
+	// before it is killed.
+	haltGrace = 3 * time.Second
 	// maxSeen is how many requests and answers a relay remembers having
 	// passed on. An orchestrator repeats only what belongs to the turn in
 	// flight, so the oldest are safe to forget.
@@ -121,6 +124,10 @@ type run struct {
 	exited   chan struct{}
 	exitOnce sync.Once
 	exit     error
+	// gone is closed when nothing of the harness is left: it was reaped and
+	// its process group killed, or it never came to run.
+	gone     chan struct{}
+	goneOnce sync.Once
 
 	tm sync.Mutex // one trace line at a time
 }
@@ -132,13 +139,18 @@ func (r *Runner) Run(ctx context.Context) error {
 	if len(r.Harness) == 0 {
 		return errors.New("relay: no harness command")
 	}
-	s := &run{r: r, log: r.Logger, seen: map[string]struct{}{}, exited: make(chan struct{})}
+	s := &run{r: r, log: r.Logger, seen: map[string]struct{}{}, exited: make(chan struct{}), gone: make(chan struct{})}
 	if s.log == nil {
 		s.log = slog.Default()
 	}
 	s.cond = sync.NewCond(&s.mu)
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// Whoever called may exit as soon as this returns, and with it whatever
+	// was still stopping the harness: that is waited for here.
+	defer func() {
+		cancel()
+		s.reap()
+	}()
 	s.ctx = ctx
 	go func() {
 		<-ctx.Done()
@@ -439,6 +451,23 @@ func (s *run) end(err error) {
 	})
 }
 
+// reap waits until a harness that was started is gone with all it started.
+// The relay's context is done by now, which stops it; the wait is bounded by
+// what stopping takes, with some room.
+func (s *run) reap() {
+	s.mu.Lock()
+	started := s.started
+	s.mu.Unlock()
+	if !started {
+		return
+	}
+	select {
+	case <-s.gone:
+	case <-time.After(haltGrace + 5*time.Second):
+		s.log.Warn("the harness was not seen to end")
+	}
+}
+
 // start prepares the workspace and starts the harness, once.
 func (s *run) start(start Start) {
 	s.mu.Lock()
@@ -449,6 +478,9 @@ func (s *run) start(start Start) {
 	s.started = true
 	s.mu.Unlock()
 	go func() {
+		// Whatever was started has been reaped by now; this is for a harness
+		// that was not.
+		defer s.goneOnce.Do(func() { close(s.gone) })
 		if s.r.Prepare != nil {
 			if err := s.r.Prepare(s.ctx, start); err != nil {
 				s.end(fmt.Errorf("prepare the workspace: %w", err))
@@ -509,6 +541,7 @@ func (s *run) runHarness() error {
 		// its output, whose end the reader below waits for.
 		_ = syscall.Kill(group, syscall.SIGKILL)
 		close(reaped)
+		s.goneOnce.Do(func() { close(s.gone) })
 	}()
 	// halt ends the harness: closing its input is how an ACP agent is asked
 	// to leave, and it is killed, with all it started, if it does not.
@@ -516,7 +549,7 @@ func (s *run) runHarness() error {
 		_ = stdin.Close()
 		select {
 		case <-reaped:
-		case <-time.After(3 * time.Second):
+		case <-time.After(haltGrace):
 			_ = syscall.Kill(group, syscall.SIGKILL)
 			<-reaped
 		}
@@ -540,6 +573,7 @@ func (s *run) runHarness() error {
 			} else {
 				s.trace("<", line)
 				if qerr := s.enqueue(Frame{Payload: append([]byte(nil), line...)}); qerr != nil {
+					_ = halt() // the relay is stopping
 					return qerr
 				}
 			}

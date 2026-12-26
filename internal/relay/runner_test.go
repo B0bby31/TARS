@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -22,6 +26,8 @@ type orchestrator struct {
 	t     *testing.T
 	srv   *httptest.Server
 	conns chan *websocket.Conn
+	// unavailable is how many of the next dials are answered with 503.
+	unavailable atomic.Int32
 }
 
 func newOrchestrator(t *testing.T) *orchestrator {
@@ -32,6 +38,12 @@ func newOrchestrator(t *testing.T) *orchestrator {
 			http.Error(w, "no", http.StatusUnauthorized)
 			return
 		}
+		if o.unavailable.Add(-1) >= 0 {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		o.unavailable.Store(0)
 		ws, err := up.Upgrade(w, r, nil)
 		if err == nil {
 			o.conns <- ws
@@ -475,5 +487,107 @@ func TestSeenIsBounded(t *testing.T) {
 	_ = s.toHarness(msg(`"new"`, "session/prompt"))
 	if len(s.input) != 1 {
 		t.Fatal("a new request was not passed on")
+	}
+}
+
+const (
+	// childRelay names, in the environment of this test binary run again,
+	// the pid file of a harness: the process is then a relay and no test.
+	childRelay = "TARS_TEST_RELAY_HARNESS_PID_FILE"
+)
+
+func TestMain(m *testing.M) {
+	if pidFile := os.Getenv(childRelay); pidFile != "" {
+		// A harness that does not leave when its input ends.
+		err := Main([]string{"--", "sh", "-c", `echo $$ > "$0"; exec sleep 300`, pidFile})
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// TestHarnessIsGoneWhenTheRelayExits: a relay that is told the session is
+// over exits only once its harness is gone, be it killed. The relay is a
+// process of its own here: within the test's, whatever still stopped the
+// harness after Run returned would go on running, and in a pod it does not.
+func TestHarnessIsGoneWhenTheRelayExits(t *testing.T) {
+	for name, stop := range map[string]func(*exec.Cmd, *websocket.Conn){
+		"the session ends": func(_ *exec.Cmd, ws *websocket.Conn) {
+			_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(CloseEnded, "over"), time.Now().Add(time.Second))
+		},
+		"the relay is told to stop": func(relay *exec.Cmd, _ *websocket.Conn) { _ = relay.Process.Signal(syscall.SIGTERM) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := newOrchestrator(t)
+			pidFile := filepath.Join(t.TempDir(), "harness.pid")
+			relay := exec.Command(os.Args[0])
+			relay.Env = append(os.Environ(), childRelay+"="+pidFile, "TARS_ATTACH_URL="+o.url(), "TARS_ATTACH_TOKEN=secret", "TARS_WORKSPACE_DIR="+t.TempDir())
+			relay.Stderr = os.Stderr
+			if err := relay.Start(); err != nil {
+				t.Fatal(err)
+			}
+			exited := make(chan struct{})
+			go func() {
+				_ = relay.Wait()
+				close(exited)
+			}()
+			defer func() {
+				_ = relay.Process.Kill()
+				<-exited
+			}()
+			ws, _ := o.accept()
+			send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+			send(t, ws, Frame{Start: &Start{}})
+			pid := 0
+			for deadline := time.Now().Add(10 * time.Second); pid == 0; time.Sleep(20 * time.Millisecond) {
+				if raw, err := os.ReadFile(pidFile); err == nil {
+					pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the harness did not start")
+				}
+			}
+			// The harness is the leader of its own process group.
+			defer func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }()
+			time.Sleep(100 * time.Millisecond) // the harness is sleeping by now
+			stop(relay, ws)
+			select {
+			case <-exited:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the relay did not exit")
+			}
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("harness %d was still there when the relay had exited (%v)", pid, err)
+			}
+		})
+	}
+}
+
+// TestRelayComesBackAfterUnavailable: an orchestrator that cannot check the
+// relay's credential answers 503. The relay keeps its harness and comes back.
+func TestRelayComesBackAfterUnavailable(t *testing.T) {
+	o := newOrchestrator(t)
+	done := start(t, o, echo, nil)
+	ws, _ := o.accept()
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	send(t, ws, Frame{Start: &Start{}})
+	send(t, ws, Frame{Payload: msg("1", "ping")})
+	if f := read(t, ws); f.Seq != 1 {
+		t.Fatalf("the harness said %+v", f)
+	}
+	o.unavailable.Store(2)
+	_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(CloseRetry, "restarting"), time.Now().Add(time.Second))
+	ws, hello := o.accept()
+	if !hello.Started || o.unavailable.Load() > 0 {
+		t.Fatalf("the relay came back with %+v, %d refusals unused", hello, o.unavailable.Load())
+	}
+	send(t, ws, Frame{LastAckedSeq: seqPtr(0)})
+	if f := read(t, ws); f.Seq != 1 {
+		t.Fatalf("the relay sent %+v again", f)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the relay left: %v", err)
+	default:
 	}
 }
