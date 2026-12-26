@@ -2,18 +2,18 @@
 
 Every session that holds compute runs in one `agent-sandbox` `Sandbox`: one pod in its own Kata VM, in `agent-sandboxes`, with two containers ([ADR 0003](../decisions/0003-session-sandbox.md)).
 
-**Today:** the Brain is a `Job` in `agent-orchestrator`, Hands is a separate warm-pool sandbox reached through `sandbox-router`, and no runtime class is set.
+**Today:** built (`internal/runtime/kube`, `deploy/sandboxes/`, `build/session-brain.Dockerfile`) and tested against fake Kubernetes clients with real relay and harness processes. On a cluster it has run one `agy` session from the chart, under runc; **it has not run under Kata** ([open question 6](../open-questions.md#6-what-has-not-run-on-a-cluster)).
 
 ## The pod
 
 | Part | Mounted in | Purpose |
 | --- | --- | --- |
-| `seed-home` (init) | — | Builds the harness's `$HOME`. The only place the model credential Secret and skill packs are mounted. |
+| `seed-home` (init) | — | Builds the harness's `$HOME` from skill packs, for harnesses that need files there. Not used by the Claude image, which takes its credential from the `brain` container's environment. |
 | [`brain`](./brain.md) | — | Runner and harness. Distroless, UID 65532. |
 | [`hands`](./hands.md) | — | MCP tool server on port 8000. UID 1000. |
 | Workspace | `brain` read-only, `hands` read-write | The repository. |
 | Brain home, tmp (`emptyDir`) | `brain` | `$HOME` with credentials; `/tmp`. |
-| Harness state | `brain` | Mounted on the harness's session subdirectory inside `$HOME`, for profiles that hibernate. Credentials stay on the `emptyDir`. |
+| Harness state | `brain` | Mounted on the harness's session subdirectory inside `$HOME`, for profiles that hibernate. Its parent directory is an `emptyDir` of its own, so the harness can write beside the mount. Credentials stay on the `emptyDir`. |
 | Hands home, tmp (`emptyDir`) | `hands` | Git configuration, scratch. |
 | Profile ConfigMap | `seed-home` | [Profile configuration](./brain.md#profile-configuration). |
 | Pod-bound service account tokens | `brain`, `hands` | One each, with different audiences: relay attachment, and fetching the repository token. The account has no permissions. |
@@ -34,14 +34,14 @@ The left column is the trust cost of this design; see [trust boundaries](../secu
 
 1. **Warm.** A pool per profile keeps ready sandboxes with an **empty workspace**. The runner has attached to the orchestrator and waits.
 2. **Claim.** On admission the orchestrator creates a `SandboxClaim`, which binds a warm sandbox or starts a cold one.
-3. **Prepare.** The orchestrator sends the session's repository, ref and branch to the runner, which has Hands [prepare the workspace](./hands.md#preparing-the-workspace).
+3. **Prepare.** The orchestrator sends the session's repository, ref and branch to the runner in the `start` frame; the runner has Hands [prepare the workspace](./hands.md#preparing-the-workspace).
 4. **Start.** The runner starts the harness; the orchestrator performs the ACP handshake.
-5. **Hibernate.** `operatingMode: Suspended` terminates the pod and keeps the sandbox and its volume claims.
+5. **Hibernate.** The orchestrator patches the bound `Sandbox` to `operatingMode: Suspended`, which terminates the pod and keeps the sandbox, its claim and its volume claims. Waking patches it back to `Running`: a new pod's relay attaches, Hands finds the workspace as it was left, and the harness loads its session.
 6. **Close.** The claim is deleted; the sandbox and its volumes go with it. Nothing is reused.
 
-`shutdownTime` expires the sandbox shortly after the session's lifetime limit.
+`shutdownTime` expires the sandbox shortly after the session's lifetime limit; `shutdownPolicy: Delete` takes the claim with it.
 
-**Volumes.** `emptyDir` is enough for sessions that never hibernate. Profiles that hibernate declare the workspace and harness state as volume claim templates, which survive suspension.
+**Volumes.** `emptyDir` is enough for sessions that never hibernate. Profiles that hibernate (`spec.sandbox.hibernate`) declare the workspace and harness state as volume claim templates, which survive suspension; `deploy/hibernation/` has one such pool and its profile, `resumable`. Every warm sandbox of that pool holds its claims.
 
 ### Warm pools
 
@@ -55,27 +55,29 @@ The cost is that every session start includes a clone. Shallow or partial clones
 
 **Hand-off.** A warm pod's relay is connected to some replica before any session exists, and a different replica may admit the session and create the claim. So:
 
-- Every replica watches `SandboxClaim` objects, which carry the session id as a label.
-- The replica holding a pod's relay sees that pod's sandbox become bound, takes the session lock, increments `attach_generation`, sends `start` and begins claiming the session's commands.
+- A claim carries a hash of the session id as a label and the id itself as an annotation.
+- The replica holding a pod's relay asks, every few seconds, whether that pod's sandbox is bound to a session's claim. When it is, it takes the session lock, increments `attach_generation`, sends `start` and begins claiming the session's commands.
 - If no replica holds the relay at that moment, nothing is lost: when the relay next attaches, the orchestrator resolves pod → claim → session on the spot.
 - A `starting` session whose relay never becomes owned hits the startup deadline and fails.
 
-Pod identity is standard Kubernetes but untested here under Kata; it is the first thing [phase 4](../implementation-plan.md#phase-4-kubernetes-runtime) verifies. The fallback is a cold start with a per-session Secret.
+Pod identity is standard Kubernetes but **still untested here under Kata**. If it fails there, the fallback is a cold start with a per-session Secret, which is not built.
 
 ## Network
 
 | Direction | Allowed |
 | --- | --- |
-| Ingress | None, apart from `sandbox-router` on view ports once live views exist. |
+| Ingress | The node on Hands' port `8000`, for its readiness probe; with live views, `sandbox-router` on the view port `8001`. |
 | Egress | DNS, `world:443`, `tars-orchestrator` on the internal port. |
+
+Who writes these rules is stated on every template ([ADR 0018](../decisions/0018-sandbox-network-policy-management.md)).
 
 ## Variants
 
 | Session | Containers |
 | --- | --- |
 | Worker | `brain` + `hands` |
-| Read-only profile | `brain` + `hands` with `HANDS_READ_ONLY` |
-| Meta-Orchestrator | `brain` only. Same namespace; its network policy adds the orchestrator's public port for `/mcp`. |
+| Read-only profile | `brain` + `hands` with `HANDS_READ_ONLY`, which keeps no repository token after the fetch |
+| Meta-Orchestrator | `brain` only (`tars-session-lead`, profile `lead`, `hands.provider: none`). Same namespace; the label `tars.io/control-plane: "true"` adds the orchestrator's public port for `/mcp` to its network policy. |
 
 ## Failures
 

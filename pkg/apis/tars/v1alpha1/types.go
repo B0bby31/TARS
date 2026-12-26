@@ -78,6 +78,33 @@ type AgentProfileSpec struct {
 	Orchestration  *OrchestrationSpec `json:"orchestration,omitempty"`
 	OutputSchema   json.RawMessage    `json:"outputSchema,omitempty"`
 	PromptTemplate string             `json:"promptTemplate,omitempty"`
+	Sandbox        *SandboxSpec       `json:"sandbox,omitempty"`
+	Limits         *LimitsSpec        `json:"limits,omitempty"`
+}
+
+// SandboxSpec names where the profile's session sandboxes come from.
+type SandboxSpec struct {
+	// WarmPool is the SandboxWarmPool, in the sandbox namespace, that the
+	// profile's sessions claim from. The operator creates it and its
+	// template.
+	WarmPool string `json:"warmPool"`
+	// LiveViews are the views the pool's sandboxes serve: "terminal_pty"
+	// where Hands has a view port, "vnc" where it also has a desktop.
+	LiveViews []string `json:"liveViews,omitempty"`
+	// Hibernate says the pool's sandboxes keep the workspace and the
+	// harness's sessions on volume claims, so a session can give up its
+	// pod while idle and go on later.
+	Hibernate bool `json:"hibernate,omitempty"`
+}
+
+// LimitsSpec bounds the lifecycle of the profile's sessions, in seconds.
+// What is left out takes the orchestrator's default.
+type LimitsSpec struct {
+	DefaultRunTimeoutSeconds int64 `json:"defaultRunTimeoutSeconds,omitempty"`
+	MaxRunTimeoutSeconds     int64 `json:"maxRunTimeoutSeconds,omitempty"`
+	DefaultIdleTTLSeconds    int64 `json:"defaultIdleTtlSeconds,omitempty"`
+	MaxIdleTTLSeconds        int64 `json:"maxIdleTtlSeconds,omitempty"`
+	MaxLifetimeSeconds       int64 `json:"maxLifetimeSeconds,omitempty"`
 }
 
 // BrainSpec configures the Brain container image, harness, credentials, and skills.
@@ -88,6 +115,10 @@ type BrainSpec struct {
 	Model   string         `json:"model,omitempty"`
 	Effort  string         `json:"effort,omitempty"`
 	Skills  []SkillRef     `json:"skills,omitempty"`
+	// SessionMeta is sent to the harness as _meta of ACP session/new: the
+	// harness's own options, such as which built-in tools are on. The
+	// orchestrator passes it through without reading it.
+	SessionMeta json.RawMessage `json:"sessionMeta,omitempty"`
 }
 
 // BrainAuthSpec binds model credentials to a Brain pod.
@@ -130,9 +161,12 @@ type HandsSpec struct {
 	AllowedTools []string `json:"allowedTools,omitempty"`
 }
 
-// OrchestrationSpec controls whether a profile can spawn child tasks.
+// OrchestrationSpec controls whether a profile can spawn child sessions.
 type OrchestrationSpec struct {
 	AllowSpawn           bool     `json:"allowSpawn,omitempty"`
 	MaxChildren          int      `json:"maxChildren,omitempty"`
 	AllowedChildProfiles []string `json:"allowedChildProfiles,omitempty"`
+	// ResolveChildInterrupts lets the agent answer its children's
+	// interrupts. Off unless set: API clients answer otherwise.
+	ResolveChildInterrupts bool `json:"resolveChildInterrupts,omitempty"`
 }

@@ -1,0 +1,228 @@
+{{- if .Values.networkPolicies.enabled }}
+{{- $np := .Values.networkPolicies -}}
+{{- $name := include "tars.fullname" . -}}
+{{- $ns := .Values.sandboxes.namespace -}}
+{{- $dns := `- toEndpoints:
+    - matchLabels:
+        k8s:io.kubernetes.pod.namespace: kube-system
+        k8s-app: kube-dns
+  toPorts:
+    - ports:
+        - port: "53"
+          protocol: UDP
+        - port: "53"
+          protocol: TCP` -}}
+# The orchestrator. Its internal port takes session sandboxes and nothing
+# else; its API port also takes the sandboxes of agents that delegate.
+# Nothing in its egress leads towards a sandbox.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  ingress:
+    # Kubelet probes.
+    - fromEntities:
+        - host
+    {{- range $np.apiClientNamespaces }}
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ . }}
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    {{- end }}
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $ns }}
+            tars.io/role: session-sandbox
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $ns }}
+            tars.io/role: session-sandbox
+            tars.io/control-plane: "true"
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+  egress:
+    - toEntities:
+        - kube-apiserver
+    {{- $dns | nindent 4 }}
+    {{- with $np.databasePodLabels }}
+    - toEndpoints:
+        - matchLabels:
+            {{- toYaml . | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $np.databasePort | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- with (include "tars.artifactStoreEgress" .) }}
+    # The artifact store.
+    {{- . | trim | nindent 4 }}
+    {{- end }}
+    {{- with $np.orchestratorExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+# Anything in the sandbox namespace that no other policy selects gets no
+# access, so a mislabelled pod is cut off instead of unrestricted.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: default-deny
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  endpointSelector: {}
+  ingress:
+    - {}
+  egress:
+    - {}
+---
+# Session sandboxes: nothing in but the kubelet's probe of Hands; out to
+# DNS, the internet over TLS, and the orchestrator's internal port.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-session-sandbox
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+  ingress:
+    # The node probes Hands' readiness. Cilium admits the local host by
+    # default, but not where it runs with --allow-localhost=policy.
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+  egress:
+    {{- $dns | nindent 4 }}
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Release.Namespace }}
+            app.kubernetes.io/name: {{ $name }}
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    {{- if or $np.artifactStore.podLabels (ne (toString $np.artifactStore.port) "443") }}
+    {{- with (include "tars.artifactStoreEgress" .) }}
+    # The artifact store, which Hands uploads to directly.
+    {{- . | trim | nindent 4 }}
+    {{- end }}
+    {{- end }}
+    {{- with $np.sandboxExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+# Sandboxes of agents that delegate also reach the API's port, for /mcp.
+# Their sessions' tokens are good for that endpoint only.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-session-control-plane
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/control-plane: "true"
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Release.Namespace }}
+            app.kubernetes.io/name: {{ $name }}
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+{{- if .Values.views.enabled }}
+---
+# The stream proxy: in from whatever fronts it, out to the sandbox router.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-stream-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: tars-stream-proxy
+  ingress:
+    # Kubelet probes.
+    - fromEntities:
+        - host
+    {{- range $np.streamClientNamespaces }}
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ . }}
+      toPorts:
+        - ports:
+            - port: "8082"
+              protocol: TCP
+    {{- end }}
+  egress:
+    {{- $dns | nindent 4 }}
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $np.sandboxRouter.namespace }}
+            {{- toYaml $np.sandboxRouter.podLabels | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $np.sandboxRouter.port | quote }}
+              protocol: TCP
+---
+# Session sandboxes take the sandbox router on the view port, and nothing
+# else. This adds to tars-session-sandbox, which admits nothing.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-session-views
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $np.sandboxRouter.namespace }}
+            {{- toYaml $np.sandboxRouter.podLabels | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "8001"
+              protocol: TCP
+{{- end }}
+{{- end }}

@@ -51,6 +51,7 @@ func (s *Session) Clone() *Session {
 	c.QueuedAt = cloneTime(s.QueuedAt)
 	c.StartingAt = cloneTime(s.StartingAt)
 	c.NextDeadlineAt = cloneTime(s.NextDeadlineAt)
+	c.LinkLostAt = cloneTime(s.LinkLostAt)
 	if s.Runtime != nil {
 		c.Runtime = cloneJSON(s.Runtime)
 	}
@@ -83,6 +84,30 @@ func (r *Run) Clone() *Run {
 }
 
 // Clone returns a deep copy.
+// Clone returns a copy.
+func (v *View) Clone() *View {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	if v.Metadata != nil {
+		c.Metadata = make(map[string]any, len(v.Metadata))
+		for k, val := range v.Metadata {
+			c.Metadata[k] = val
+		}
+	}
+	return &c
+}
+
+// Clone returns a copy.
+func (a *Artifact) Clone() *Artifact {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
 func (i *Interrupt) Clone() *Interrupt {
 	if i == nil {
 		return nil
@@ -137,6 +162,17 @@ type ordinalCursor struct {
 	N int64 `json:"n"`
 }
 
+// Decoding wants every field present: a cursor such as "{}" was not made
+// here, and must not read as the zero position.
+type timeCursorIn struct {
+	T  *int64  `json:"t"`
+	ID *string `json:"id"`
+}
+
+type ordinalCursorIn struct {
+	N *int64 `json:"n"`
+}
+
 // MatchSession reports whether s passes the filter.
 func MatchSession(s *Session, f SessionFilter) bool {
 	if len(f.Statuses) > 0 {
@@ -182,11 +218,11 @@ func DecodeTimeCursor(cursor string) (t time.Time, id string, ok bool, err error
 	if cursor == "" {
 		return time.Time{}, "", false, nil
 	}
-	var c timeCursor
-	if err := decodeCursor(cursor, &c); err != nil {
-		return time.Time{}, "", false, err
+	var c timeCursorIn
+	if err := decodeCursor(cursor, &c); err != nil || c.T == nil || c.ID == nil || *c.ID == "" {
+		return time.Time{}, "", false, ErrInvalidCursor
 	}
-	return time.Unix(0, c.T).UTC(), c.ID, true, nil
+	return time.Unix(0, *c.T).UTC(), *c.ID, true, nil
 }
 
 // PageByTime cuts one page out of items already sorted newest first.
@@ -224,9 +260,9 @@ func DecodeOrdinalCursor(cursor string) (int64, error) {
 	if cursor == "" {
 		return 0, nil
 	}
-	var c ordinalCursor
-	if err := decodeCursor(cursor, &c); err != nil || c.N < 0 {
+	var c ordinalCursorIn
+	if err := decodeCursor(cursor, &c); err != nil || c.N == nil || *c.N < 0 {
 		return 0, ErrInvalidCursor
 	}
-	return c.N, nil
+	return *c.N, nil
 }

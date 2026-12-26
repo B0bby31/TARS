@@ -20,6 +20,7 @@ import (
 	"go/format"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -205,13 +206,16 @@ type goType struct {
 	// pointer is true for types that are referred to by pointer when optional.
 	structLike bool
 	nullable   bool
+	// list and dict mark slices and maps, including named list types, whose nil
+	// value encodes as null rather than [] or {}.
+	list, dict bool
 }
 
 type field struct {
 	json     string
 	schema   *node
 	required bool
-	constVal string
+	constVal string // Go literal of the property's const, if it has one
 }
 
 func (g *generator) generate() ([]byte, error) {
@@ -369,19 +373,20 @@ func (g *generator) typeOf(s *node, hint string) goType {
 	}
 	if ref := s.str("$ref"); ref != "" {
 		owner, name, target := g.resolve(ref)
+		null := hasNull(target.strs("type"))
 		switch owner.kind(target) {
 		case kindAlias, kindScalar:
 			return owner.qualify(g, owner.typeOf(target, exported(name)))
 		case kindAny:
 			return goType{name: "json.RawMessage"}
 		case kindMap:
-			return goType{name: "map[string]any"}
+			return goType{name: "map[string]any", dict: true, nullable: null}
 		case kindEnum:
-			return owner.qualify(g, goType{name: exported(name), base: "string"})
+			return owner.qualify(g, goType{name: exported(name), base: "string", nullable: null})
 		case kindArray:
-			return owner.qualify(g, goType{name: exported(name)})
+			return owner.qualify(g, goType{name: exported(name), list: true, nullable: null})
 		default:
-			t := goType{name: exported(name), structLike: true, nullable: hasNull(target.strs("type"))}
+			t := goType{name: exported(name), structLike: true, nullable: null}
 			return owner.qualify(g, t)
 		}
 	}
@@ -431,13 +436,13 @@ func (g *generator) typeOf(s *node, hint string) goType {
 	case "boolean":
 		return goType{name: "bool", nullable: null}
 	case "array":
-		return goType{name: "[]" + g.typeOf(s.get("items"), hint+"Item").name}
+		return goType{name: "[]" + g.typeOf(s.get("items"), hint+"Item").name, list: true, nullable: null}
 	case "object":
 		if s.has("properties") {
 			g.pending = append(g.pending, pendingStruct{name: hint, schema: s})
 			return goType{name: hint, structLike: true, nullable: null}
 		}
-		return goType{name: "map[string]any"}
+		return goType{name: "map[string]any", dict: true, nullable: null}
 	}
 	return goType{name: "json.RawMessage"}
 }
@@ -513,8 +518,13 @@ func (g *generator) fields(s *node) []field {
 			for _, key := range props.keys {
 				p := props.get(key)
 				f := field{json: key, schema: p, required: required[key]}
-				if c := p.str("const"); c != "" {
-					f.constVal = c
+				if c := p.get("const"); c != nil {
+					switch v := c.scalar.(type) {
+					case string:
+						f.constVal = strconv.Quote(v)
+					case bool:
+						f.constVal = strconv.FormatBool(v)
+					}
 				}
 				add(f)
 			}
@@ -539,7 +549,7 @@ func (g *generator) emitStruct(name string, s *node) {
 	type line struct {
 		goName, typ, tag string
 		constVal         string
-		requiredSlice    bool
+		empty            string // literal a nil required list or map is encoded as
 	}
 	var lines []line
 	for _, f := range fields {
@@ -547,7 +557,9 @@ func (g *generator) emitStruct(name string, s *node) {
 		l := line{goName: exported(f.json), constVal: f.constVal}
 		l.typ, l.tag = fieldSpelling(t, f.required)
 		l.tag = fmt.Sprintf(l.tag, f.json)
-		l.requiredSlice = f.required && strings.HasPrefix(t.name, "[]")
+		if f.required {
+			l.empty = emptyOf(t, false)
+		}
 		lines = append(lines, l)
 	}
 
@@ -557,19 +569,24 @@ func (g *generator) emitStruct(name string, s *node) {
 	}
 	fmt.Fprintf(&g.out, "}\n\n")
 
-	// Constants and required lists are enforced when marshalling, so a value
-	// built field by field still satisfies the schema.
+	// Constants and required lists and maps are enforced when marshalling, so a
+	// value built field by field still satisfies the schema.
 	var fixes []string
 	for _, l := range lines {
-		if l.constVal != "" {
-			fixes = append(fixes, fmt.Sprintf("p.%s = %q", l.goName, l.constVal))
+		switch {
+		case l.constVal == "":
+		case strings.HasPrefix(l.typ, "*"):
+			// An optional constant stays absent when unset.
+			fixes = append(fixes, fmt.Sprintf("if p.%s != nil {\n\t\tc := %s(%s)\n\t\tp.%s = &c\n\t}", l.goName, l.typ[1:], l.constVal, l.goName))
+		default:
+			fixes = append(fixes, fmt.Sprintf("p.%s = %s", l.goName, l.constVal))
 		}
-		if l.requiredSlice {
-			fixes = append(fixes, fmt.Sprintf("if p.%s == nil {\n\t\tp.%s = %s{}\n\t}", l.goName, l.goName, l.typ))
+		if l.empty != "" {
+			fixes = append(fixes, fmt.Sprintf("if p.%s == nil {\n\t\tp.%s = %s\n\t}", l.goName, l.goName, l.empty))
 		}
 	}
 	if len(fixes) > 0 {
-		fmt.Fprintf(&g.out, "// MarshalJSON fills constant fields and encodes required lists as [].\n")
+		fmt.Fprintf(&g.out, "// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.\n")
 		fmt.Fprintf(&g.out, "func (v %s) MarshalJSON() ([]byte, error) {\n\ttype plain %s\n\tp := plain(v)\n", name, name)
 		for _, fix := range fixes {
 			fmt.Fprintf(&g.out, "\t%s\n", fix)
@@ -584,7 +601,7 @@ func fieldSpelling(t goType, required bool) (typ, tag string) {
 	case t.nullable:
 		// Nullable fields are always written, as null when unset.
 		typ = "*" + t.name
-		if isRefLike(t.name) {
+		if isRefLike(t) {
 			typ = t.name
 		}
 		return typ, "%s"
@@ -598,8 +615,8 @@ func fieldSpelling(t goType, required bool) (typ, tag string) {
 	}
 }
 
-func isRefLike(name string) bool {
-	return strings.HasPrefix(name, "[]") || strings.HasPrefix(name, "map[") || name == "json.RawMessage"
+func isRefLike(t goType) bool {
+	return t.list || t.dict || t.name == "json.RawMessage"
 }
 
 // emitUnion writes one struct that can hold any member of a oneOf.
@@ -619,9 +636,11 @@ func (g *generator) emitUnion(name string, s *node) {
 	var order []string
 	byName := map[string]*merged{}
 	members := s.list("oneOf")
-	for _, m := range members {
+	memberFields := make([][]field, len(members))
+	for i, m := range members {
 		owner, memberName, target := g.resolve(m.str("$ref"))
-		for _, f := range owner.fields(target) {
+		memberFields[i] = owner.fields(target)
+		for _, f := range memberFields[i] {
 			t := owner.qualify(g, owner.typeOf(f.schema, exported(memberName)+exported(f.json)))
 			cur, ok := byName[f.json]
 			if !ok {
@@ -650,9 +669,125 @@ func (g *generator) emitUnion(name string, s *node) {
 			t = goType{name: "json.RawMessage"}
 		}
 		typ, tag := fieldSpelling(t, m.required == len(members))
+		if t.nullable && m.count < len(members) {
+			// Written as null only by the variants that have it; see MarshalJSON.
+			tag += ",omitempty"
+		}
+		if emptyOf(m.typ, m.conflict) != "" && m.required > 0 {
+			// Some variant requires this list or map, so only nil is left out:
+			// omitempty would drop a required [] or {} as well.
+			tag = strings.Replace(tag, ",omitempty", ",omitzero", 1)
+		}
 		fmt.Fprintf(&g.out, "\t%s %s `json:\"%s\"`\n", exported(key), typ, fmt.Sprintf(tag, key))
 	}
 	fmt.Fprintf(&g.out, "}\n\n")
+
+	// The discriminator is the property every member pins to a constant. With
+	// it, a value carries what its variant's own struct would write, and no
+	// more: the fields the variant declares, its required lists and maps as []
+	// and {}, and its nullable fields as null.
+	disc := ""
+	for _, key := range order {
+		pinned := 0
+		for _, fs := range memberFields {
+			for _, f := range fs {
+				if f.json == key && f.constVal != "" {
+					pinned++
+				}
+			}
+		}
+		if pinned == len(members) {
+			disc = key
+			break
+		}
+	}
+	if disc == "" {
+		return
+	}
+	// Members that share a discriminator value cannot be told apart: such a
+	// value may carry the fields of any of them.
+	type variant struct {
+		val    string
+		fields []field
+		has    map[string]bool
+	}
+	var variants []*variant
+	byVal := map[string]*variant{}
+	for _, fs := range memberFields {
+		val := ""
+		for _, f := range fs {
+			if f.json == disc {
+				val = f.constVal
+			}
+		}
+		vr := byVal[val]
+		if vr == nil {
+			vr = &variant{val: val, has: map[string]bool{}}
+			byVal[val] = vr
+			variants = append(variants, vr)
+		}
+		for _, f := range fs {
+			if !vr.has[f.json] {
+				vr.has[f.json] = true
+				vr.fields = append(vr.fields, f)
+			}
+		}
+	}
+	var cases []string
+	nulls := false
+	for _, vr := range variants {
+		var fixes []string
+		for _, f := range vr.fields {
+			m := byName[f.json]
+			goName := exported(f.json)
+			if empty := emptyOf(m.typ, m.conflict); empty != "" && f.required {
+				fixes = append(fixes, fmt.Sprintf("\t\tif p.%s == nil {\n\t\t\tp.%s = %s\n\t\t}\n", goName, goName, empty))
+			}
+			if m.typ.nullable && !m.conflict && m.count < len(members) {
+				nulls = true
+				fixes = append(fixes, fmt.Sprintf("\t\tif p.%s == nil {\n\t\t\tnulls = append(nulls, %q)\n\t\t}\n", goName, f.json))
+			}
+		}
+		// The fields of the other variants are left behind, whatever they hold.
+		var keep []string
+		for _, key := range order {
+			if vr.has[key] {
+				keep = append(keep, fmt.Sprintf("%s: v.%s", exported(key), exported(key)))
+			}
+		}
+		selected := ""
+		if len(keep) < len(order) {
+			selected = fmt.Sprintf("\t\tp = plain{%s}\n", strings.Join(keep, ", "))
+		}
+		if selected != "" || len(fixes) > 0 {
+			cases = append(cases, fmt.Sprintf("\tcase %s:\n%s%s", vr.val, selected, strings.Join(fixes, "")))
+		}
+	}
+	if len(cases) == 0 {
+		return
+	}
+	fmt.Fprintf(&g.out, "// MarshalJSON writes what the value's variant calls for: the fields it\n// declares and no other variant's, required lists and maps as [] and {}, and\n// its nullable fields as null when unset. A value whose discriminator names no\n// variant is written as it is.\n")
+	fmt.Fprintf(&g.out, "func (v %s) MarshalJSON() ([]byte, error) {\n\ttype plain %s\n\tp := plain(v)\n", name, name)
+	if nulls {
+		fmt.Fprintf(&g.out, "\tvar nulls []string\n")
+	}
+	fmt.Fprintf(&g.out, "\tswitch v.%s {\n%s\t}\n", exported(disc), strings.Join(cases, ""))
+	if !nulls {
+		fmt.Fprintf(&g.out, "\treturn json.Marshal(p)\n}\n\n")
+		return
+	}
+	// The discriminator is always written, so the object is never empty.
+	fmt.Fprintf(&g.out, "\tb, err := json.Marshal(p)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
+	fmt.Fprintf(&g.out, "\tfor _, key := range nulls {\n\t\tb = append(b[:len(b)-1], `,\"`+key+`\":null}`...)\n\t}\n\treturn b, nil\n}\n\n")
+}
+
+// emptyOf returns the literal of the empty list or map of a field's type, or
+// "" when the field is neither or may be null.
+func emptyOf(t goType, conflict bool) string {
+	if conflict || t.nullable || !(t.list || t.dict) {
+		return ""
+	}
+	return t.name + "{}"
 }
 
 // ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ token="stock-client-token"
 
 cd "$root"
 go build -o "$root/bin/stock-client-server" ./cmd/tars-orchestrator
-TARS_MODE=sessions TARS_API_TOKEN="$token" LISTEN_ADDR="127.0.0.1:$port" LOG_LEVEL=WARN "$root/bin/stock-client-server" &
+TARS_API_TOKEN="$token" TARS_LISTEN_ADDR="127.0.0.1:$port" TARS_LOG_LEVEL=WARN "$root/bin/stock-client-server" &
 server=$!
 trap 'kill "$server" 2>/dev/null || true; rm -f "$root/bin/stock-client-server"' EXIT
 

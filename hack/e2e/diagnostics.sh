@@ -16,7 +16,6 @@ k get events -A --sort-by=.lastTimestamp >"${OUT}/events.txt" 2>&1
 k get helmreleases,ocirepositories -A -o yaml >"${OUT}/flux.yaml" 2>&1
 k get sandboxes,sandboxclaims,sandboxwarmpools,sandboxtemplates -A -o yaml >"${OUT}/agent-sandbox.yaml" 2>&1
 k get clusters.postgresql.cnpg.io -A -o yaml >"${OUT}/cnpg.yaml" 2>&1
-k get jobs -A -o yaml >"${OUT}/jobs.yaml" 2>&1
 
 for ns in "${ORCH_NS}" "${SANDBOX_NS}" "${SANDBOX_SYSTEM_NS}" "${E2E_NS}" flux-system cnpg-system; do
 	k -n "${ns}" describe pods >"${OUT}/describe-pods-${ns}.txt" 2>&1
@@ -28,8 +27,4 @@ for ns in "${ORCH_NS}" "${SANDBOX_NS}" "${SANDBOX_SYSTEM_NS}" "${E2E_NS}" flux-s
 	done
 done
 
-if [[ -s "${E2E_DIR}/orchestrator-service" ]]; then
-	k get --raw "/api/v1/namespaces/${ORCH_NS}/services/$(cat "${E2E_DIR}/orchestrator-service"):http/proxy/metrics" \
-		>"${OUT}/orchestrator-metrics.txt" 2>&1
-fi
 log "Done"

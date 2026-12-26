@@ -1,0 +1,51 @@
+# The sandbox of agents that delegate, on kind: see sandbox-template-patch.yaml.
+- op: remove
+  path: /spec/podTemplate/spec/runtimeClassName
+- op: remove
+  path: /spec/podTemplate/spec/nodeSelector
+- op: remove
+  path: /spec/podTemplate/spec/tolerations
+- op: test
+  path: /spec/podTemplate/spec/containers/0/name
+  value: brain
+- op: replace
+  path: /spec/podTemplate/spec/containers/0/image
+  value: ghcr.io/b0bby31/tars/session-brain:e2e
+- op: remove
+  path: /spec/podTemplate/spec/containers/0/envFrom
+# kind has no Cilium: agent-sandbox manages the policy here, with rules for
+# cluster DNS and the orchestrator's internal port and API port (/mcp).
+- op: test
+  path: /spec/networkPolicyManagement
+  value: Unmanaged
+- op: replace
+  path: /spec/networkPolicyManagement
+  value: Managed
+- op: add
+  path: /spec/networkPolicy
+  value:
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: agent-orchestrator
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: tars-orchestrator
+        ports:
+          - protocol: TCP
+            port: 8081
+          - protocol: TCP
+            port: 8080

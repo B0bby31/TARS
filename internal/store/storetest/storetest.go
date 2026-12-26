@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,6 +59,9 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"Deadlines":            deadlines,
 		"WakeUps":              wakeUps,
 		"Prune":                prune,
+		"PruneSessionKeys":     pruneSessionKeys,
+		"Artifacts":            artifacts,
+		"Views":                views,
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -562,15 +566,15 @@ func listsAndFleet(t *testing.T, st store.Store) {
 	if queued, _ := st.QueuedSessions(ctx, 2); fmt.Sprint(queued) != "[s0 s2]" {
 		t.Fatalf("queued, oldest first: %v", queued)
 	}
-	_ = st.WithSession(ctx, "s3", func(tx store.SessionTx) error {
-		if n, _ := tx.CountChildren(); n != 0 {
-			t.Fatalf("s3 has %d children", n)
+	_ = st.WithSession(ctx, "probe", func(tx store.SessionTx) error {
+		if p, n, err := tx.Parent("s3"); err != nil || p.ID != "s3" || n != 0 {
+			t.Fatalf("s3 as a parent: %+v %d %v", p, n, err)
 		}
-		return nil
-	})
-	_ = st.WithSession(ctx, "s0", func(tx store.SessionTx) error {
-		if n, _ := tx.CountChildren(); n != 1 {
-			t.Fatalf("s0 has %d children", n)
+		if p, n, err := tx.Parent("s0"); err != nil || p.ID != "s0" || n != 1 {
+			t.Fatalf("s0 as a parent: %+v %d %v", p, n, err)
+		}
+		if _, _, err := tx.Parent("nobody"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("an unknown parent: %v", err)
 		}
 		return nil
 	})
@@ -740,5 +744,220 @@ func prune(t *testing.T, st store.Store) {
 	}
 	if _, err := st.GetSession(ctx, "recent"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// pruneSessionKeys: an idempotency key does not outlive the session it
+// points at, so a replay after the session was pruned finds nothing rather
+// than a record of a session that is not there.
+func pruneSessionKeys(t *testing.T, st store.Store) {
+	now := time.Now().UTC()
+	longAgo := now.Add(-48 * time.Hour)
+	key := func(id string) store.IdempotencyRecord {
+		return store.IdempotencyRecord{Principal: "p", Path: "POST /x", Key: id, RequestHash: "h", SessionID: id, RunID: "r", ExpiresAt: now.Add(time.Hour)}
+	}
+	for _, id := range []string{"gone", "kept"} {
+		create(t, st, id, now.Add(-72*time.Hour), func(s *store.Session) {
+			if id == "gone" {
+				s.Status, s.ClosedAt = api.SessionStatusClosed, &longAgo
+			}
+		})
+		_ = st.WithSession(ctx, id, func(tx store.SessionTx) error {
+			tx.PutIdempotency(key(id))
+			return nil
+		})
+	}
+	out, err := st.Prune(ctx, store.Retention{Now: now, Sessions: 24 * time.Hour})
+	if err != nil || out.Sessions != 1 || out.IdempotencyKeys != 1 {
+		t.Fatalf("prune: %+v %v", out, err)
+	}
+	err = st.WithSession(ctx, "gone", func(tx store.SessionTx) error {
+		if tx.Session() != nil {
+			t.Fatal("the pruned session is still there")
+		}
+		if rec, err := tx.Idempotency("p", "POST /x", "gone"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("key of a pruned session: %+v %v", rec, err)
+		}
+		if rec, err := tx.Idempotency("p", "POST /x", "kept"); err != nil || rec.SessionID != "kept" {
+			t.Fatalf("key of a kept session: %+v %v", rec, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// IdempotencyClock checks that keys expire by the clock the store was
+// opened with, which now reads and the test moves; it is far from the wall
+// clock's time.
+func IdempotencyClock(t *testing.T, st store.Store, now *time.Time) {
+	create(t, st, "s", *now, nil)
+	lookup := func() error {
+		var found error
+		err := st.WithSession(ctx, "s", func(tx store.SessionTx) error {
+			_, found = tx.Idempotency("p", "POST /x", "k")
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	put := func() {
+		err := st.WithSession(ctx, "s", func(tx store.SessionTx) error {
+			tx.PutIdempotency(store.IdempotencyRecord{Principal: "p", Path: "POST /x", Key: "k", RequestHash: "h", SessionID: "s", RunID: "r", ExpiresAt: now.Add(time.Hour)})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	put()
+	if err := lookup(); err != nil {
+		t.Fatalf("a key that has not expired by the store's clock: %v", err)
+	}
+	*now = now.Add(2 * time.Hour)
+	if err := lookup(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a key that has expired by the store's clock: %v", err)
+	}
+	// An expired key gives way to a new one.
+	put()
+	if err := lookup(); err != nil {
+		t.Fatalf("a key put over an expired one: %v", err)
+	}
+}
+
+func artifacts(t *testing.T, st store.Store) {
+	if _, _, err := st.ListArtifacts(ctx, "missing", store.Page{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("artifacts of a missing session: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	create(t, st, "s1", now, nil)
+	create(t, st, "s2", now, nil)
+	put := func(session string, a store.Artifact) {
+		t.Helper()
+		if err := st.WithSession(ctx, session, func(tx store.SessionTx) error {
+			tx.PutArtifact(&a)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range []string{"a1", "a2", "a3"} {
+		put("s1", store.Artifact{
+			ID: id, SessionID: "s1", RunID: "r1", Name: id + ".txt", MimeType: "text/plain", SizeBytes: int64(i + 1),
+			SHA256: "abc", Status: store.ArtifactReady, CreatedAt: now.Add(time.Duration(i) * time.Second),
+		})
+	}
+	put("s1", store.Artifact{ID: "a4", SessionID: "s1", Name: "pending.bin", MimeType: "application/octet-stream", Status: store.ArtifactPending, CreatedAt: now.Add(time.Minute)})
+	put("s2", store.Artifact{ID: "a1", SessionID: "s2", Name: "other.txt", MimeType: "text/plain", Status: store.ArtifactReady, CreatedAt: now})
+
+	got, err := st.GetArtifact(ctx, "s1", "a2")
+	if err != nil || got.Name != "a2.txt" || got.SizeBytes != 2 || got.RunID != "r1" || !got.CreatedAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("GetArtifact = %+v, %v", got, err)
+	}
+	if got, err := st.GetArtifact(ctx, "s1", "a4"); err != nil || got.Status != store.ArtifactPending {
+		t.Fatalf("a pending artifact: %+v, %v", got, err)
+	}
+	if _, err := st.GetArtifact(ctx, "s2", "a2"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("another session's artifact: %v", err)
+	}
+
+	// Newest first, ready only, in pages.
+	var ids []string
+	page := store.Page{Limit: 2}
+	for {
+		items, next, err := st.ListArtifacts(ctx, "s1", page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range items {
+			ids = append(ids, a.ID)
+		}
+		if next == "" {
+			break
+		}
+		page.Cursor = next
+	}
+	if strings.Join(ids, ",") != "a3,a2,a1" {
+		t.Fatalf("listed %v", ids)
+	}
+
+	// Confirming an upload is an update, seen by the next transaction.
+	if err := st.WithSession(ctx, "s1", func(tx store.SessionTx) error {
+		all, err := tx.Artifacts()
+		if err != nil {
+			return err
+		}
+		if len(all) != 4 || all[3].ID != "a4" {
+			t.Errorf("the transaction sees %d artifacts", len(all))
+		}
+		all[3].Status = store.ArtifactReady
+		tx.PutArtifact(all[3])
+		again, err := tx.Artifacts()
+		if err != nil {
+			return err
+		}
+		if len(again) != 4 || again[3].Status != store.ArtifactReady {
+			t.Errorf("a transaction does not see its own change")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if items, _, err := st.ListArtifacts(ctx, "s1", store.Page{}); err != nil || len(items) != 4 || items[0].ID != "a4" {
+		t.Fatalf("after confirming: %d artifacts, %v", len(items), err)
+	}
+}
+
+func views(t *testing.T, st store.Store) {
+	if _, err := st.ListViews(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("views of a missing session: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	create(t, st, "s1", now, nil)
+	create(t, st, "s2", now, nil)
+	if got, err := st.ListViews(ctx, "s1"); err != nil || len(got) != 0 {
+		t.Fatalf("views of a new session: %v, %v", got, err)
+	}
+	if err := st.WithSession(ctx, "s1", func(tx store.SessionTx) error {
+		tx.PutView(&store.View{ID: "v2", SessionID: "s1", Kind: "vnc", Status: store.ViewActive, Metadata: map[string]any{"width": float64(1280)}, CreatedAt: now.Add(time.Second)})
+		tx.PutView(&store.View{ID: "v1", SessionID: "s1", Kind: "terminal_pty", Status: store.ViewActive, CreatedAt: now})
+		all, err := tx.Views()
+		if err != nil || len(all) != 2 || all[0].ID != "v1" || all[1].ID != "v2" {
+			t.Errorf("the transaction sees %v, %v", all, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WithSession(ctx, "s2", func(tx store.SessionTx) error {
+		tx.PutView(&store.View{ID: "v1", SessionID: "s2", Kind: "vnc", Status: store.ViewActive, CreatedAt: now})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Changed in place: status, metadata and the announcement.
+	if err := st.WithSession(ctx, "s1", func(tx store.SessionTx) error {
+		all, err := tx.Views()
+		if err != nil || len(all) != 2 {
+			t.Fatalf("views: %v, %v", all, err)
+		}
+		all[0].Status, all[0].Announced = store.ViewClosed, true
+		tx.PutView(all[0])
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.ListViews(ctx, "s1")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("ListViews = %v, %v", got, err)
+	}
+	if v := got[0]; v.ID != "v1" || v.Kind != "terminal_pty" || v.Status != store.ViewClosed || !v.Announced || v.Metadata != nil || !v.CreatedAt.Equal(now) || v.SessionID != "s1" {
+		t.Errorf("first view: %+v", v)
+	}
+	if v := got[1]; v.ID != "v2" || v.Status != store.ViewActive || v.Announced || v.Metadata["width"] != float64(1280) {
+		t.Errorf("second view: %+v", v)
 	}
 }

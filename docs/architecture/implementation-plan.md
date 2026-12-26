@@ -112,7 +112,7 @@ Sizes are relative. Phases 5 to 7 are independent of each other, as are 9 to 12.
 - The fake harness behind the relay passes the conformance scope of phases 1 and 2.
 - A real harness completes a multi-turn conversation locally.
 
-**Decide first:** which of `agy` and Claude is the first harness. Then run its hands-on [verification](./open-questions.md#1-harness-verification).
+**Decided:** Claude is the first harness ([ADR 0011](./decisions/0011-claude-first-harness.md)). What its hands-on run covered and what is left is under [harness verification](./open-questions.md#run-locally).
 
 ## Phase 4: Kubernetes runtime
 
@@ -141,6 +141,8 @@ Sizes are relative. Phases 5 to 7 are independent of each other, as are 9 to 12.
 
 If pod identity fails, fall back to a cold start with a per-session Secret.
 
+**Status:** built and tested without a cluster; `workspaces` is on when a workspaces file is configured. A chart install has run one `agy` session under runc; "done when" and "verify first" are still open: see [open question 6](./open-questions.md#6-what-has-not-run-on-a-cluster). The manifests are in `deploy/`.
+
 ## Phase 5: Interrupts
 
 **Build**
@@ -149,6 +151,8 @@ If pod identity fails, fall back to a cold start with a per-session Secret.
 - `GET /v1/interrupts`, `interrupt.created` and `interrupt.resolved`, expiry.
 
 **Done when** conformance passes for the interrupt flow, including an answer from a client that did not start the run.
+
+**Status:** done with the fake harness, in memory, on PostgreSQL across two replicas, and through relay processes. A permission request from a real harness has not been seen.
 
 ## Phase 6: Session trees and `/mcp`
 
@@ -160,6 +164,8 @@ If pod identity fails, fall back to a cold start with a per-session Secret.
 
 **Done when** a Meta-Orchestrator spawns two workers, waits for both and reports their results, and the guardrail tests pass.
 
+**Status:** done with scripted agents: as local relay and harness processes for the delegation itself, in memory for the guardrails, on PostgreSQL across two replicas for the child count. Not run on a cluster or with a real harness.
+
 ## Phase 7: Multi-replica hardening
 
 **Build**
@@ -170,19 +176,27 @@ If pod identity fails, fall back to a cold start with a per-session Secret.
 
 **Done when** the [chaos tests](./operations/testing.md#chaos-tests) pass repeatedly with two replicas.
 
+**Status:** done as Go tests with scripted agents: two replicas on PostgreSQL, relays as local processes, a fake Kubernetes API. Not run on a cluster; the release's two replicas and rolling update are rendered, not applied.
+
 ## Phase 8: Cutover
 
 Remove the task handlers, engine, store, migrations and `fake-agy`. Rename configuration. Regenerate the root `README.md`.
 
+**Status:** done. `internal/orchestrator`, `internal/taskstore`, `internal/fakeagy`, `cmd/fake-agy` and the runner's `run` are gone, `TARS_MODE` with them. The session manifests are the only ones in `deploy/`. Configuration is `TARS_`-prefixed ([deployment](./operations/deployment.md#orchestrator-configuration)). The kind scripts and smoke test are rewritten and not run. `.github/workflows/containers.yml` could not be changed in this work: it still builds `agy-brain` and no `session-brain` image.
+
 ## Phase 9: Artifacts
 
 **Build:** object storage, artifact endpoints, [presigned uploads from Hands](./components/hands.md#artifacts), presigned downloads, `artifact.created`.
+
+**Status:** done as Go tests: Hands' publisher against the orchestrator and an S3-compatible store (SeaweedFS locally, a stand-in in CI), with the signing checked against AWS's documented example. Not run on a cluster, with a real harness calling the tool, or against Amazon S3. See [open questions](./open-questions.md#6-what-has-not-run-on-a-cluster).
 
 ## Phase 10: Live views
 
 **Build:** [`tars-stream-proxy`](./components/stream-proxy.md), viewer tokens, a graphical Hands variant, PTY streaming, view registration.
 
 **Done when** a browser watches a desktop and a terminal, and injected input is shown not to reach the sandbox.
+
+**Status:** built, and "done when" met without a browser. In Go tests a client watches a terminal and a screen through the proxy and its input does not arrive. As containers, a test client watched a real `Xvnc` desktop through `tars-stream-proxy`; keys typed through the proxy did not reach a terminal on that desktop, and the same keys sent to the sandbox directly did. Not done: noVNC or xterm.js in a browser, the sandbox router in between, a cluster. Decisions in [ADR 0015](./decisions/0015-live-views.md).
 
 ## Phase 11: Hibernation
 
@@ -192,9 +206,13 @@ Remove the task handlers, engine, store, migrations and `fake-agy`. Rename confi
 
 The harness-state volume is mounted on the session subdirectory only, so credentials never reach it ([question 1](./open-questions.md#1-harness-verification)).
 
+**Status:** built, and "done when" met with the scripted harness. In Go tests a session hibernates, its relay and harness processes end, and the processes that come next load the conversation from what the harness kept on disk; the event log has every event once, and the workspace is as it was left. Suspend and resume against Kubernetes are tested with a fake client only. Not done: a cluster, and `session/load` with a real harness. Decisions in [ADR 0016](./decisions/0016-hibernation.md); manifests in `deploy/hibernation/`.
+
 ## Phase 12: Second harness
 
 **Build:** the image for whichever of `agy` and Claude phase 3 did not target, passing [harness verification](./open-questions.md#1-harness-verification). Multiple repositories.
+
+**Status:** the `agy` image is built; harness verification is **not passed**: one turn ran on a cluster from a seeded login, and the remaining checks have not been made. Done: `build/agy-brain.Dockerfile` is a session Brain (`agy`, pinned to 1.6.4, behind the relay), `seed-home` and `pkg/contract` are cut down to what a session needs, and `deploy/agy/` has its pool and profile ([ADR 0017](./decisions/0017-agy-session-harness.md)). Run in the image (1.6.1) with a read-only root, no capabilities and no network: `seed-home`, then `agy acp` on the seeded settings, which answers `initialize` and refuses `session/new` with "Authentication required"; TARS's ACP link gets the same from the binary. Multiple repositories needed no new code: a session works in one repository out of many, each with its own token Secret, which is now tested.
 
 ## What is reused
 
@@ -204,13 +222,10 @@ The harness-state volume is mounted on the session subdirectory only, so credent
 | `pkg/apis/tars/v1alpha1`, `deploy/crds` | Keep; add `spec.limits`. |
 | `internal/skillpack`, `cmd/tars-skillpack`, `skills/` | Keep. |
 | `internal/mcpserver` | Keep. |
-| `pkg/contract` | Shrink to per-profile tool restrictions, policy, skills and output schema. |
-| `cmd/tars-brain-runner` | Keep `seed-home` and `auth`; add `relay` and `result-tool`; remove `run` at cutover. |
-| `internal/orchestrator`: profiles, auth, metrics, config, `mcp.go`, `reconciler.go` | Adapt to sessions. |
-| `internal/orchestrator`: `manifests.go`, `hands_provider.go` | Adapt into the sandbox runtime. |
-| `internal/orchestrator`: `engine.go`, `server.go`, `logs.go` | Replace. |
-| `internal/store` | Replace; keep `pgx` and `goose`. |
-| `internal/fakeagy`, `cmd/fake-agy` | Replace at cutover. |
+| `pkg/contract` | Cut down to tool restrictions, policy and skills, read by `seed-home` for the `agy` harness. The output schema reaches the result tool from the profile snapshot instead. |
+| `cmd/tars-brain-runner` | `seed-home`, `auth`, `relay` and `result-tool`. `run` is removed. |
+| `internal/orchestrator`, `internal/taskstore` | Removed; replaced by `internal/engine`, `internal/httpapi`, `internal/store`, `internal/runtime/kube` and `internal/controlmcp`. |
+| `internal/fakeagy`, `cmd/fake-agy` | Removed; replaced by `internal/fakeharness`. |
 | `deploy/`, `hack/e2e/`, `test/e2e/`, `build/` | Keep; extend. |
 
 ## Target code layout

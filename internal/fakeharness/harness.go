@@ -42,6 +42,9 @@ type Options struct {
 	ExpectLocalMCP string
 	// StateDir, when set, persists sessions so session/load works across restarts.
 	StateDir string
+	// Memory, when set, persists sessions there instead: for harnesses
+	// that are goroutines of one process.
+	Memory *Memory
 	// Exit ends the process for a Crash step. Defaults to os.Exit.
 	Exit func(code int)
 }
@@ -71,6 +74,67 @@ type mcpServer struct {
 	} `json:"env,omitempty"`
 }
 
+// check reports what ACP requires of the server's transport and is missing.
+// A required list may be empty but not left out, which decodes as nil.
+func (m mcpServer) check() *RPCError {
+	if m.Name == "" {
+		return invalid("an MCP server has no name")
+	}
+	switch m.Type {
+	case "http", "sse":
+		if m.URL == "" || m.Headers == nil {
+			return invalid("MCP server %q (%s) needs url and headers", m.Name, m.Type)
+		}
+	case "":
+		if m.Command == "" || m.Args == nil || m.Env == nil {
+			return invalid("MCP server %q (stdio) needs command, args and env", m.Name)
+		}
+	default:
+		return invalid("MCP server %q has unknown type %q", m.Name, m.Type)
+	}
+	return nil
+}
+
+// Memory keeps sessions between harnesses of one process.
+type Memory struct {
+	mu       sync.Mutex
+	sessions map[string][]byte
+}
+
+func (m *Memory) load(id string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, ok := m.sessions[id]
+	return raw, ok
+}
+
+func (m *Memory) save(id string, raw []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions == nil {
+		m.sessions = map[string][]byte{}
+	}
+	m.sessions[id] = raw
+}
+
+// Forget drops a session, as losing the harness's storage would.
+func (m *Memory) Forget(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.sessions, id)
+}
+
+// Sessions returns the ids of the sessions kept.
+func (m *Memory) Sessions() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id := range m.sessions {
+		out = append(out, id)
+	}
+	return out
+}
+
 type turn struct {
 	Prompt []string `json:"prompt"`
 	Reply  string   `json:"reply"`
@@ -86,6 +150,7 @@ type session struct {
 	active       bool
 	cancelled    chan struct{}
 	ignoreCancel bool
+	blocks       int // of the prompt being answered
 	announced    map[string]bool
 	reply        strings.Builder
 }
@@ -123,14 +188,41 @@ func Run(ctx context.Context, opts Options) error {
 	var turns sync.WaitGroup
 	defer turns.Wait()
 
-	reader := bufio.NewReaderSize(opts.In, 64*1024)
+	// A read cannot be interrupted, so it happens on its own goroutine: Run
+	// returns when ctx is done, and the reader ends with its input.
+	type read struct {
+		line []byte
+		err  error
+	}
+	reads := make(chan read)
+	go func() {
+		reader := bufio.NewReaderSize(opts.In, 64*1024)
+		for {
+			line, err := reader.ReadBytes('\n')
+			select {
+			case reads <- read{line, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	for {
-		line, err := reader.ReadBytes('\n')
+		var line []byte
+		var err error
+		select {
+		case r := <-reads:
+			line, err = r.line, r.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		if len(strings.TrimSpace(string(line))) > 0 {
 			var msg rpcMessage
 			if jsonErr := json.Unmarshal(line, &msg); jsonErr != nil {
 				h.logf("unparseable message: %v", jsonErr)
-				h.send(rpcMessage{Error: &RPCError{Code: -32700, Message: "parse error"}})
+				h.fail(nil, &RPCError{Code: -32700, Message: "parse error"})
 			} else {
 				h.dispatch(ctx, &turns, msg)
 			}
@@ -177,6 +269,12 @@ func (h *harness) reply(id *json.RawMessage, result any) {
 
 func (h *harness) fail(id *json.RawMessage, rpcErr *RPCError) {
 	h.logf("error response: %s", rpcErr.Message)
+	if id == nil {
+		// JSON-RPC: an error for a request whose id could not be read carries
+		// "id": null rather than no id.
+		null := json.RawMessage("null")
+		id = &null
+	}
 	h.send(rpcMessage{ID: id, Error: rpcErr})
 }
 
@@ -220,7 +318,7 @@ func (h *harness) dispatch(ctx context.Context, turns *sync.WaitGroup, msg rpcMe
 
 func (h *harness) initialize(msg rpcMessage) {
 	var params struct {
-		ProtocolVersion    *int `json:"protocolVersion"`
+		ProtocolVersion    *int64 `json:"protocolVersion"`
 		ClientCapabilities struct {
 			FS struct {
 				ReadTextFile  bool `json:"readTextFile"`
@@ -231,6 +329,10 @@ func (h *harness) initialize(msg rpcMessage) {
 	}
 	if err := json.Unmarshal(msg.Params, &params); err != nil || params.ProtocolVersion == nil {
 		h.fail(msg.ID, invalid("initialize needs protocolVersion"))
+		return
+	}
+	if v := *params.ProtocolVersion; v < 0 || v > 65535 {
+		h.fail(msg.ID, invalid("protocolVersion %d is not a uint16", v))
 		return
 	}
 	caps := params.ClientCapabilities
@@ -279,6 +381,11 @@ func (h *harness) checkSessionParams(raw json.RawMessage) (sessionParams, *RPCEr
 	if params.MCPServers == nil {
 		return params, invalid("mcpServers is required")
 	}
+	for _, s := range *params.MCPServers {
+		if rpcErr := s.check(); rpcErr != nil {
+			return params, rpcErr
+		}
+	}
 	if name := h.opts.ExpectLocalMCP; name != "" {
 		found := false
 		for _, s := range *params.MCPServers {
@@ -320,11 +427,15 @@ func (h *harness) loadSession(msg rpcMessage) {
 		h.fail(msg.ID, rpcErr)
 		return
 	}
+	if params.SessionID == "" {
+		h.fail(msg.ID, invalid("sessionId is required"))
+		return
+	}
 	h.mu.Lock()
 	s := h.sessions[params.SessionID]
 	h.mu.Unlock()
-	if s == nil && h.opts.StateDir != "" && validSessionID(params.SessionID) {
-		if raw, err := os.ReadFile(h.statePath(params.SessionID)); err == nil {
+	if s == nil && validSessionID(params.SessionID) {
+		if raw, ok := h.stored(params.SessionID); ok {
 			loaded := &session{}
 			if json.Unmarshal(raw, loaded) == nil && loaded.ID == params.SessionID {
 				s = loaded
@@ -363,13 +474,29 @@ func (h *harness) statePath(id string) string {
 	return filepath.Join(h.opts.StateDir, id+".json")
 }
 
+// stored reads a persisted session.
+func (h *harness) stored(id string) ([]byte, bool) {
+	switch {
+	case h.opts.Memory != nil:
+		return h.opts.Memory.load(id)
+	case h.opts.StateDir != "":
+		raw, err := os.ReadFile(h.statePath(id))
+		return raw, err == nil
+	}
+	return nil, false
+}
+
 func (h *harness) persist(s *session) {
-	if h.opts.StateDir == "" {
+	if h.opts.StateDir == "" && h.opts.Memory == nil {
 		return
 	}
 	s.mu.Lock()
 	raw, err := json.Marshal(s)
 	s.mu.Unlock()
+	if err == nil && h.opts.Memory != nil {
+		h.opts.Memory.save(s.ID, raw)
+		return
+	}
 	if err == nil {
 		err = os.MkdirAll(h.opts.StateDir, 0o700)
 	}
@@ -422,6 +549,8 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 		Prompt    []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
+			Name string `json:"name"`
+			URI  string `json:"uri"`
 		} `json:"prompt"`
 	}
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
@@ -441,11 +570,21 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 	}
 	var blocks []string
 	for _, b := range params.Prompt {
-		if b.Type != "text" {
+		// ACP: text and resource_link are baseline; the rest need a prompt
+		// capability, and none is advertised.
+		switch b.Type {
+		case "text":
+			blocks = append(blocks, b.Text)
+		case "resource_link":
+			if b.Name == "" || b.URI == "" {
+				h.fail(msg.ID, invalid("a resource_link block needs name and uri"))
+				return
+			}
+			blocks = append(blocks, b.URI)
+		default:
 			h.fail(msg.ID, invalid("prompt block type %q was not advertised", b.Type))
 			return
 		}
-		blocks = append(blocks, b.Text)
 	}
 
 	s.mu.Lock()
@@ -454,6 +593,7 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 		h.fail(msg.ID, &RPCError{Code: codeInvalidRequest, Message: "fake harness: a prompt turn is already active"})
 		return
 	}
+	s.blocks = len(blocks)
 	// A continuation carries only what is new. Earlier turns arriving again
 	// ahead of the new message mean the whole history was forwarded.
 	seen := map[string]bool{}
@@ -477,7 +617,14 @@ func (h *harness) prompt(ctx context.Context, msg rpcMessage) {
 	s.mu.Unlock()
 
 	text := strings.Join(blocks, "\n")
-	script, found, err := Extract(text)
+	// The newest block with a script decides: what comes before it may be
+	// a conversation handed over, with the scripts of turns long done.
+	var script Script
+	var found bool
+	var err error
+	for i := len(blocks) - 1; i >= 0 && !found && err == nil; i-- {
+		script, found, err = Extract(blocks[i])
+	}
 	if err != nil {
 		h.endTurn(s, blocks)
 		h.fail(msg.ID, invalid("%v", err))
@@ -553,6 +700,15 @@ func (h *harness) runStep(ctx context.Context, s *session, step Step) (string, *
 	}
 	if step.Think != "" {
 		h.chunks(s, "agent_thought_chunk", step.Think, step.Chunks, step.MessageID)
+	}
+	if step.Recall {
+		s.mu.Lock()
+		var replies []string
+		for _, t := range s.History {
+			replies = append(replies, t.Reply)
+		}
+		step.Say = fmt.Sprintf("recall turns=%d blocks=%d replies=%s", len(s.History), s.blocks, strings.Join(replies, "|"))
+		s.mu.Unlock()
 	}
 	if step.Say != "" {
 		h.chunks(s, "agent_message_chunk", step.Say, step.Chunks, step.MessageID)
@@ -653,13 +809,14 @@ func rawOrNil(raw json.RawMessage) any {
 	return raw
 }
 
-func (h *harness) announce(s *session, id, title, name, kind string, input json.RawMessage) {
+// announce reports a tool call, unless that was done; it says whether it did.
+func (h *harness) announce(s *session, id, title, name, kind string, input json.RawMessage) bool {
 	s.mu.Lock()
 	done := s.announced[id]
 	s.announced[id] = true
 	s.mu.Unlock()
 	if done {
-		return
+		return false
 	}
 	if kind == "" {
 		kind = "other"
@@ -672,6 +829,7 @@ func (h *harness) announce(s *session, id, title, name, kind string, input json.
 		update["rawInput"] = v
 	}
 	h.update(s.ID, update)
+	return true
 }
 
 func (h *harness) finishTool(s *session, id, status, output string) {
@@ -683,8 +841,15 @@ func (h *harness) finishTool(s *session, id, status, output string) {
 }
 
 func (h *harness) reportTool(s *session, t ToolStep) {
-	h.announce(s, t.ID, t.Title, t.Name, t.Kind, t.Input)
-	h.update(s.ID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": t.ID, "status": "in_progress"})
+	running := map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": t.ID, "status": "in_progress"}
+	if !h.announce(s, t.ID, t.Title, t.Name, t.Kind, t.Input) {
+		// A call announced earlier gets its input now, as a harness does
+		// that announces a call before it knows what it is called with.
+		if v := rawOrNil(t.Input); v != nil {
+			running["rawInput"] = v
+		}
+	}
+	h.update(s.ID, running)
 	if t.Open {
 		return
 	}
@@ -731,6 +896,12 @@ func (h *harness) requestPermission(ctx context.Context, s *session, p Permissio
 	answer := make(chan rpcMessage, 1)
 	h.pending[string(idRaw)] = answer
 	h.mu.Unlock()
+	// The turn can end before the answer comes; the entry must not outlive it.
+	defer func() {
+		h.mu.Lock()
+		delete(h.pending, string(idRaw))
+		h.mu.Unlock()
+	}()
 
 	toolCall := map[string]any{"toolCallId": p.ToolCallID, "title": p.Title, "status": "pending"}
 	if p.Kind != "" {

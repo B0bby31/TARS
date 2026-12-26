@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,7 +134,7 @@ func TestRoutingAndAuthentication(t *testing.T) {
 	wantError(t, request(t, "GET", base+"/v1/capabilities", "", "Authorization", "Bearer wrong"), http.StatusUnauthorized, api.CodeUnauthenticated)
 	wantError(t, request(t, "GET", base+"/v1/capabilities", "", "Authorization", token), http.StatusUnauthorized, api.CodeUnauthenticated)
 	// A disabled feature answers 501 before it looks anything up.
-	wantError(t, request(t, "GET", base+"/v1/sessions/no-such-session/tree", ""), http.StatusNotImplemented, api.CodeCapabilityUnsupported)
+	wantError(t, request(t, "GET", base+"/v1/sessions/no-such-session/artifacts", ""), http.StatusNotImplemented, api.CodeCapabilityUnsupported)
 
 	// JSON is the default; an event stream must be asked for.
 	for _, accept := range []string{"", "*/*", "application/json"} {
@@ -203,5 +204,161 @@ func TestQueuedStreamsWaitAndEndWithATerminalEvent(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+// TestAcceptWeights: the POST answers with a stream only to a client that
+// asks for one and does not want JSON more.
+func TestAcceptWeights(t *testing.T) {
+	base := serve(t, engine.Config{})
+	cases := []struct {
+		accept string
+		stream bool
+	}{
+		{"text/event-stream", true},
+		{"text/event-stream, application/json", true},
+		{"application/json;q=0.2, text/event-stream;q=0.9", true},
+		{"text/event-stream;q=0.5, */*;q=0.1", true},
+		{"text/event-stream;q=0, application/json", false},
+		{"text/event-stream;q=0", false},
+		{"application/json, text/event-stream;q=0.5", false},
+		{"text/event-stream;q=0.5, */*", false},
+		{"*/*", false},
+		{"", false},
+	}
+	for i, c := range cases {
+		res := request(t, http.MethodPost, base+"/v1/sessions", input(fmt.Sprintf("accept-%d", i), "r1", "hello"), "Accept", c.accept)
+		ct := res.Header.Get("Content-Type")
+		switch {
+		case c.stream && (res.StatusCode != http.StatusOK || !strings.HasPrefix(ct, "text/event-stream")):
+			t.Errorf("Accept %q answered %d %s, want a stream", c.accept, res.StatusCode, ct)
+		case !c.stream && (res.StatusCode != http.StatusAccepted || !strings.HasPrefix(ct, "application/json")):
+			t.Errorf("Accept %q answered %d %s, want 202 JSON", c.accept, res.StatusCode, ct)
+		}
+		res.Body.Close()
+	}
+	// The same for a log that can be followed.
+	if res := request(t, http.MethodGet, base+"/v1/sessions/accept-0/logs", "", "Accept", "text/event-stream;q=0, text/plain"); !strings.HasPrefix(res.Header.Get("Content-Type"), "text/plain") {
+		t.Errorf("logs with the stream refused answered %s", res.Header.Get("Content-Type"))
+	}
+}
+
+// TestReplayOfAPrunedRunAnswersInsteadOfHanging: replaying a request whose
+// run's events retention has removed is told so; it gets no stream that
+// would never end.
+func TestReplayOfAPrunedRunAnswersInsteadOfHanging(t *testing.T) {
+	var ahead atomic.Int64
+	base := serve(t, engine.Config{
+		EventRetention: time.Hour, PruneInterval: 20 * time.Millisecond,
+		Now: func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) },
+	})
+	body := input("pruned", "r1", "hello")
+	res := request(t, http.MethodPost, base+"/v1/sessions", body, "Accept", "text/event-stream", "Idempotency-Key", "k1")
+	if raw, _ := io.ReadAll(res.Body); !strings.Contains(string(raw), "RUN_FINISHED") {
+		t.Fatalf("the run: %s", raw)
+	}
+	request(t, http.MethodPost, base+"/v1/sessions/pruned/close", "")
+	ahead.Store(int64(2 * time.Hour))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		// A cursor into what was pruned is refused before any stream opens.
+		res := request(t, http.MethodGet, base+"/v1/sessions/pruned/events?afterSeq=1", "")
+		res.Body.Close()
+		if res.StatusCode == http.StatusGone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the session's events were not pruned")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, key := range []string{"k1", ""} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/sessions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "text/event-stream")
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		cancel()
+		if err != nil {
+			t.Fatalf("the replay (key %q) did not end: %v after %q", key, err, raw)
+		}
+		if res.StatusCode != http.StatusGone || !strings.Contains(string(raw), api.CodeCursorExpired) || !strings.Contains(string(raw), "prunedThroughSeq") {
+			t.Fatalf("the replay (key %q) answered %d %s", key, res.StatusCode, raw)
+		}
+	}
+	// As JSON the replay still names the run.
+	res = request(t, http.MethodPost, base+"/v1/sessions", body, "Idempotency-Key", "k1")
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("the replay as JSON answered %d", res.StatusCode)
+	}
+}
+
+// TestContentPartsAreCheckedAndNormalized: a malformed content part is
+// refused before anything is stored or streamed, and of a well-formed one
+// only what AG-UI 1.0 defines reaches the history, the echoed input and
+// the agent.
+func TestContentPartsAreCheckedAndNormalized(t *testing.T) {
+	base := serve(t, engine.Config{})
+	parts := func(thread, list string) string {
+		return `{"threadId":"` + thread + `","runId":"r1","messages":[{"id":"u1","role":"user","content":[` + list + `]}]}`
+	}
+	for _, part := range []string{
+		`{"type":"text"}`,
+		`{"type":"text","text":5}`,
+		`{"type":"image"}`,
+		`{"type":"image","source":{"type":"data","value":"AAAA"}}`,
+	} {
+		for _, accept := range []string{"text/event-stream", "application/json"} {
+			res := request(t, http.MethodPost, base+"/v1/sessions", parts("bad", part), "Accept", accept)
+			wantError(t, res, http.StatusUnprocessableEntity, api.CodeInvalidInput)
+		}
+	}
+	if res := request(t, http.MethodGet, base+"/v1/sessions/bad", ""); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("a refused request left a session behind: %d", res.StatusCode)
+	}
+
+	body := parts("parts", `{"type":"text","text":"hello","strayMember":{"a":1}},{"type":"strayPart","text":"x"}`)
+	res := request(t, http.MethodPost, base+"/v1/sessions", body, "Accept", "text/event-stream")
+	if raw, _ := io.ReadAll(res.Body); res.StatusCode != http.StatusOK || !strings.Contains(string(raw), "RUN_FINISHED") {
+		t.Fatalf("the run: %d %s", res.StatusCode, raw)
+	}
+	res = request(t, http.MethodGet, base+"/v1/sessions/parts/messages", "")
+	history, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(history), `"content":[{"type":"text","text":"hello"}]`) {
+		t.Fatalf("the history is %s", history)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/sessions/parts/events?afterSeq=0", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	replay, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Body.Close()
+	next, echoed := lines(t, replay), ""
+	for line := next(); !strings.Contains(line, "RUN_FINISHED"); line = next() {
+		if strings.Contains(line, "RUN_STARTED") {
+			echoed = line
+		}
+		if strings.Contains(line, "stray") {
+			t.Fatalf("the replay has what was to be left out: %s", line)
+		}
+	}
+	if !strings.Contains(echoed, `"content":[{"type":"text","text":"hello"}]`) {
+		t.Fatalf("the echoed input is %s", echoed)
+	}
+	// The same body again is the same request, whatever was left out of it.
+	res = request(t, http.MethodPost, base+"/v1/sessions", body)
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("the replay answered %d", res.StatusCode)
 	}
 }

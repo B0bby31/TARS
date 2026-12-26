@@ -12,4 +12,4 @@ Build the new API beside the old code, against the contract and its conformance 
 
 - The contract, not the old behaviour, defines done.
 - Components that do not depend on the API model are reused: Hands, the CRDs, skill packs, `seed-home`, the deployment and test environment ([what is reused](../implementation-plan.md#what-is-reused)).
-- The old implementation stays the working system until the rebuild can do what it does.
+- The old implementation stayed the working system until [cutover](../implementation-plan.md), when it was removed.

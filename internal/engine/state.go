@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"sort"
 	"time"
 
 	"github.com/b0bby31/tars/internal/bridge"
@@ -88,8 +89,14 @@ func (e *Engine) nextDeadline(s *store.Session, active *store.Run) *time.Time {
 			consider(s.StartingAt.Add(e.cfg.StartupTimeout))
 		}
 	}
+	if since := unsuspended(s); since != nil {
+		consider(since.Add(e.cfg.SuspendRetry))
+	}
 	if active != nil && active.Status == api.RunStatusQueued && s.Status == api.SessionStatusRunning {
 		consider(active.CreatedAt.Add(e.pickupTimeout()))
+	}
+	if s.LinkLostAt != nil && s.Status != api.SessionStatusError {
+		consider(s.LinkLostAt.Add(e.cfg.RelayGrace))
 	}
 	if active != nil && active.Status == api.RunStatusRunning {
 		if active.DeadlineAt != nil {
@@ -129,6 +136,108 @@ func (t *txn) fleetRun(run *store.Run) {
 		raw, _ := json.Marshal(ev)
 		return raw
 	})
+}
+
+// orphan sees to the children of a session that is ending, however it
+// ends: they are closed once the change has committed. Close does this
+// itself when asked to cascade, so that it can report failures.
+func (t *txn) orphan() {
+	t.s.ControlTokenHash = ""
+	if _, ok := maySpawn(t.s); !ok || t.keepChildren {
+		return
+	}
+	id, e := t.s.ID, t.e
+	t.later(func() { e.orphaned(id) })
+}
+
+// openInterrupt records a pending interrupt and announces it.
+func (t *txn) openInterrupt(i *store.Interrupt) {
+	t.tx.PutInterrupt(i)
+	t.s.PendingInterruptCount++
+	ev := api.InterruptCreatedEvent{
+		Type: api.FleetInterruptCreated, SessionID: i.SessionID, Timestamp: rfc3339(t.now),
+		RunID: i.RunID, InterruptID: i.ID, Reason: i.Interrupt.Reason,
+	}
+	t.tx.AppendFleet(api.FleetInterruptCreated, func(seq int64) json.RawMessage {
+		ev.Seq = seq
+		raw, _ := json.Marshal(ev)
+		return raw
+	})
+	t.touch()
+}
+
+// closeInterrupt records how a pending interrupt ended and announces it.
+// runID is the resuming run, or the interrupt's own when there is none.
+func (t *txn) closeInterrupt(i *store.Interrupt, status, runID, by string) {
+	i.Status, i.ResolvedAt, i.ResolvedByRun, i.ResolvedBy = status, &t.now, runID, by
+	t.tx.PutInterrupt(i)
+	if t.s.PendingInterruptCount > 0 {
+		t.s.PendingInterruptCount--
+	}
+	if runID == "" {
+		runID = i.RunID
+	}
+	ev := api.InterruptResolvedEvent{
+		Type: api.FleetInterruptResolved, SessionID: i.SessionID, Timestamp: rfc3339(t.now),
+		RunID: runID, InterruptID: i.ID, Status: status,
+	}
+	t.tx.AppendFleet(api.FleetInterruptResolved, func(seq int64) json.RawMessage {
+		ev.Seq = seq
+		raw, _ := json.Marshal(ev)
+		return raw
+	})
+	t.touch()
+}
+
+// pendingInterrupts returns the session's pending interrupts, oldest first.
+func (t *txn) pendingInterrupts() ([]*store.Interrupt, error) {
+	list, err := t.tx.Interrupts(store.InterruptPending)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].CreatedAt.Equal(list[j].CreatedAt) {
+			return list[i].CreatedAt.Before(list[j].CreatedAt)
+		}
+		return list[i].ID < list[j].ID
+	})
+	return list, nil
+}
+
+// abandonInterrupts cancels every pending interrupt of a session that is
+// ending, so inboxes clear.
+func (t *txn) abandonInterrupts() error {
+	list, err := t.pendingInterrupts()
+	if err != nil {
+		return err
+	}
+	for _, i := range list {
+		t.closeInterrupt(i, store.InterruptCancelled, "", "")
+	}
+	t.s.PendingInterruptCount = 0
+	return nil
+}
+
+// answers returns what the agent is to be told for the interrupts a
+// resuming run answered.
+func (t *txn) answers(runID string, resume []agui.ResumeEntry) ([]answer, error) {
+	all, err := t.tx.Interrupts("")
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]*store.Interrupt{}
+	for _, i := range all {
+		byID[i.ID] = i
+	}
+	var out []answer
+	for _, r := range resume {
+		i := byID[r.InterruptID]
+		if i == nil || i.ResolvedByRun != runID {
+			continue
+		}
+		out = append(out, answer{requestID: i.AgentRequestID, reply: Answer{Cancelled: r.Status != store.InterruptResolved, Payload: r.Payload}})
+	}
+	return out, nil
 }
 
 // emit appends one AG-UI event.
@@ -185,7 +294,7 @@ func (t *txn) startRun(run *store.Run) error {
 	t.tx.PutRun(run)
 	t.fleetRun(run)
 	t.touch()
-	return nil
+	return t.announceViews(run.ID)
 }
 
 // ending is how a run ends: with RUN_FINISHED carrying outcome, or with
@@ -196,6 +305,8 @@ type ending struct {
 	result  json.RawMessage
 	err     *api.RunError
 	usage   []agui.TokenUsage
+	// interrupts are the questions of an "interrupt" outcome.
+	interrupts []agui.Interrupt
 }
 
 func cancelled() ending {
@@ -220,16 +331,19 @@ func (t *txn) endRun(run *store.Run, end ending) error {
 			return err
 		}
 	}
-	var open bridge.Open
-	if len(t.s.TranslatorState) > 0 {
-		if err := json.Unmarshal(t.s.TranslatorState, &open); err != nil {
-			return err
-		}
+	// Whoever ends the run closes what its events left open, from what the
+	// session's worker stored; the rest of that belongs to the worker.
+	state, err := loadCarry(t.s)
+	if err != nil {
+		return err
 	}
-	for _, c := range open.CloseAll(t.now.UnixMilli()) {
+	for _, c := range state.Open.CloseAll(t.now.UnixMilli()) {
 		t.tx.AppendEvent(run.ID, c.Type, c.Payload)
 	}
-	t.s.TranslatorState = nil
+	state.Open = bridge.Open{}
+	if err := saveCarry(t.s, state); err != nil {
+		return err
+	}
 
 	var seq int64
 	if end.err != nil {
@@ -238,7 +352,7 @@ func (t *txn) endRun(run *store.Run, end ending) error {
 		})
 		run.Error = end.err
 	} else {
-		outcome := &agui.RunFinishedOutcome{Type: end.outcome}
+		outcome := &agui.RunFinishedOutcome{Type: end.outcome, Interrupts: end.interrupts}
 		seq = t.emit(run.ID, agui.EventTypeRunFinished, agui.RunFinishedEvent{
 			Timestamp: msOf(t.now), ThreadID: t.s.ID, RunID: run.ID, Result: end.result, Outcome: outcome, Usage: end.usage,
 		})
@@ -277,9 +391,17 @@ func (t *txn) dropCommands(runID string) error {
 func (t *txn) settle() error {
 	switch {
 	case t.s.Lifecycle.IdleTTLSeconds == 0:
+		// One-shot, whatever onIdle says: api-spec.md §3.3 has the session
+		// close once its run ends.
 		return t.closeSession(false)
 	case t.s.Status == api.SessionStatusRunning:
 		t.setStatus(api.SessionStatusIdle)
+	case t.s.Status == api.SessionStatusQueued && t.s.AttachGeneration > 0:
+		// It had an agent before, so it is queued to wake, and its run is
+		// gone before it was let in: with nothing to wake for it sleeps on
+		// rather than take a sandbox. A session queued for the first time
+		// keeps its place.
+		t.setStatus(api.SessionStatusHibernated)
 	}
 	return nil
 }
@@ -311,6 +433,10 @@ func (t *txn) closeSession(expired bool) error {
 			return err
 		}
 	}
+	if err := t.abandonInterrupts(); err != nil {
+		return err
+	}
+	t.orphan()
 	t.setStatus(api.SessionStatusClosed)
 	t.s.ClosedAt = &t.now
 	return t.detach()
@@ -327,6 +453,10 @@ func (t *txn) failSession(code, message string) error {
 			return err
 		}
 	}
+	if err := t.abandonInterrupts(); err != nil {
+		return err
+	}
+	t.orphan()
 	t.setStatus(api.SessionStatusError)
 	t.s.ErrorMessage = message
 	return t.detach()
@@ -336,8 +466,12 @@ func (t *txn) failSession(code, message string) error {
 // its compute once the change has committed.
 func (t *txn) detach() error {
 	t.s.AttachGeneration++
+	t.s.LinkLostAt = nil
 	id := t.s.ID
 	t.later(func() { t.e.release(id) })
+	if err := t.closeViews(); err != nil {
+		return err
+	}
 	return t.dropCommands("")
 }
 

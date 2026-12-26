@@ -1,0 +1,22 @@
+TARS is installed: the API is the Service {{ include "tars.fullname" . }} in {{ .Release.Namespace }}, port {{ .Values.orchestrator.service.port }}.
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "tars.fullname" . }} 8080:{{ .Values.orchestrator.service.port }}
+  curl -H "Authorization: Bearer $TARS_API_TOKEN" http://localhost:8080/v1/capabilities
+
+Sandboxes run in {{ .Values.sandboxes.namespace }}; `kubectl -n {{ .Values.sandboxes.namespace }} get sandboxwarmpools` shows the pools filling.
+{{- if not (include "tars.brainSecret" .) }}
+
+No model credential is set (sandboxes.brainCredentials): only the scripted e2e Brain image runs without one.
+{{- end }}
+{{- if not .Values.workspaces.items }}
+
+No workspaces are set: sessions that need a repository cannot start.
+{{- end }}
+{{- if and (not .Values.networkPolicies.enabled) (ne (include "tars.sandboxPolicyMode" .) "managed") }}
+
+Nothing from this chart restricts the network of sandboxes: see networkPolicies and sandboxes.networkPolicy in the values.
+{{- end }}
+{{- if hasKey .Values.sandboxes.networkPolicy "managed" }}
+
+sandboxes.networkPolicy.managed is deprecated: set sandboxes.networkPolicy.mode to managed or unmanaged.
+{{- end }}

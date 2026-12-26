@@ -1,0 +1,7 @@
+{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting"}}
+{"sessionUpdate":"tool_call","toolCallId":"slow","title":"Slow","status":"pending"}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still going"}}
+{"end":"cancelled"}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"A new turn starts clean."}}
+{"end":"end_turn"}

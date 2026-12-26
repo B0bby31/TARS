@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Submit one fake-agy task through the deployed stack and check it succeeds:
-# API -> PostgreSQL -> SandboxClaim (warm pool) -> Brain Job -> seed-home ->
-# fake-agy -> sandbox-router -> Hands MCP -> workspace cloned from the git server.
+# Run one scripted session through the deployed stack and check it finishes:
+# API -> PostgreSQL -> SandboxClaim (warm pool) -> relay attach -> workspace
+# cloned from the git server by Hands -> fake harness calling Hands' tools on
+# localhost -> events streamed back.
 #
-# Run after `make e2e-up`. Exits non-zero (after printing logs) on failure.
+# Run after `make e2e-up`. Exits non-zero (after printing the events) on failure.
 
 # shellcheck source=hack/e2e/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -12,6 +13,7 @@ require curl python3 "${KUBECTL}"
 
 TIMEOUT="${E2E_SMOKE_TIMEOUT:-300}"
 PF_LOG="${E2E_DIR}/port-forward.log"
+EVENTS="${E2E_DIR}/smoke-events.txt"
 
 [[ -s "${E2E_DIR}/api-token" ]] || die "no API token in ${E2E_DIR}/api-token; run make e2e-up first"
 [[ -s "${E2E_DIR}/orchestrator-service" ]] || die "no orchestrator service recorded; run make e2e-up first"
@@ -46,68 +48,78 @@ done
 [[ -n "${LOCAL_PORT}" ]] || pf_dead
 BASE="http://127.0.0.1:${LOCAL_PORT}"
 
-healthy() {
-	kill -0 "${PF_PID}" 2>/dev/null || pf_dead
-	curl -fsS "${BASE}/healthz" >/dev/null
-}
-wait_for "orchestrator /healthz via ${BASE}" 30 healthy
-
 api() { curl -fsS -H "Authorization: Bearer ${TOKEN}" "$@"; }
-json_field() { python3 -c 'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print(json.dumps(v) if isinstance(v,(dict,list)) else ("" if v is None else v))' "$1"; }
 
-# The fake-agy script: prove the clone from the git server, a write/read round
-# trip through sandbox-router, and structured output. No log steps, so the whole
-# Brain output is the result object and the orchestrator extracts result_json.
+reachable() {
+	kill -0 "${PF_PID}" 2>/dev/null || pf_dead
+	api "${BASE}/v1/capabilities" >/dev/null
+}
+wait_for "the API via ${BASE}" 30 reachable
+
+SESSION="smoke-$(date +%s)"
+
+# The fake harness's script: prove the clone from the git server and a
+# write/read round trip through Hands, then say so.
 BODY="$(
-	python3 - <<'PY'
-import base64, json
+	SESSION="${SESSION}" python3 - <<'PY'
+import base64, json, os
 script = {
     "steps": [
-        {"op": "list_tools", "expect_tools": ["read_file", "write_file", "run_command"]},
-        {"op": "call", "tool": "read_file", "args": {"path": "repo/README.md"}, "expect_contains": "TARS e2e fixture"},
-        {"op": "call", "tool": "write_file", "args": {"path": "repo/smoke.txt", "content": "smoke ok\n"}},
-        {"op": "call", "tool": "read_file", "args": {"path": "repo/smoke.txt"}, "expect_contains": "smoke ok"},
-    ],
-    "result": {"smoke": "ok"},
+        {"callTool": {"id": "read-fixture", "server": "hands", "tool": "read_file", "args": {"path": "README.md"}}},
+        {"callTool": {"id": "write", "server": "hands", "tool": "write_file", "args": {"path": "smoke.txt", "content": "smoke ok\n"}}},
+        {"callTool": {"id": "read-back", "server": "hands", "tool": "read_file", "args": {"path": "smoke.txt"}}},
+        {"say": "smoke done"},
+    ]
 }
 token = base64.urlsafe_b64encode(json.dumps(script).encode()).decode().rstrip("=")
-print(json.dumps({"prompt": "e2e smoke fake-agy-script:" + token, "timeout_seconds": 120}))
+print(json.dumps({
+    "threadId": os.environ["SESSION"],
+    "runId": "smoke-run",
+    "protocolVersion": "1.0",
+    "messages": [{"id": "smoke-message", "role": "user", "content": "e2e smoke fake-harness-script:" + token}],
+}))
 PY
 )"
 
-log "Submitting smoke task"
-TASK_ID="$(api -X POST -H 'Content-Type: application/json' -d "${BODY}" "${BASE}/v1/tasks" | json_field task_id)"
-[[ -n "${TASK_ID}" ]] || die "submit returned no task_id"
-log "Task ${TASK_ID} submitted; waiting up to ${TIMEOUT}s"
-
-TASK_JSON=""
-status=""
-last=""
-terminal=0
-deadline=$((SECONDS + TIMEOUT))
-while ((SECONDS < deadline)); do
-	TASK_JSON="$(api "${BASE}/v1/tasks/${TASK_ID}")"
-	status="$(json_field status <<<"${TASK_JSON}")"
-	[[ "${status}" != "${last}" ]] && log "  status: ${status}" && last="${status}"
-	case "${status}" in
-	Succeeded | Failed | Cancelled | TimedOut)
-		terminal=1
-		break
-		;;
-	esac
-	sleep 2
-done
-
-if [[ -n "${TASK_JSON}" ]]; then
-	echo "--- task" >&2
-	python3 -m json.tool <<<"${TASK_JSON}" >&2
+log "Starting session ${SESSION}; waiting up to ${TIMEOUT}s for its run"
+if ! curl -fsS -N --max-time "${TIMEOUT}" -H "Authorization: Bearer ${TOKEN}" \
+	-H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
+	-d "${BODY}" "${BASE}/v1/sessions" >"${EVENTS}"; then
+	cat "${EVENTS}" >&2 || true
+	die "the request failed, or its event stream did not end within ${TIMEOUT}s"
 fi
-echo "--- logs" >&2
-api "${BASE}/v1/tasks/${TASK_ID}/logs" >&2 || true
-echo >&2
 
-((terminal)) || die "smoke task did not finish within ${TIMEOUT}s (last status: ${status:-unknown})"
-[[ "${status}" == "Succeeded" ]] || die "smoke task ended as '${status}'"
-result="$(json_field result_json <<<"${TASK_JSON}")"
-[[ "${result}" == '{"smoke": "ok"}' ]] || die "unexpected result_json: ${result}"
+if ! python3 - "${EVENTS}" <<'PY'; then
+import json, sys
+
+events = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.startswith("data: "):
+        events.append(json.loads(line[6:]))
+if not events:
+    sys.exit("no events: " + open(sys.argv[1], encoding="utf-8").read()[:2000])
+
+def fail(why):
+    for e in events:
+        print(json.dumps(e), file=sys.stderr)
+    sys.exit(why)
+
+types = [e.get("type") for e in events]
+if types[0] != "RUN_STARTED" or types[-1] != "RUN_FINISHED":
+    fail(f"the run went {types[0]} ... {types[-1]}")
+results = {e["toolCallId"]: e.get("content", "") for e in events if e.get("type") == "TOOL_CALL_RESULT"}
+if "TARS e2e fixture" not in results.get("read-fixture", ""):
+    fail("the fixture repository was not readable through Hands")
+if "smoke ok" not in results.get("read-back", ""):
+    fail("a written file did not read back")
+text = "".join(e.get("delta", "") for e in events if e.get("type") == "TEXT_MESSAGE_CONTENT")
+if text != "smoke done":
+    fail(f"the agent said {text!r}")
+PY
+	die "smoke session failed"
+fi
+
+status="$(api "${BASE}/v1/sessions/${SESSION}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+[[ "${status}" == "idle" ]] || die "the session is '${status}' after its run, not idle"
+api -X POST "${BASE}/v1/sessions/${SESSION}/close" >/dev/null || die "closing the session failed"
 log "Smoke test passed"

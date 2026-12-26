@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/store"
@@ -60,6 +62,35 @@ func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	// The cursor is the position of the last item returned.
+	after := -1
+	if p.Cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(p.Cursor)
+		if err != nil {
+			return store.ErrInvalidCursor
+		}
+		if after, err = strconv.Atoi(string(raw)); err != nil || after < 0 {
+			return store.ErrInvalidCursor
+		}
+	}
+	all := s.Engine.Workspaces()
+	out := api.WorkspaceList{Items: []api.Workspace{}}
+	for i := after + 1; i < len(all); i++ {
+		if len(out.Items) == p.Limit {
+			out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(i - 1)))
+			break
+		}
+		out.Items = append(out.Items, all[i])
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
 var sessionStatuses = map[api.SessionStatus]bool{
 	api.SessionStatusQueued: true, api.SessionStatusStarting: true, api.SessionStatusIdle: true, api.SessionStatusRunning: true,
 	api.SessionStatusAwaitingInterrupt: true, api.SessionStatusHibernated: true, api.SessionStatusClosed: true, api.SessionStatusError: true,
@@ -100,6 +131,32 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) getTree(w http.ResponseWriter, r *http.Request) error {
+	tree, err := s.Engine.Tree(r.Context(), r.PathValue("sessionId"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, tree)
+	return nil
+}
+
+func (s *Server) listInterrupts(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	items, fleetSeq, next, err := s.store().ListInterrupts(r.Context(), r.URL.Query().Get("sessionId"), p)
+	if err != nil {
+		return err
+	}
+	out := api.PendingInterruptList{Items: make([]api.PendingInterrupt, len(items)), FleetSeq: fleetSeq, NextCursor: next}
+	for i, item := range items {
+		out.Items[i] = api.PendingInterrupt{SessionID: item.SessionID, RunID: item.RunID, Interrupt: item.Interrupt}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
 func (s *Server) postSession(w http.ResponseWriter, r *http.Request) error {
 	body, err := readBody(w, r)
 	if err != nil {
@@ -113,7 +170,12 @@ func (s *Server) postSession(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if accepts(r, "text/event-stream") {
+	if accepts(r, "text/event-stream", "application/json") {
+		// A replayed run whose events retention has removed has no stream
+		// left to attach to, and one opened would never end.
+		if pruned := sub.Session.PrunedThroughSeq; sub.Run.FinishedAt != nil && sub.Run.StartSeq <= pruned {
+			return cursorExpired(pruned)
+		}
 		stream.ServeSession(r.Context(), w, s.store(), stream.SessionRequest{
 			SessionID: sub.Session.ID, AfterSeq: sub.AfterSeq, RunID: sub.Run.ID,
 		}, s.Stream)
@@ -272,20 +334,120 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	var tail *int64
 	if raw := r.URL.Query().Get("tail"); r.URL.Query().Has("tail") {
-		if n, err := strconv.Atoi(raw); err != nil || n < 0 {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
 			return invalid("tail must be a non-negative integer")
 		}
+		tail = &n
 	}
+	session, err := s.session(r)
+	if err != nil {
+		return err
+	}
+	follow = follow || accepts(r, "text/event-stream", "text/plain")
+	// A session without a sandbox has no logs.
+	var logs io.ReadCloser = io.NopCloser(strings.NewReader(""))
+	if s.Logs != nil {
+		if logs, err = s.Logs(r.Context(), session.ID, tail, follow); err != nil {
+			return err
+		}
+	}
+	defer logs.Close()
+	if follow {
+		stream.ServeLines(r.Context(), w, logs, s.Stream)
+		return nil
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, logs)
+	return nil
+}
+
+func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) error {
+	p, err := page(r)
+	if err != nil {
+		return err
+	}
+	items, next, err := s.store().ListArtifacts(r.Context(), r.PathValue("sessionId"), p)
+	if errors.Is(err, store.ErrNotFound) {
+		return engine.NotFound("session", r.PathValue("sessionId"))
+	}
+	if err != nil {
+		return err
+	}
+	out := api.ArtifactList{Items: make([]api.Artifact, len(items)), NextCursor: next}
+	for i, a := range items {
+		out.Items[i] = engine.ArtifactView(a)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// getArtifact sends the client to the artifact's bytes in the object store:
+// by redirect, or as a URL when the client asks for JSON. The URL is a
+// credential, so neither answer may be cached.
+func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.session(r); err != nil {
 		return err
 	}
-	if follow || accepts(r, "text/event-stream") {
-		stream.ServeIdle(r.Context(), w, s.Stream)
+	id := r.PathValue("artifactId")
+	a, err := s.store().GetArtifact(r.Context(), r.PathValue("sessionId"), id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && a.Status != store.ArtifactReady) {
+		return engine.NotFound("artifact", id)
+	}
+	if err != nil {
+		return err
+	}
+	redirect, err := boolParam(r, "redirect", true)
+	if err != nil {
+		return err
+	}
+	url, expires, err := s.Download(a)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !redirect || accepts(r, "application/json", "") {
+		writeJSON(w, http.StatusOK, api.ArtifactDownload{ArtifactID: a.ID, PresignedURL: url, ExpiresAt: expires.UTC().Format(time.RFC3339)})
 		return nil
 	}
-	// A session without a sandbox has no logs.
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
+	w.Header().Set("Location", url)
+	w.WriteHeader(http.StatusFound)
+	return nil
+}
+
+// listViews lists what can be watched now. It carries no credential.
+func (s *Server) listViews(w http.ResponseWriter, r *http.Request) error {
+	views, err := s.store().ListViews(r.Context(), r.PathValue("sessionId"))
+	if errors.Is(err, store.ErrNotFound) {
+		return engine.NotFound("session", r.PathValue("sessionId"))
+	}
+	if err != nil {
+		return err
+	}
+	out := api.LiveViewList{}
+	for _, v := range views {
+		if v.Status == store.ViewActive {
+			out.Items = append(out.Items, engine.LiveViewOf(v))
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// mintViewToken is the only place a viewer token comes from.
+func (s *Server) mintViewToken(w http.ResponseWriter, r *http.Request) error {
+	sess, view, err := s.Engine.ViewOf(r.Context(), r.PathValue("sessionId"), r.PathValue("viewId"))
+	if err != nil {
+		return err
+	}
+	token, err := s.Mint(r.Context(), sess, view)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, token)
 	return nil
 }

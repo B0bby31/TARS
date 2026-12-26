@@ -1,5 +1,7 @@
-// Package contract defines the harness-neutral Brain Contract types shared
-// between tars-orchestrator and Brain runner containers.
+// Package contract defines the harness-neutral part of a profile that ACP
+// cannot carry and a Brain image therefore reads from files: tool
+// restrictions, the policy and skills. What belongs to a session (the
+// working directory, MCP servers, the prompt) travels in ACP instead.
 package contract
 
 import (
@@ -13,24 +15,17 @@ import (
 var dns1123LabelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 const (
-	// TaskCfgDir is the read-only directory where per-task Brain config is mounted.
-	TaskCfgDir = "/task-cfg"
+	// ProfileCfgDir is the read-only directory where a profile's static
+	// Brain configuration is mounted. Every file in it is optional.
+	ProfileCfgDir = "/profile-cfg"
 	// CapabilitiesFile is the harness-neutral capability lockdown filename.
 	CapabilitiesFile = "capabilities.json"
-	// MCPConfigFile is the MCP server configuration filename.
-	MCPConfigFile = "mcp_config.json"
-	// PolicyFile is the resolved Markdown execution policy filename.
+	// PolicyFile is the Markdown execution policy filename.
 	PolicyFile = "POLICY.md"
-	// SkillsFile is the mounted skills manifest filename.
+	// SkillsFile is the skills manifest filename.
 	SkillsFile = "skills.json"
-	// OutputSchemaFile is the optional JSON Schema filename for structured outputs.
-	OutputSchemaFile = "output_schema.json"
 	// SkillPacksDir is the read-only mount root for SkillPack volumes.
 	SkillPacksDir = "/skill-packs"
-	// TaskSecretDir is the read-only Secret mount containing ephemeral per-task MCP credentials.
-	TaskSecretDir = "/task-secret"
-	// MCPTokenFile is the filename holding the task-scoped Bearer token inside TaskSecretDir.
-	MCPTokenFile = "token"
 )
 
 // Capabilities specifies harness-neutral tool restrictions for a Brain run.
@@ -46,34 +41,6 @@ func (c Capabilities) Validate() error {
 	for i, tool := range c.AllowedTools {
 		if strings.TrimSpace(tool) == "" {
 			return fmt.Errorf("allowedTools[%d] must not be empty", i)
-		}
-	}
-	return nil
-}
-
-// MCPConfig configures the Streamable HTTP MCP servers available to a Brain run.
-type MCPConfig struct {
-	MCPServers map[string]MCPServer `json:"mcpServers"`
-}
-
-// MCPServer defines a single Streamable HTTP MCP server endpoint.
-type MCPServer struct {
-	ServerURL string            `json:"serverUrl"`
-	Headers   map[string]string `json:"headers,omitempty"`
-}
-
-// Validate checks that MCPConfig defines a non-nil server map (which may be
-// empty for hands-free pure-reasoning profiles) and valid server URLs.
-func (m MCPConfig) Validate() error {
-	if m.MCPServers == nil {
-		return errors.New("mcpServers must not be nil")
-	}
-	for name, srv := range m.MCPServers {
-		if strings.TrimSpace(name) == "" {
-			return errors.New("mcpServers key must not be empty")
-		}
-		if strings.TrimSpace(srv.ServerURL) == "" {
-			return fmt.Errorf("mcpServers[%q].serverUrl must not be empty", name)
 		}
 	}
 	return nil

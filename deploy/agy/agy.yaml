@@ -1,0 +1,240 @@
+# The agy harness: opt-in. A pool whose Brain runs "agy acp", and the
+# profile that uses it. Apply after creating
+#
+#   - Secret agy-oauth-bundle in agent-sandboxes: the login, made with
+#     "tars-brain-runner auth" (key oauth-seed.tar.gz).
+#
+# The harness's configuration that ACP cannot carry is the ConfigMap below:
+# capabilities.json tightens the image's settings, POLICY.md becomes the
+# harness's standing instructions. See docs/architecture/components/brain.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-profile
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableWebTools": true,
+      "disableSlashCommands": true
+    }
+  POLICY.md: |
+    You work on the repository in the current directory. Read and search it with your own tools.
+    Change files, run commands and use git only through the `hands` MCP tools.
+    Commit your work to the branch that is checked out and push it.
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: tars-session-agy
+  namespace: agent-sandboxes
+spec:
+  # The CiliumNetworkPolicy objects of deploy/networkpolicies govern these
+  # pods. Left to its default, Managed, agent-sandbox would add a policy of
+  # its own that blocks private addresses, the orchestrator's among them,
+  # and point the pods at public DNS.
+  networkPolicyManagement: Unmanaged
+  podTemplate:
+    metadata:
+      labels:
+        tars.io/role: session-sandbox
+    spec:
+      # One Kata VM per sandbox, on nodes that hold no control-plane secret.
+      runtimeClassName: kata
+      nodeSelector:
+        tars.io/node-pool: sandboxes
+      tolerations:
+        - key: tars.io/sandbox
+          operator: Exists
+          effect: NoSchedule
+      serviceAccountName: tars-sandbox
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # Hands writes the workspace and the Brain, another user, reads it
+        # through this group.
+        fsGroup: 2000
+        supplementalGroups: [2000]
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Builds the Brain's home before the harness starts: the login from
+        # the OAuth bundle, and settings, policy and skills from the
+        # profile's configuration. It refuses an agy that does not enforce
+        # deny rules under ACP. Only this container mounts the bundle.
+        - name: seed-home
+          image: ghcr.io/b0bby31/tars/agy-brain:latest
+          args: ["seed-home"]
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: oauth-seed
+              mountPath: /oauth-seed
+              readOnly: true
+            - name: profile-cfg
+              mountPath: /profile-cfg
+              readOnly: true
+      containers:
+        - name: brain
+          image: ghcr.io/b0bby31/tars/agy-brain:latest
+          env:
+            - name: TARS_ATTACH_URL
+              value: ws://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/acp/attach
+            - name: TARS_ATTACH_TOKEN_FILE
+              value: /var/run/secrets/tars/attach/token
+            - name: TARS_HANDS_PREPARE_URL
+              value: http://localhost:8000/prepare
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+              readOnly: true
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: attach-token
+              mountPath: /var/run/secrets/tars/attach
+              readOnly: true
+        - name: hands
+          image: ghcr.io/b0bby31/tars/tars-hands:latest
+          env:
+            # Start with an empty workspace and wait for the runner's
+            # prepare request; the repository token is fetched then.
+            - name: HANDS_PREPARE
+              value: "true"
+            - name: REPO_DIR
+              value: /workspace
+            - name: HANDS_READ_ONLY
+              value: "false"
+            - name: PROTECTED_PATHS
+              value: ".github/workflows/**"
+            - name: TARS_WORKSPACE_TOKEN_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/workspace-token
+            - name: TARS_WORKSPACE_TOKEN_FILE
+              value: /var/run/secrets/tars/workspace/token
+            # Where publish_artifact asks for a signed upload. The tool is
+            # refused there unless the orchestrator has an artifact store.
+            - name: TARS_ARTIFACT_URL
+              value: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8081/internal/artifacts
+            # The terminal view: what run_command runs, for the stream
+            # proxy to show. Reached through the sandbox router only.
+            - name: HANDS_VIEW_PORT
+              value: "8001"
+          ports:
+            - containerPort: 8000
+              name: mcp
+            - containerPort: 8001
+              name: views
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: hands-home
+              mountPath: /home/hands
+            - name: hands-tmp
+              mountPath: /tmp
+            - name: workspace-token
+              mountPath: /var/run/secrets/tars/workspace
+              readOnly: true
+      volumes:
+        - name: oauth-seed
+          secret:
+            secretName: agy-oauth-bundle
+            defaultMode: 0440
+        - name: profile-cfg
+          configMap:
+            name: tars-agy-profile
+        - name: workspace
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: brain-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: brain-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: hands-home
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: hands-tmp
+          emptyDir:
+            sizeLimit: 512Mi
+        # One pod-bound token per container, each for one audience: the
+        # Brain's attaches the relay, Hands' fetches the repository token.
+        - name: attach-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-attach
+                  expirationSeconds: 3600
+                  path: token
+        - name: workspace-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-workspace-token
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: tars-session-agy
+  namespace: agent-sandboxes
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: tars-session-agy
+---
+apiVersion: tars.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: agy
+  namespace: agent-orchestrator
+spec:
+  description: "Implements a change in the workspace and pushes a branch, with the agy harness."
+  brain:
+    harness: agy
+    image: ghcr.io/b0bby31/tars/agy-brain:latest
+  hands:
+    provider: agent-sandbox
+  sandbox:
+    warmPool: tars-session-agy
+    liveViews: [terminal_pty]
+  limits:
+    defaultRunTimeoutSeconds: 900
+    maxRunTimeoutSeconds: 3600
+    defaultIdleTtlSeconds: 300
+    maxIdleTtlSeconds: 900
+    maxLifetimeSeconds: 14400

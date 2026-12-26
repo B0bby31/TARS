@@ -1,0 +1,408 @@
+{{- $root := . -}}
+{{- $ns := .Values.sandboxes.namespace -}}
+{{- $internal := printf "%s:8081" (include "tars.host" .) -}}
+{{- $managed := eq (include "tars.sandboxPolicyMode" .) "managed" -}}
+{{- $agy := false -}}
+{{- range $key, $values := .Values.sandboxes.pools }}
+{{- $pool := include "tars.pool" (list $root $values) | fromYaml }}
+{{- if $pool.enabled }}
+{{- $name := printf "tars-session-%s" $key }}
+{{- $isAgy := eq $pool.harness "agy" }}
+{{- if $isAgy }}{{ $agy = true }}{{ end }}
+{{- $hands := $pool.hands }}
+{{- $persistent := $pool.persistence.enabled }}
+{{- $brainImage := include "tars.brainImage" (list $root $pool) }}
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" $root | nindent 4 }}
+spec:
+  # Always said: left out, agent-sandbox manages a policy of its own that
+  # blocks private addresses and points the pods at public DNS.
+  networkPolicyManagement: {{ $managed | ternary "Managed" "Unmanaged" }}
+  podTemplate:
+    metadata:
+      labels:
+        tars.io/role: session-sandbox
+        {{- if $pool.controlPlane }}
+        tars.io/control-plane: "true"
+        {{- end }}
+        {{- with $pool.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $pool.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with $root.Values.sandboxes.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      {{- with $root.Values.sandboxes.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.sandboxes.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ $root.Values.sandboxes.serviceAccountName }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        {{- if $hands.enabled }}
+        # Hands writes the workspace and the Brain, another user, reads it
+        # through this group.
+        fsGroup: 2000
+        supplementalGroups: [2000]
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if $isAgy }}
+      initContainers:
+        # Builds the Brain's home before the harness starts: the login from
+        # the OAuth bundle, and settings and policy from the profile's
+        # configuration. Only this container mounts the bundle.
+        - name: seed-home
+          image: {{ $brainImage }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          args: ["seed-home"]
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            {{- include "tars.securityContext" $root | nindent 12 }}
+          volumeMounts:
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: oauth-seed
+              mountPath: /oauth-seed
+              readOnly: true
+            - name: profile-cfg
+              mountPath: /profile-cfg
+              readOnly: true
+      {{- end }}
+      containers:
+        - name: brain
+          image: {{ $brainImage }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          env:
+            - name: TARS_ATTACH_URL
+              value: ws://{{ $internal }}/internal/acp/attach
+            - name: TARS_ATTACH_TOKEN_FILE
+              value: /var/run/secrets/tars/attach/token
+            {{- if $hands.enabled }}
+            - name: TARS_HANDS_PREPARE_URL
+              value: http://localhost:8000/prepare
+            {{- end }}
+            {{- range $k, $v := $pool.brain.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          {{- if not $isAgy }}
+          {{- with (include "tars.brainSecret" $root) }}
+          envFrom:
+            # The model credential. Only this container has it.
+            - secretRef:
+                name: {{ . }}
+          {{- end }}
+          {{- end }}
+          {{- with $pool.brain.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            {{- include "tars.securityContext" $root | nindent 12 }}
+          volumeMounts:
+            # Without Hands it is empty: the harness needs a directory to run in.
+            - name: workspace
+              mountPath: /workspace
+              readOnly: true
+            - name: brain-home
+              mountPath: /home/brain
+            - name: brain-tmp
+              mountPath: /tmp
+            - name: attach-token
+              mountPath: /var/run/secrets/tars/attach
+              readOnly: true
+            {{- if and $persistent (not $isAgy) }}
+            # A volume of its own for the directory the claim below is
+            # mounted in. Without it the runtime makes that directory, as
+            # root, and the harness cannot write its other files there.
+            - name: brain-claude
+              mountPath: /home/brain/.claude
+            # Where the harness keeps its sessions, which it loads again
+            # when the session wakes. Only this of its home outlives the pod.
+            - name: brain-state
+              mountPath: /home/brain/.claude/projects
+            {{- end }}
+        {{- if $hands.enabled }}
+        - name: hands
+          {{- if $hands.desktop }}
+          image: {{ include "tars.image" (list $root $root.Values.sandboxes.images.handsDesktop "hands-desktop") }}
+          {{- else }}
+          image: {{ include "tars.image" (list $root $root.Values.sandboxes.images.hands "tars-hands") }}
+          {{- end }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          env:
+            # Start with an empty workspace and wait for the runner's
+            # prepare request; the repository token is fetched then.
+            - name: HANDS_PREPARE
+              value: "true"
+            - name: REPO_DIR
+              value: /workspace
+            - name: HANDS_READ_ONLY
+              value: {{ $hands.readOnly | quote }}
+            - name: PROTECTED_PATHS
+              value: {{ $root.Values.sandboxes.protectedPaths | quote }}
+            - name: TARS_WORKSPACE_TOKEN_URL
+              value: http://{{ $internal }}/internal/workspace-token
+            - name: TARS_WORKSPACE_TOKEN_FILE
+              value: /var/run/secrets/tars/workspace/token
+            # Where publish_artifact asks for a signed upload. The tool is
+            # refused there unless the orchestrator has an artifact store.
+            - name: TARS_ARTIFACT_URL
+              value: http://{{ $internal }}/internal/artifacts
+            {{- if $hands.views }}
+            # What run_command runs, and the screen if there is one, for the
+            # stream proxy to show. Reached through the sandbox router only.
+            - name: HANDS_VIEW_PORT
+              value: "8001"
+            {{- end }}
+            {{- if $hands.desktop }}
+            # A screen: Xvnc, a window manager, and a browser to drive.
+            - name: HANDS_DESKTOP
+              value: "true"
+            - name: HANDS_DESKTOP_GEOMETRY
+              value: {{ $hands.desktopGeometry | quote }}
+            {{- end }}
+            {{- if $root.Values.sandboxes.insecureRepositories }}
+            - name: HANDS_INSECURE_REPOSITORIES
+              value: "true"
+            {{- end }}
+            {{- range $k, $v := $hands.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          ports:
+            - containerPort: 8000
+              name: mcp
+            {{- if $hands.views }}
+            - containerPort: 8001
+              name: views
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          {{- with $hands.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            {{- include "tars.securityContext" $root | nindent 12 }}
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: hands-home
+              mountPath: /home/hands
+            - name: hands-tmp
+              mountPath: /tmp
+            - name: workspace-token
+              mountPath: /var/run/secrets/tars/workspace
+              readOnly: true
+        {{- end }}
+      volumes:
+        {{- if not $persistent }}
+        - name: workspace
+          emptyDir:
+            sizeLimit: {{ $hands.enabled | ternary $pool.workspaceSize "16Mi" }}
+        {{- end }}
+        - name: brain-home
+          emptyDir:
+            sizeLimit: 256Mi
+        {{- if and $persistent (not $isAgy) }}
+        - name: brain-claude
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- end }}
+        - name: brain-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        {{- if $hands.enabled }}
+        # A browser keeps its profile in the home directory.
+        - name: hands-home
+          emptyDir:
+            sizeLimit: {{ $hands.desktop | ternary "1Gi" "256Mi" }}
+        - name: hands-tmp
+          emptyDir:
+            sizeLimit: {{ $hands.desktop | ternary "1Gi" "512Mi" }}
+        {{- end }}
+        {{- if $isAgy }}
+        - name: oauth-seed
+          secret:
+            secretName: {{ $root.Values.sandboxes.agy.oauthSecret }}
+            defaultMode: 0440
+        - name: profile-cfg
+          configMap:
+            name: tars-agy-profile
+        {{- end }}
+        # One pod-bound token per container, each for one audience: the
+        # Brain's attaches the relay, Hands' fetches the repository token.
+        - name: attach-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-attach
+                  expirationSeconds: 3600
+                  path: token
+        {{- if $hands.enabled }}
+        - name: workspace-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: tars-workspace-token
+                  expirationSeconds: 3600
+                  path: token
+        {{- end }}
+  {{- if $persistent }}
+  # Claims, not emptyDirs: they stay when the sandbox is suspended, and go
+  # with the sandbox. Hands never mounts the harness's sessions.
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with $pool.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $pool.persistence.workspaceSize }}
+    {{- if not $isAgy }}
+    - metadata:
+        name: brain-state
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with $pool.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $pool.persistence.stateSize }}
+    {{- end }}
+  {{- end }}
+  {{- if $managed }}
+  # The rules of the managed policy. Whatever is not named is refused, in
+  # and out.
+  networkPolicy:
+    {{- $router := $root.Values.networkPolicies.sandboxRouter }}
+    {{- $viewed := and $root.Values.views.enabled $hands.enabled $hands.views }}
+    {{- if or $viewed $root.Values.sandboxes.networkPolicy.extraIngress }}
+    ingress:
+      {{- if $viewed }}
+      # The sandbox router, on the view port, for the stream proxy.
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: {{ $router.namespace }}
+            podSelector:
+              matchLabels:
+                {{- toYaml $router.podLabels | nindent 16 }}
+        ports:
+          - protocol: TCP
+            port: 8001
+      {{- end }}
+      {{- with $root.Values.sandboxes.networkPolicy.extraIngress }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+    {{- end }}
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: {{ $root.Release.Namespace }}
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: {{ include "tars.fullname" $root }}
+        ports:
+          - protocol: TCP
+            port: 8081
+          {{- if $pool.controlPlane }}
+          - protocol: TCP
+            port: 8080
+          {{- end }}
+      {{- if $root.Values.sandboxes.networkPolicy.internet }}
+      - to:
+          - ipBlock:
+              cidr: 0.0.0.0/0
+              except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]
+        ports:
+          - protocol: TCP
+            port: 443
+      {{- end }}
+      {{- with $root.Values.sandboxes.networkPolicy.extraEgress }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+  {{- end }}
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" $root | nindent 4 }}
+spec:
+  replicas: {{ $pool.replicas }}
+  sandboxTemplateRef:
+    name: {{ $name }}
+{{- end }}
+{{- end }}
+{{- if $agy }}
+---
+# What ACP cannot carry to the agy harness: capabilities.json tightens the
+# image's settings, POLICY.md becomes its standing instructions.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-profile
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+data:
+  capabilities.json: |
+    {{- .Values.sandboxes.agy.capabilities | toPrettyJson | nindent 4 }}
+  POLICY.md: |
+    {{- .Values.sandboxes.agy.policy | nindent 4 }}
+{{- end }}

@@ -1,0 +1,11 @@
+{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Free up context"}]}
+{"sessionUpdate":"usage_update","used":24838,"size":1000000,"_meta":{"_claude/model":"model-x"}}
+{"_meta":{"claudeCode":{"toolName":"Read"}},"toolCallId":"toolu_01","sessionUpdate":"tool_call","name":"Read","rawInput":{},"status":"pending","title":"Read File","kind":"read","content":[],"locations":[]}
+{"_meta":{"claudeCode":{"toolName":"Read"}},"toolCallId":"toolu_01","sessionUpdate":"tool_call_update","rawInput":{"file_path":"/workspace/hello.txt"},"title":"Read hello.txt","locations":[{"path":"/workspace/hello.txt","line":1}]}
+{"_meta":{"claudeCode":{"toolResponse":{"type":"text","file":{"filePath":"/workspace/hello.txt","content":"hi\n"}},"toolName":"Read"}},"toolCallId":"toolu_01","sessionUpdate":"tool_call_update"}
+{"_meta":{"claudeCode":{"toolName":"Read"}},"toolCallId":"toolu_01","sessionUpdate":"tool_call_update","status":"completed","rawOutput":"1\thi\n2\t","content":[{"type":"content","content":{"type":"text","text":"```\n1\thi\n```"}}]}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"It says "},"messageId":"msg_01"}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi."},"messageId":"msg_01"}
+{"sessionUpdate":"usage_update","used":54870,"size":1000000,"cost":{"amount":0.2,"currency":"USD"}}
+{"end":"end_turn"}
+{"sessionUpdate":"session_info_update","title":"Reading a file","updatedAt":"2026-12-21T01:58:27.808Z"}

@@ -61,6 +61,12 @@ type Session struct {
 	TranslatorState json.RawMessage
 	// AgentSessionID is the harness's own session identifier.
 	AgentSessionID string
+	// LinkLostAt is when the session's agent link dropped with nothing yet
+	// in its place; nil while a link is held or none is expected.
+	LinkLostAt *time.Time
+	// ControlTokenHash is the SHA-256, in hex, of the token that lets the
+	// session's agent call /mcp. Empty when it has none.
+	ControlTokenHash string
 	// LastCompletedRunID and LastTerminalSeq describe the latest finished run.
 	LastCompletedRunID string
 	LastTerminalSeq    int64
@@ -185,6 +191,48 @@ type Interrupt struct {
 	ResolvedBy    string
 }
 
+// View statuses.
+const (
+	ViewActive = "active"
+	ViewClosed = "closed"
+)
+
+// View is a live view of a session's sandbox: its screen or its terminal.
+// A session has at most one of each kind, kept across the times its
+// sandbox comes and goes.
+type View struct {
+	ID        string
+	SessionID string
+	Kind      string
+	Status    string
+	Metadata  map[string]any
+	// Announced is whether the session's event log has shown the view
+	// since it last became active.
+	Announced bool
+	CreatedAt time.Time
+}
+
+// Artifact statuses.
+const (
+	// ArtifactPending is an artifact whose upload has been signed for and
+	// not confirmed. It is not shown to clients.
+	ArtifactPending = "pending"
+	ArtifactReady   = "ready"
+)
+
+// Artifact is a file a session produced. Its bytes are in the object store.
+type Artifact struct {
+	ID        string
+	SessionID string
+	RunID     string
+	Name      string
+	MimeType  string
+	SizeBytes int64
+	SHA256    string
+	Status    string
+	CreatedAt time.Time
+}
+
 // FleetEvent is one row of the fleet feed. Payload is the complete data
 // object, including seq.
 type FleetEvent struct {
@@ -268,6 +316,13 @@ type SessionTx interface {
 	PutInterrupt(i *Interrupt)
 	Interrupts(status string) ([]*Interrupt, error)
 
+	PutView(v *View)
+	// Views returns the session's views in any status, oldest first.
+	Views() ([]*View, error)
+	PutArtifact(a *Artifact)
+	// Artifacts returns the session's artifacts in any status, oldest first.
+	Artifacts() ([]*Artifact, error)
+
 	// AppendFleet adds a fleet event. build receives the assigned sequence
 	// number and returns the complete payload.
 	AppendFleet(typ string, build func(seq int64) json.RawMessage)
@@ -275,8 +330,11 @@ type SessionTx interface {
 	Idempotency(principal, path, key string) (*IdempotencyRecord, error)
 	PutIdempotency(rec IdempotencyRecord)
 
-	// CountChildren counts sessions whose parent is this one.
-	CountChildren() (int, error)
+	// Parent returns another session and the number of its children that
+	// have not ended, and keeps that session locked until the transaction
+	// ends, so children of one parent are created one at a time. No
+	// transaction on a parent may lock a child.
+	Parent(id string) (*Session, int, error)
 }
 
 // Topics that wake subscribers. A wake-up means "look again" and nothing more.
@@ -326,6 +384,15 @@ type Store interface {
 	// ListInterrupts returns pending interrupts, newest first, optionally of
 	// one session.
 	ListInterrupts(ctx context.Context, sessionID string, p Page) (items []*Interrupt, fleetSeq int64, next string, err error)
+
+	// ListViews returns a session's views in any status, oldest first, or
+	// ErrNotFound when the session does not exist.
+	ListViews(ctx context.Context, sessionID string) ([]*View, error)
+	// GetArtifact returns an artifact in any status.
+	GetArtifact(ctx context.Context, sessionID, artifactID string) (*Artifact, error)
+	// ListArtifacts returns one page of a session's ready artifacts, newest
+	// first, or ErrNotFound when the session does not exist.
+	ListArtifacts(ctx context.Context, sessionID string, p Page) (items []*Artifact, next string, err error)
 
 	// ReadFleetEvents returns up to limit fleet events with seq > afterSeq.
 	ReadFleetEvents(ctx context.Context, afterSeq int64, limit int) ([]FleetEvent, error)

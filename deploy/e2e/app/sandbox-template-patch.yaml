@@ -1,32 +1,45 @@
-# Hands clones the fixture repo from the in-cluster git server instead of GitHub.
 # The `test` ops fail the build if the production template's layout changes.
+# kind has no Kata runtime class and no sandbox node pool.
+- op: remove
+  path: /spec/podTemplate/spec/runtimeClassName
+- op: remove
+  path: /spec/podTemplate/spec/nodeSelector
+- op: remove
+  path: /spec/podTemplate/spec/tolerations
 - op: test
   path: /spec/podTemplate/spec/containers/0/name
-  value: hands
+  value: brain
 - op: replace
   path: /spec/podTemplate/spec/containers/0/image
-  value: ghcr.io/b0bby31/tars/tars-hands:e2e
+  value: ghcr.io/b0bby31/tars/session-brain:e2e
+# The fake harness needs no model credential.
+- op: remove
+  path: /spec/podTemplate/spec/containers/0/envFrom
 - op: test
-  path: /spec/podTemplate/spec/containers/0/env/0/name
-  value: REPO_URL
+  path: /spec/podTemplate/spec/containers/1/name
+  value: hands
 - op: replace
-  path: /spec/podTemplate/spec/containers/0/env/0/value
-  value: git://tars-git.tars-e2e.svc.cluster.local:9418/fixture.git
-# agent-sandbox's secure default (no networkPolicy) blocks all private egress and
-# forces public DNS resolvers (8.8.8.8/1.1.1.1), so Hands could not resolve or
-# reach the in-cluster git server. An explicit Managed policy keeps a
-# NetworkPolicy enforced, restores cluster DNS, and opens only what e2e needs.
+  path: /spec/podTemplate/spec/containers/1/image
+  value: ghcr.io/b0bby31/tars/tars-hands:e2e
+- op: add
+  path: /spec/podTemplate/spec/containers/1/env/-
+  value:
+    name: HANDS_INSECURE_REPOSITORIES
+    value: "true"
+# kind has no Cilium, so here agent-sandbox manages the policy, which
+# production leaves to the CiliumNetworkPolicy objects. Managed without
+# rules would block private egress and force public DNS; these keep
+# cluster DNS and open what a session sandbox needs: the orchestrator's
+# internal port and the git server.
+- op: test
+  path: /spec/networkPolicyManagement
+  value: Unmanaged
+- op: replace
+  path: /spec/networkPolicyManagement
+  value: Managed
 - op: add
   path: /spec/networkPolicy
   value:
-    ingress:
-      - from:
-          - namespaceSelector:
-              matchLabels:
-                kubernetes.io/metadata.name: agent-sandbox-system
-            podSelector:
-              matchLabels:
-                app: sandbox-router
     egress:
       - to:
           - namespaceSelector:
@@ -43,6 +56,16 @@
       - to:
           - namespaceSelector:
               matchLabels:
+                kubernetes.io/metadata.name: agent-orchestrator
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: tars-orchestrator
+        ports:
+          - protocol: TCP
+            port: 8081
+      - to:
+          - namespaceSelector:
+              matchLabels:
                 kubernetes.io/metadata.name: tars-e2e
             podSelector:
               matchLabels:
@@ -50,11 +73,3 @@
         ports:
           - protocol: TCP
             port: 9418
-      - to:
-          - ipBlock:
-              cidr: 0.0.0.0/0
-              except:
-                - 10.0.0.0/8
-                - 172.16.0.0/12
-                - 192.168.0.0/16
-                - 169.254.0.0/16

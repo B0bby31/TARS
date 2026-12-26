@@ -77,6 +77,10 @@ spec:
                       type: string
                     effort:
                       type: string
+                    sessionMeta:
+                      description: Sent to the harness as _meta of ACP session/new, unread by the orchestrator.
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     skills:
                       type: array
                       items:
@@ -138,8 +142,50 @@ spec:
                       type: array
                       items:
                         type: string
+                    resolveChildInterrupts:
+                      type: boolean
                 outputSchema:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                 promptTemplate:
                   type: string
+                sandbox:
+                  description: Where the profile's session sandboxes come from.
+                  type: object
+                  required:
+                    - warmPool
+                  properties:
+                    warmPool:
+                      description: The SandboxWarmPool, in the sandbox namespace, that sessions claim from.
+                      type: string
+                      minLength: 1
+                    hibernate:
+                      description: The pool's sandboxes keep the workspace and the harness's sessions on volume claims, so sessions can hibernate.
+                      type: boolean
+                    liveViews:
+                      description: The live views the pool's sandboxes serve.
+                      type: array
+                      items:
+                        type: string
+                        enum:
+                          - vnc
+                          - terminal_pty
+                limits:
+                  description: Session lifecycle bounds in seconds. What is left out takes the orchestrator's default.
+                  type: object
+                  properties:
+                    defaultRunTimeoutSeconds:
+                      type: integer
+                      minimum: 1
+                    maxRunTimeoutSeconds:
+                      type: integer
+                      minimum: 1
+                    defaultIdleTtlSeconds:
+                      type: integer
+                      minimum: 0
+                    maxIdleTtlSeconds:
+                      type: integer
+                      minimum: 0
+                    maxLifetimeSeconds:
+                      type: integer
+                      minimum: 1

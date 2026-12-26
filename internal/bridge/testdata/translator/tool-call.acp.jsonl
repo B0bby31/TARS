@@ -1,0 +1,7 @@
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I will read it."}}
+{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Read main.go","kind":"read","status":"pending","rawInput":{"path":"main.go"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}
+{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"package main"}}]}
+{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"late and ignored"}}]}
+{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"It is a Go file."}}
+{"end":"end_turn"}

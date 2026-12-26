@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # --- Pinned versions (bump deliberately) -------------------------------------
 FLUX_VERSION="${FLUX_VERSION:-v2.10.2}"
-AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}" # keep in sync with sigs.k8s.io/agent-sandbox in go.mod
+AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}" # the sandbox-router kustomization pins the same (up.sh checks)
 CNPG_VERSION="${CNPG_VERSION:-1.31.0}"
 KIND_TESTED_VERSION="v0.33.0" # node image pinned in test/e2e/kind.yaml
 
@@ -30,13 +30,13 @@ IMAGE_REGISTRY="ghcr.io/b0bby31/tars"
 IMAGE_TAG="e2e"
 ORCHESTRATOR_IMAGE="${IMAGE_REGISTRY}/tars-orchestrator:${IMAGE_TAG}"
 HANDS_IMAGE="${IMAGE_REGISTRY}/tars-hands:${IMAGE_TAG}"
-BRAIN_IMAGE="${IMAGE_REGISTRY}/agy-brain:${IMAGE_TAG}"
+BRAIN_IMAGE="${IMAGE_REGISTRY}/session-brain:${IMAGE_TAG}"
 
 ORCH_NS="agent-orchestrator"
 SANDBOX_NS="agent-sandboxes"
 SANDBOX_SYSTEM_NS="agent-sandbox-system"
 E2E_NS="tars-e2e"
-WARMPOOL="agy-cluster-dev-pool"
+WARMPOOL="tars-session-worker"
 
 mkdir -p "${E2E_DIR}"
 

@@ -23,7 +23,8 @@ Tokens never appear in a URL, an event, a database row (hashes only), a log, or 
 A sandbox's relay proves which pod it is; the orchestrator derives the session from that.
 
 - The `brain` container mounts a projected service account token with an audience specific to the attach endpoint. The account has no permissions. The token in `hands` has a different audience and is refused here.
-- The orchestrator validates it with a Kubernetes token review, then maps pod → claim → session.
+- The orchestrator validates it with a Kubernetes token review: a token of the sandboxes' service account, bound to a pod that still exists under the UID the token names. It then maps the pod to the `Sandbox` that controls it, to its claim, to the session.
+- `503` with `Retry-After` means the identity could not be checked just now, and the relay attaches again; `401` and `403` are final.
 - Assume the harness can read it. It is valid for one pod and one endpoint, expires quickly, and lets its holder impersonate only the relay of a session it already controls.
 
 Because Brain and Hands share a network identity, this is the only thing separating the relay from repository code calling the attach port. Fallback if pod-bound validation does not work out: a per-session Secret and a cold start per session.
@@ -33,18 +34,18 @@ Because Brain and Hands share a network identity, this is the only thing separat
 One token per workspace, stored as Secrets in `agent-orchestrator` and never mounted in a sandbox, so a warm pod holds none.
 
 - After the claim, Hands calls an endpoint on the orchestrator's internal port with its own pod identity token.
-- The orchestrator maps pod → claim → session → workspace and returns that workspace's token, once.
+- The orchestrator validates the token (its audience is Hands' own, so the Brain's token is refused), maps pod → sandbox → claim → session → workspace and returns that workspace's token, once for each pod the session's sandbox runs in: a second time only to the pod a suspended sandbox comes back as, told apart by its UID, when the pod that had the token is gone. While that pod is still terminating, or when the identity or the session could not be looked up just now, the answer is `503` with `Retry-After`, and Hands asks again; `401` and `403` are final. The issue is recorded before the token is sent, and only if no other replica recorded one meanwhile.
 - A sandbox can therefore obtain only the token of the workspace its session was created for, and an unclaimed sandbox obtains nothing.
 
 The orchestrator gains read access to those Secrets. Minting short-lived tokens instead (a GitHub App) would fit the same endpoint later.
 
 ## `/mcp` token
 
-An opaque random value minted per Meta-Orchestrator session and sent in ACP `session/new`. Only its hash is stored. See [control-plane MCP](../protocols/control-plane-mcp.md#authentication).
+An opaque value minted per Meta-Orchestrator session, 256 random bits behind the session's id, and sent in ACP `session/new`. Only its SHA-256 is stored, on the session row; a new attach replaces it and the end of the session clears it. See [control-plane MCP](../protocols/control-plane-mcp.md#authentication).
 
 ## Viewer token
 
-Signed (for example EdDSA), so the stream proxy verifies it without calling the orchestrator. Claims: view, sandbox, kind, expiry. Sent in `Sec-WebSocket-Protocol`, never a query string.
+A JWT signed with Ed25519, so the stream proxy verifies it without calling the orchestrator. Claims: view, session, sandbox, kind, audience, expiry (five minutes; `TARS_VIEW_TOKEN_TTL_SECONDS`). Sent in `Sec-WebSocket-Protocol`, never a query string; a token in a query string is ignored. Generate the key with `openssl genpkey -algorithm ed25519`; the proxy's ConfigMap takes `openssl pkey -pubout`.
 
 ## Model credentials
 

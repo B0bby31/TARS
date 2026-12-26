@@ -42,7 +42,7 @@ func (st *Store) withSession(ctx context.Context, sessionID string, fn func(stor
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 
-	t := &sessionTx{ctx: ctx, tx: tx, id: sessionID, nextSeq: 1}
+	t := &sessionTx{ctx: ctx, tx: tx, id: sessionID, nextSeq: 1, now: st.now()}
 	lock := func() error {
 		s, err := scanSession(tx.QueryRow(ctx, `SELECT `+sessionColumns+` FROM sessions WHERE session_id = $1 FOR UPDATE`, sessionID))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -57,7 +57,7 @@ func (st *Store) withSession(ctx context.Context, sessionID string, fn func(stor
 	if t.session == nil {
 		// There is no row to lock yet, so creation is serialised by an
 		// advisory lock on the id, and the row looked for again under it.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, sessionID); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "tars-session/"+st.scope+"/"+sessionID); err != nil {
 			return nil, err
 		}
 		if err := lock(); err != nil {
@@ -89,6 +89,9 @@ type sessionTx struct {
 	ctx context.Context
 	tx  pgx.Tx
 	id  string
+	// now is the store's clock when the transaction began; idempotency keys
+	// expire by it, not by the database's, since it set their expiry.
+	now time.Time
 	// err is the first failure of a method that cannot return one.
 	err error
 
@@ -288,6 +291,50 @@ func (t *sessionTx) Interrupts(status string) ([]*store.Interrupt, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.Interrupt, error) { return scanInterrupt(row) })
 }
 
+func (t *sessionTx) PutView(v *store.View) {
+	var metadata []byte
+	if v.Metadata != nil {
+		var err error
+		if metadata, err = json.Marshal(v.Metadata); err != nil {
+			t.fail(err)
+			return
+		}
+	}
+	t.exec(`
+		INSERT INTO views (`+viewColumns+`) VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (session_id, view_id) DO UPDATE SET status = EXCLUDED.status, metadata = EXCLUDED.metadata, announced = EXCLUDED.announced`,
+		t.id, v.ID, v.Kind, v.Status, metadata, v.Announced, v.CreatedAt)
+}
+
+func (t *sessionTx) Views() ([]*store.View, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	rows, err := t.tx.Query(t.ctx, `SELECT `+viewColumns+` FROM views WHERE session_id = $1 ORDER BY created_at, view_id`, t.id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.View, error) { return scanView(row) })
+}
+
+func (t *sessionTx) PutArtifact(a *store.Artifact) {
+	t.exec(`
+		INSERT INTO artifacts (`+artifactColumns+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (session_id, artifact_id) DO UPDATE SET status = EXCLUDED.status, run_id = EXCLUDED.run_id`,
+		t.id, a.ID, a.RunID, a.Name, a.MimeType, a.SizeBytes, a.SHA256, a.Status, a.CreatedAt)
+}
+
+func (t *sessionTx) Artifacts() ([]*store.Artifact, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	rows, err := t.tx.Query(t.ctx, `SELECT `+artifactColumns+` FROM artifacts WHERE session_id = $1 ORDER BY created_at, artifact_id`, t.id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.Artifact, error) { return scanArtifact(row) })
+}
+
 func (t *sessionTx) AppendFleet(typ string, build func(seq int64) json.RawMessage) {
 	t.fleet = append(t.fleet, stagedFleet{typ: typ, build: build})
 }
@@ -297,8 +344,8 @@ func (t *sessionTx) Idempotency(principal, path, key string) (*store.Idempotency
 		return nil, t.err
 	}
 	rec := store.IdempotencyRecord{Principal: principal, Path: path, Key: key}
-	err := t.tx.QueryRow(t.ctx, `SELECT request_hash, session_id, run_id, expires_at FROM idempotency_keys WHERE principal = $1 AND path = $2 AND key = $3 AND expires_at > now()`,
-		principal, path, key).Scan(&rec.RequestHash, &rec.SessionID, &rec.RunID, &rec.ExpiresAt)
+	err := t.tx.QueryRow(t.ctx, `SELECT request_hash, session_id, run_id, expires_at FROM idempotency_keys WHERE principal = $1 AND path = $2 AND key = $3 AND expires_at > $4`,
+		principal, path, key, t.now).Scan(&rec.RequestHash, &rec.SessionID, &rec.RunID, &rec.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -309,18 +356,25 @@ func (t *sessionTx) PutIdempotency(rec store.IdempotencyRecord) {
 	// An expired record with the same key gives way; a live one is a
 	// conflict the caller has already looked for, so losing a race here
 	// fails the transaction and it is run again.
-	t.exec(`DELETE FROM idempotency_keys WHERE principal = $1 AND path = $2 AND key = $3 AND expires_at <= now()`, rec.Principal, rec.Path, rec.Key)
+	t.exec(`DELETE FROM idempotency_keys WHERE principal = $1 AND path = $2 AND key = $3 AND expires_at <= $4`, rec.Principal, rec.Path, rec.Key, t.now)
 	t.exec(`INSERT INTO idempotency_keys (principal, path, key, request_hash, session_id, run_id, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
 		rec.Principal, rec.Path, rec.Key, rec.RequestHash, rec.SessionID, rec.RunID, rec.ExpiresAt)
 }
 
-func (t *sessionTx) CountChildren() (int, error) {
+func (t *sessionTx) Parent(id string) (*store.Session, int, error) {
 	if t.err != nil {
-		return 0, t.err
+		return nil, 0, t.err
+	}
+	parent, err := scanSession(t.tx.QueryRow(t.ctx, `SELECT `+sessionColumns+` FROM sessions WHERE session_id = $1 FOR UPDATE`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, err
 	}
 	var n int
-	err := t.tx.QueryRow(t.ctx, `SELECT count(*) FROM sessions WHERE parent_session_id = $1`, t.id).Scan(&n)
-	return n, err
+	err = t.tx.QueryRow(t.ctx, `SELECT count(*) FROM sessions WHERE parent_session_id = $1 AND status NOT IN ('closed', 'error')`, id).Scan(&n)
+	return parent, n, err
 }
 
 // commit writes the session, the events and the fleet events, and returns

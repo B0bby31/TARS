@@ -3,11 +3,16 @@
 package stream
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/pkg/agui"
@@ -109,6 +114,9 @@ func ServeSession(ctx context.Context, w http.ResponseWriter, st store.Store, re
 		merge = &merger{}
 	}
 	send := func(ev store.Event) error { return out.frame(ev.Seq, "message", ev.Payload) }
+	// A run stream looks at its run when it has caught up and now and then
+	// after: over says the run had ended before the last read.
+	look, over := req.RunID != "", false
 	for {
 		events, err := st.ReadEvents(ctx, req.SessionID, cursor, opts.Batch)
 		if err != nil {
@@ -147,11 +155,27 @@ func ServeSession(ctx context.Context, w http.ResponseWriter, st store.Store, re
 		if err := out.rc.Flush(); err != nil {
 			return
 		}
+		if over {
+			// The run ended and its terminal event is not among what is
+			// kept: retention removed it, and nothing more will come.
+			return
+		}
+		if look {
+			run, err := st.GetRun(ctx, req.SessionID, req.RunID)
+			if err != nil {
+				return
+			}
+			if look = false; run.FinishedAt != nil {
+				over = true
+				continue // its last events may have been written since the read
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
 		case <-poll.C:
+			look = req.RunID != ""
 		case <-keepalive.C:
 			if err := out.keepalive(); err != nil {
 				return
@@ -176,6 +200,17 @@ func ServeFleet(ctx context.Context, w http.ResponseWriter, st store.Store, afte
 		events, err := st.ReadFleetEvents(ctx, cursor, opts.Batch)
 		if err != nil {
 			return
+		}
+		if cursor > 0 && (len(events) == 0 || events[0].Seq > cursor+1) {
+			// Nothing directly follows the cursor. If retention took what
+			// did from a stream that fell behind, the stream ends:
+			// reconnecting with the cursor says CURSOR_EXPIRED, which is how
+			// a client learns to list again. An empty read is checked too,
+			// or a quiet fleet would leave the stream stale for good.
+			if _, pruned, err := st.FleetWatermark(ctx); err != nil || cursor < pruned {
+				_ = out.rc.Flush()
+				return
+			}
 		}
 		for _, ev := range events {
 			cursor = ev.Seq
@@ -229,6 +264,80 @@ func ServeIdle(ctx context.Context, w http.ResponseWriter, opts Options) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-keepalive.C:
+			if out.keepalive() != nil {
+				return
+			}
+		}
+	}
+}
+
+// maxLine is about the longest piece of a log line sent as one event.
+const maxLine = 64 << 10
+
+// ServeLines sends each line of src as an SSE "log" event until src ends
+// or ctx is done, with keepalives while it is quiet, then holds the stream
+// open: a log that has ended is not an error to a client that follows it.
+// A line longer than maxLine is sent in pieces. A source that fails ends the
+// stream, so that the client can tell and follow again.
+func ServeLines(ctx context.Context, w http.ResponseWriter, src io.Reader, opts Options) {
+	opts = opts.withDefaults()
+	out := open(w, opts.WriteTimeout)
+	lines := make(chan string)
+	failed := make(chan error, 1)
+	go func() {
+		defer close(lines)
+		in := bufio.NewReaderSize(src, maxLine)
+		var rest []byte // the start of a character cut off by the last piece
+		for {
+			piece, err := in.ReadSlice('\n')
+			if len(piece) > 0 || len(rest) > 0 {
+				line := append(rest, piece...)
+				rest = nil
+				if errors.Is(err, bufio.ErrBufferFull) {
+					// Cut between characters, not inside one.
+					last := len(line) - 1
+					for last > 0 && last > len(line)-utf8.UTFMax && !utf8.RuneStart(line[last]) {
+						last--
+					}
+					if utf8.RuneStart(line[last]) && !utf8.FullRune(line[last:]) {
+						line, rest = line[:last], append([]byte(nil), line[last:]...)
+					}
+				}
+				select {
+				case lines <- strings.TrimRight(string(line), "\r\n"):
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+				if !errors.Is(err, io.EOF) {
+					failed <- err
+				}
+				return
+			}
+		}
+	}()
+	keepalive := time.NewTicker(opts.Keepalive)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case line, ok := <-lines:
+			if !ok {
+				select {
+				case <-failed:
+					return // the source broke off; the log has not ended
+				default:
+				}
+				lines = nil // ended: only keepalives from here
+				continue
+			}
+			data, _ := json.Marshal(line)
+			if out.write(fmt.Sprintf("event: log\ndata: %s\n\n", data)) != nil || out.rc.Flush() != nil {
+				return
+			}
 		case <-keepalive.C:
 			if out.keepalive() != nil {
 				return

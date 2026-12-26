@@ -1,6 +1,7 @@
 package apischema
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -74,5 +75,68 @@ func TestMatchAndValidateResponse(t *testing.T) {
 	}
 	if err := op.ValidateResponse(200, "application/json", []byte(`{"runId":"r1"}`)); err == nil {
 		t.Fatal("an incomplete Run must fail")
+	}
+}
+
+func TestValidateHeaders(t *testing.T) {
+	c := load(t)
+	events, ok := c.Match("POST", "/v1/sessions/abc/events")
+	if !ok {
+		events, ok = c.Match("GET", "/v1/sessions/abc/events")
+	}
+	if !ok {
+		t.Fatal("the session event stream is not documented")
+	}
+	good := http.Header{"Cache-Control": {"no-cache"}, "X-Accel-Buffering": {"no"}}
+	if err := events.ValidateHeaders(200, good); err != nil {
+		t.Fatal(err)
+	}
+	bad := http.Header{"Cache-Control": {"max-age=60"}, "X-Accel-Buffering": {"no"}}
+	if err := events.ValidateHeaders(200, bad); err == nil || !strings.Contains(err.Error(), "Cache-Control") {
+		t.Fatalf("a cacheable stream must fail: %v", err)
+	}
+	// Neither header is marked required, so leaving one out is allowed.
+	if err := events.ValidateHeaders(200, http.Header{}); err != nil {
+		t.Fatal(err)
+	}
+
+	download, ok := c.Match("GET", "/v1/sessions/abc/artifacts/a1")
+	if !ok {
+		t.Fatal("the artifact download is not documented")
+	}
+	if err := download.ValidateHeaders(302, http.Header{}); err == nil || !strings.Contains(err.Error(), "Location") {
+		t.Fatalf("a redirect without Location must fail: %v", err)
+	}
+	if err := download.ValidateHeaders(302, http.Header{"Location": {"https://blobs.example/a1?sig=x"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A literal path segment wins over a parameter, whatever order the document's
+// paths come in.
+func TestMatchPrefersLiteralSegments(t *testing.T) {
+	op := func(id string) map[string]any {
+		return map[string]any{"get": map[string]any{"operationId": id}}
+	}
+	c := &Contract{openapi: map[string]any{"paths": map[string]any{
+		"/things/{thingId}":        op("getThing"),
+		"/things/search":           op("searchThings"),
+		"/things/{thingId}/parts":  op("listParts"),
+		"/things/search/{queryId}": op("getQuery"),
+		"/{kind}/search":           op("searchKind"),
+	}}}
+	for path, want := range map[string]string{
+		"/things/search":       "searchThings",
+		"/things/t1":           "getThing",
+		"/things/search/parts": "getQuery",
+		"/things/t1/parts":     "listParts",
+		"/widgets/search":      "searchKind",
+	} {
+		for range 20 { // map order varies between calls
+			got, ok := c.Match("GET", path)
+			if !ok || got.ID != want {
+				t.Fatalf("%s: got %q, %v; want %q", path, got.ID, ok, want)
+			}
+		}
 	}
 }

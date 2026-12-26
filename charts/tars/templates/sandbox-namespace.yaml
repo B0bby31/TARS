@@ -1,0 +1,75 @@
+{{- $ns := .Values.sandboxes.namespace -}}
+{{- if .Values.sandboxes.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    {{- include "tars.labels" . | nindent 4 }}
+---
+{{- end }}
+# The identity of every session sandbox pod. It has no permissions: its
+# tokens only say which pod is asking.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.sandboxes.serviceAccountName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+{{- if and (not .Values.sandboxes.brainCredentials.existingSecret) .Values.sandboxes.brainCredentials.env }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tars-brain-credentials
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+stringData:
+  {{- range $key, $value := .Values.sandboxes.brainCredentials.env }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+{{- end }}
+{{- if .Values.sandboxes.limitRange.enabled }}
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: agent-sandboxes-defaults
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      {{- with .Values.sandboxes.limitRange.default }}
+      default:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sandboxes.limitRange.defaultRequest }}
+      defaultRequest:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sandboxes.limitRange.max }}
+      max:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- if .Values.sandboxes.resourceQuota.enabled }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: agent-sandboxes-quota
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tars.labels" . | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml .Values.sandboxes.resourceQuota.hard | nindent 4 }}
+{{- end }}

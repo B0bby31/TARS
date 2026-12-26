@@ -34,6 +34,12 @@ type editFileArgs struct {
 	Replacement string `json:"replacement" jsonschema:"Replacement string"`
 }
 
+type publishArtifactArgs struct {
+	Path     string `json:"path" jsonschema:"Path of the file inside the sandbox workspace"`
+	Name     string `json:"name,omitempty" jsonschema:"File name shown to the user (default: the file's own name)"`
+	MimeType string `json:"mime_type,omitempty" jsonschema:"Media type (default: guessed from the name)"`
+}
+
 type listFilesArgs struct {
 	Path     string `json:"path,omitempty" jsonschema:"Optional directory path inside the sandbox workspace"`
 	MaxDepth *int   `json:"max_depth,omitempty" jsonschema:"Maximum directory recursion depth (default 4)"`
@@ -46,7 +52,7 @@ type searchFilesArgs struct {
 
 // NewMCPServer registers the workspace-confined execution tools on an MCP server:
 // all six on writable Hands, only read_file, list_files and search_files when
-// cfg.ReadOnly is set.
+// cfg.ReadOnly is set; and publish_artifact where artifacts can be kept.
 func NewMCPServer(cfg Config, tools *Tools) *mcp.Server {
 	server := mcp.NewServer(
 		&mcp.Implementation{
@@ -128,17 +134,41 @@ func NewMCPServer(cfg Config, tools *Tools) *mcp.Server {
 		return textResult(out), nil, nil
 	})
 
+	// Publishing changes nothing in the workspace, so read-only Hands has it
+	// too. It exists only where the session can keep artifacts.
+	if tools.Artifacts != nil {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "publish_artifact",
+			Description: "Keep a workspace file (a report, screenshot, trace, diff) as a downloadable artifact of this session. " +
+				"Returns its artifact id and download path.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, args publishArtifactArgs) (*mcp.CallToolResult, any, error) {
+			out, err := tools.PublishArtifact(ctx, args.Path, args.Name, args.MimeType)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonTextResult(out)
+		})
+	}
+
 	return server
 }
 
 // NewHTTPHandler builds the HTTP mux serving /healthz and the stateless Streamable HTTP MCP endpoint.
 func NewHTTPHandler(cfg Config, tools *Tools) http.Handler {
+	return NewHTTPHandlerWith(cfg, tools, nil)
+}
+
+// NewHTTPHandlerWith also serves the prepare endpoint when prepare is set.
+func NewHTTPHandlerWith(cfg Config, tools *Tools, prepare http.Handler) http.Handler {
 	server := NewMCPServer(cfg, tools)
 	mcpHandler := mcpserver.NewStatelessHandler(server)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", mcpserver.HealthzHandler)
 	mux.Handle(cfg.MCPPath, mcpHandler)
+	if prepare != nil {
+		mux.Handle("POST "+PreparePath, prepare)
+	}
 	return mux
 }
 

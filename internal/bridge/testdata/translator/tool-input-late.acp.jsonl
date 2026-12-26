@@ -1,0 +1,6 @@
+{"sessionUpdate":"tool_call","toolCallId":"toolu_1","title":"Grep","kind":"search","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Grep"}}}
+{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","rawInput":{"pattern":"TODO"},"title":"grep TODO"}
+{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"in_progress"}
+{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","rawInput":{"pattern":"changed too late"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"failed","rawOutput":"no matches"}
+{"end":"end_turn"}

@@ -1,0 +1,474 @@
+# The name of the orchestrator's Deployment, Service and service account.
+# Other names follow from it.
+fullnameOverride: tars-orchestrator
+
+clusterDomain: cluster.local
+
+# Defaults for every TARS image. One tag here moves all of them, for
+# instance to a preview build: --set image.tag=pr-21
+image:
+  registry: ghcr.io/b0bby31/tars
+  tag: "" # the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# What the orchestrator cannot run without. Give a Secret of yours with the
+# keys TARS_API_TOKEN and DATABASE_URL, or the two values and the chart
+# makes the Secret.
+auth:
+  existingSecret: ""
+  apiToken: ""
+  # PostgreSQL, reached directly: LISTEN does not work through a
+  # transaction-mode pooler.
+  databaseUrl: ""
+
+orchestrator:
+  # Any replica serves any request; two is the least for a rolling update
+  # that no session notices.
+  replicas: 2
+  image:
+    repository: "" # <image.registry>/tars-orchestrator
+    tag: ""
+  logLevel: "" # DEBUG, INFO, WARN or ERROR
+  maxActiveSessions: 4
+  maxQueuedSessions: 16
+  # How long a session waits for a relay that lost its replica.
+  relayGraceSeconds: 60
+  # Allow workspaces over git:// and http://. For test clusters only.
+  insecureWorkspaces: false
+  # More TARS_ settings, as a map: TARS_EVENT_RETENTION_DAYS: "30"
+  env: {}
+  envFrom: []
+  resources: {}
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Told to stop, a replica reports not ready and serves on this long, until
+  # the cluster sends it no more requests; only then does it close anything.
+  shutdownDelaySeconds: 5
+  # Longer than a shutdown takes: the delay, then the relays are let go and
+  # requests under way finish.
+  terminationGracePeriodSeconds: 45
+  serviceAccount:
+    annotations: {}
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+  # The API. Responses are event streams: turn off response buffering and
+  # raise read timeouts in whatever serves this.
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts: []
+    #  - host: tars.example.com
+    #    paths: ["/"]
+    tls: []
+
+# The repositories sessions may work in (GET /v1/workspaces). A tokenSecret
+# names a Secret in the release namespace whose "token" key is the
+# repository token; the orchestrator may read exactly the Secrets named here.
+workspaces:
+  default: ""
+  items: []
+  #  - workspaceId: ws_main
+  #    name: my-org/my-repo
+  #    location: https://github.com/my-org/my-repo.git
+  #    defaultRef: main
+  #    tokenSecret: tars-repo-token
+
+# The artifact bucket: any S3-compatible store with SigV4 presigning and
+# x-amz-checksum-sha256. Without a bucket the artifacts capability is off.
+artifacts:
+  # A Secret of yours with TARS_ARTIFACT_S3_BUCKET, _ENDPOINT,
+  # _ACCESS_KEY_ID, _SECRET_ACCESS_KEY and optionally _REGION,
+  # _PUBLIC_ENDPOINT, _PATH_STYLE. Or the values below.
+  existingSecret: ""
+  s3:
+    bucket: ""
+    endpoint: ""
+    accessKeyId: ""
+    secretAccessKey: ""
+    region: ""
+    # The store as clients reach it, when that differs from the endpoint.
+    publicEndpoint: ""
+    pathStyle: ""
+  maxBytes: ""
+
+# Live views of sandboxes, through tars-stream-proxy and agent-sandbox's
+# sandbox router.
+views:
+  enabled: false
+  # The stream proxy as clients reach it: wss://views.example.com
+  streamUrl: ""
+  signingKey:
+    # A Secret of yours with the key TARS_VIEWER_SIGNING_KEY: an Ed25519
+    # private key, PEM. Or the PEM itself in privateKey.
+    existingSecret: ""
+    privateKey: ""
+  # The public half, PEM; during a rotation the old and the new key one
+  # after the other. Or a ConfigMap of yours with the key public.pem.
+  publicKeys: ""
+  existingPublicKeysConfigMap: ""
+  tokenTtlSeconds: ""
+  proxy:
+    replicas: 2
+    image:
+      repository: "" # <image.registry>/tars-stream-proxy
+      tag: ""
+    maxViewers: 200
+    sandboxRouterUrl: ws://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+    service:
+      port: 8082
+    ingress:
+      enabled: false
+      className: ""
+      annotations: {}
+      hosts: []
+      tls: []
+
+sandboxes:
+  # Where session sandboxes run. Never the release namespace.
+  namespace: agent-sandboxes
+  # Create it, enforcing the restricted Pod Security Standard.
+  createNamespace: true
+  serviceAccountName: tars-sandbox
+
+  # One Kata VM per sandbox, on nodes that hold no control-plane secret.
+  # Empty values leave the field out, for clusters without Kata.
+  runtimeClassName: kata
+  nodeSelector:
+    tars.io/node-pool: sandboxes
+  tolerations:
+    - key: tars.io/sandbox
+      operator: Exists
+      effect: NoSchedule
+
+  # The model credential, as the harness reads it from its environment (for
+  # Claude: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN). Only Brain
+  # containers get it. A Secret of yours in the sandbox namespace, or the
+  # variables here and the chart makes the Secret. Neither: no credential,
+  # as the scripted e2e harness wants it.
+  brainCredentials:
+    existingSecret: ""
+    env: {}
+
+  images:
+    brain:
+      repository: "" # <image.registry>/session-brain
+      tag: ""
+    agyBrain:
+      repository: "" # <image.registry>/agy-brain
+      tag: ""
+    hands:
+      repository: "" # <image.registry>/tars-hands
+      tag: ""
+    handsDesktop:
+      repository: "" # <image.registry>/hands-desktop
+      tag: ""
+
+  # Paths Hands refuses to write.
+  protectedPaths: ".github/workflows/**"
+  # Let Hands clone over git:// and http://. For test clusters only.
+  insecureRepositories: false
+
+  # agent-sandbox's own NetworkPolicy for the sandboxes of each pool
+  # (SandboxTemplate spec.networkPolicyManagement).
+  #   managed: the chart gives it the rules: out to cluster DNS, the
+  #     orchestrator's internal port (and the API's, for pools with
+  #     controlPlane) and, with internet, anything public over TLS; in from
+  #     the sandbox router on the view port when views are enabled.
+  #   unmanaged: agent-sandbox writes no policy. For clusters where the
+  #     Cilium policies below (networkPolicies.enabled) or policies of your
+  #     own govern the sandboxes, or nothing is meant to.
+  # The chart never leaves the choice to agent-sandbox: its default policy
+  # blocks private addresses, the orchestrator among them, and points the
+  # pods at public DNS, and no session starts.
+  networkPolicy:
+    mode: managed
+    internet: true
+    # More rules, as in a NetworkPolicy: an artifact store or a git server
+    # inside the cluster.
+    extraEgress: []
+    extraIngress: []
+
+  # What every pool starts from; a pool overrides any of it.
+  poolDefaults:
+    enabled: true
+    replicas: 1
+    # claude or agy.
+    harness: claude
+    hands:
+      enabled: true
+      readOnly: false
+      # The hands-desktop image: an Xvnc screen and a browser.
+      desktop: false
+      desktopGeometry: 1280x800
+      # Serve the terminal view (and the screen) on the view port.
+      views: true
+      env: {}
+      resources: {}
+    brain:
+      env: {}
+      resources: {}
+    # Label the pods to reach the API's /mcp, for agents that delegate.
+    controlPlane: false
+    # Keep the workspace and the harness's sessions on volume claims, so
+    # sessions of this pool can hibernate. Needs a StorageClass.
+    persistence:
+      enabled: false
+      storageClassName: ""
+      workspaceSize: 2Gi
+      stateSize: 256Mi
+    workspaceSize: 2Gi
+    podLabels: {}
+    podAnnotations: {}
+
+  # One SandboxTemplate and SandboxWarmPool each, named tars-session-<key>.
+  pools:
+    worker: {}
+    readonly:
+      hands:
+        readOnly: true
+        views: false
+    lead:
+      controlPlane: true
+      hands:
+        enabled: false
+    desktop:
+      enabled: false
+      hands:
+        desktop: true
+    resumable:
+      enabled: false
+      persistence:
+        enabled: true
+    agy:
+      enabled: false
+      harness: agy
+
+  # The agy harness: the login made with "tars-brain-runner auth", as a
+  # Secret in the sandbox namespace with the key oauth-seed.tar.gz, and
+  # what ACP cannot carry.
+  agy:
+    oauthSecret: agy-oauth-bundle
+    capabilities:
+      disableWebTools: true
+      disableSlashCommands: true
+    policy: |
+      You work on the repository in the current directory. Read and search it with your own tools.
+      Change files, run commands and use git only through the `hands` MCP tools.
+      Commit your work to the branch that is checked out and push it.
+
+  limitRange:
+    enabled: true
+    default:
+      cpu: "1"
+      memory: 2Gi
+    defaultRequest:
+      cpu: 100m
+      memory: 256Mi
+    max:
+      cpu: "4"
+      memory: 8Gi
+  resourceQuota:
+    enabled: true
+    hard:
+      pods: "12"
+      requests.cpu: "12"
+      requests.memory: 16Gi
+      limits.cpu: "24"
+      limits.memory: 32Gi
+
+# AgentProfile objects. A profile names a pool above and is left out while
+# that pool is disabled. From the pool the chart fills in brain.harness,
+# brain.image, hands.provider, hands.readOnly, sandbox.warmPool,
+# sandbox.hibernate and sandbox.liveViews; spec is merged over that.
+profiles:
+  default:
+    pool: worker
+    spec:
+      description: "Implements a change in the workspace and pushes a branch."
+      brain:
+        # Sent to the harness as _meta of ACP session/new. For Claude: only
+        # reading and searching of its own, no settings from the workspace.
+        sessionMeta:
+          systemPrompt:
+            append: |
+              You work on the repository in the current directory. Read and search it with your own tools.
+              Change files, run commands and use git only through the `hands` MCP tools.
+              Commit your work to the branch that is checked out and push it.
+          claudeCode:
+            options:
+              tools: ["Read", "Grep", "Glob"]
+              settingSources: []
+              strictMcpConfig: true
+      limits:
+        defaultRunTimeoutSeconds: 900
+        maxRunTimeoutSeconds: 3600
+        defaultIdleTtlSeconds: 300
+        maxIdleTtlSeconds: 900 # an idle session holds a sandbox
+        maxLifetimeSeconds: 14400
+  reviewer:
+    pool: readonly
+    spec:
+      description: "Read-only security review of the workspace, with a structured verdict."
+      brain:
+        sessionMeta:
+          systemPrompt:
+            append: |
+              You review the repository in the current directory and change nothing.
+              Report concrete findings with exact file paths, then hand in your verdict with the `submit_result` tool.
+          claudeCode:
+            options:
+              tools: ["Read", "Grep", "Glob"]
+              settingSources: []
+              strictMcpConfig: true
+      limits:
+        defaultIdleTtlSeconds: 120
+        maxIdleTtlSeconds: 600
+      outputSchema:
+        type: object
+        required: [risk_level, approved, findings]
+        properties:
+          risk_level:
+            type: string
+            enum: [low, medium, high, critical]
+          approved:
+            type: boolean
+          findings:
+            type: array
+            items:
+              type: object
+              required: [severity, file, summary]
+              properties:
+                severity:
+                  type: string
+                file:
+                  type: string
+                summary:
+                  type: string
+  lead:
+    pool: lead
+    spec:
+      description: "Splits a task, delegates the parts to child sessions and reports their results."
+      brain:
+        sessionMeta:
+          systemPrompt:
+            append: |
+              You do no work on repositories yourself. Split the task and delegate it with the `tars` MCP tools:
+              spawn_session for each part, wait_for_runs for the outcomes, then report what the children produced.
+              Close children you no longer need.
+          claudeCode:
+            options:
+              tools: []
+              settingSources: []
+              strictMcpConfig: true
+      orchestration:
+        allowSpawn: true
+        allowedChildProfiles: [default, reviewer]
+        maxChildren: 4
+      limits:
+        defaultRunTimeoutSeconds: 3600 # a run lasts as long as its children's
+        maxRunTimeoutSeconds: 7200
+        defaultIdleTtlSeconds: 300
+        maxIdleTtlSeconds: 900
+        maxLifetimeSeconds: 14400
+  browser:
+    pool: desktop
+    spec:
+      description: "Works in the workspace with a browser on a screen that can be watched."
+      brain:
+        sessionMeta:
+          systemPrompt:
+            append: |
+              You work on the repository in the current directory. Read and search it with your own tools.
+              Change files, run commands and use git only through the `hands` MCP tools.
+              Commands run on a desktop: start `chromium $CHROMIUM_FLAGS <url> &` to open a page on its screen.
+          claudeCode:
+            options:
+              tools: ["Read", "Grep", "Glob"]
+              settingSources: []
+              strictMcpConfig: true
+      limits:
+        defaultRunTimeoutSeconds: 900
+        maxRunTimeoutSeconds: 3600
+        defaultIdleTtlSeconds: 300
+        maxIdleTtlSeconds: 900
+        maxLifetimeSeconds: 14400
+  resumable:
+    pool: resumable
+    spec:
+      description: "Implements a change in the workspace; its sessions can hibernate while idle."
+      brain:
+        sessionMeta:
+          systemPrompt:
+            append: |
+              You work on the repository in the current directory. Read and search it with your own tools.
+              Change files, run commands and use git only through the `hands` MCP tools.
+              Commit your work to the branch that is checked out and push it.
+          claudeCode:
+            options:
+              tools: ["Read", "Grep", "Glob"]
+              settingSources: []
+              strictMcpConfig: true
+      limits:
+        defaultRunTimeoutSeconds: 900
+        maxRunTimeoutSeconds: 3600
+        defaultIdleTtlSeconds: 300
+        maxIdleTtlSeconds: 900
+        # A hibernated session holds volumes, not a sandbox, so it may live long.
+        maxLifetimeSeconds: 604800
+  agy:
+    pool: agy
+    spec:
+      description: "Implements a change in the workspace and pushes a branch, with the agy harness."
+      limits:
+        defaultRunTimeoutSeconds: 900
+        maxRunTimeoutSeconds: 3600
+        defaultIdleTtlSeconds: 300
+        maxIdleTtlSeconds: 900
+        maxLifetimeSeconds: 14400
+
+# CiliumNetworkPolicy objects: what the orchestrator, the stream proxy and
+# the sandboxes may reach. Needs Cilium; without them nothing in the chart
+# restricts the network.
+networkPolicies:
+  enabled: false
+  # Namespaces whose pods may call the API, such as an ingress
+  # controller's. Without any, only sandboxes that delegate reach it.
+  apiClientNamespaces: []
+  # Namespaces whose pods may reach the stream proxy.
+  streamClientNamespaces: [ingress-nginx]
+  # The PostgreSQL pods, by label, in the release namespace.
+  databasePodLabels:
+    cnpg.io/cluster: tars-pg
+  databasePort: 5432
+  # The artifact store, when artifacts are configured: the orchestrator
+  # asks it for the size of an upload, and Hands uploads to it directly.
+  # Without podLabels it is taken to be outside the cluster and reached on
+  # this port; with them, it is those pods, in namespace (empty: the
+  # release namespace).
+  artifactStore:
+    port: 443
+    namespace: ""
+    podLabels: {}
+  # More egress rules for the orchestrator, in Cilium's form: an external
+  # database, an artifact store the above does not describe.
+  orchestratorExtraEgress: []
+  # The same for session sandboxes.
+  sandboxExtraEgress: []
+  sandboxRouter:
+    namespace: agent-sandbox-system
+    podLabels:
+      app.kubernetes.io/name: sandbox-router
+    port: 8080

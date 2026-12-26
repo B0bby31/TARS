@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/b0bby31/tars/internal/ids"
+	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
@@ -33,7 +34,7 @@ func conflict(code, format string, args ...any) *Error {
 // Submit accepts a run, creating the session when the thread is new. A
 // request seen before returns what it created the first time.
 func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, req *Request) (*Submission, error) {
-	caps := e.cfg.Capabilities
+	caps := e.Capabilities()
 	in := &req.Input
 	switch {
 	case len(in.Resume) > 0 && !caps.Interrupts:
@@ -44,17 +45,45 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 		return nil, unsupported("lifecycle.onIdle \"hibernate\" (hibernation)")
 	}
 
-	queueFull := false
-	if limit := e.cfg.MaxQueuedSessions; limit > 0 {
-		if _, err := e.store.GetSession(ctx, in.ThreadID); errors.Is(err, store.ErrNotFound) {
+	// The queue's cap is checked under the admission lock, so that requests
+	// arriving together are counted one at a time. Only a request that
+	// would join the queue pays for the lock: it is sent back for it.
+	limit := e.cfg.MaxQueuedSessions
+	out, err := e.submit(ctx, principal, idempotencyKey, req, limit <= 0, false)
+	if errors.Is(err, errQueueUncounted) {
+		err = e.store.WithAdmission(ctx, func() error {
 			queued, err := e.store.CountSessions(ctx, api.SessionStatusQueued)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			queueFull = queued >= limit
-		}
+			out, err = e.submit(ctx, principal, idempotencyKey, req, true, queued >= limit)
+			return err
+		})
 	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
+// errQueueUncounted sends a submission that would join the admission queue
+// back to count it first.
+var errQueueUncounted = errors.New("engine: the admission queue has not been counted")
+
+// submit is Submit as one state change. counted says the admission queue
+// was counted, under the admission lock, and queueFull what came of it.
+func (e *Engine) submit(ctx context.Context, principal, idempotencyKey string, req *Request, counted, queueFull bool) (*Submission, error) {
+	in := &req.Input
+	// queue lets a session into the admission queue, or does not.
+	queue := func() error {
+		switch {
+		case !counted:
+			return errQueueUncounted
+		case queueFull:
+			return Errorf(http.StatusTooManyRequests, api.CodeConcurrencyLimit, "The admission queue is full.")
+		}
+		return nil
+	}
 	var out *Submission
 	err := e.update(ctx, in.ThreadID, func(t *txn) error {
 		out = &Submission{}
@@ -96,8 +125,8 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 
 		var known []string
 		if t.s == nil {
-			if queueFull {
-				return Errorf(http.StatusTooManyRequests, api.CodeConcurrencyLimit, "The admission queue is full.")
+			if err := queue(); err != nil {
+				return err
 			}
 			if err := t.createSession(principal, req); err != nil {
 				return err
@@ -105,6 +134,12 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 		} else {
 			if err := t.checkExisting(req); err != nil {
 				return err
+			}
+			if t.s.Status == api.SessionStatusHibernated {
+				// Waking joins the queue like a new session.
+				if err := queue(); err != nil {
+					return err
+				}
 			}
 			index, err := t.tx.MessageIndex()
 			if err != nil {
@@ -131,7 +166,7 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 		if len(fresh) == 0 && len(in.Resume) == 0 {
 			return invalid("messages carries nothing new for the agent to act on")
 		}
-		if err := t.checkResume(in.Resume); err != nil {
+		if err := t.resume(in.Resume, in.RunID, principal, len(fresh) > 0); err != nil {
 			return err
 		}
 
@@ -202,7 +237,12 @@ func (t *txn) createSession(principal string, req *Request) error {
 	if lerr != nil {
 		return lerr
 	}
-	snapshot, err := json.Marshal(profile)
+	if lifecycle.OnIdle == api.OnIdleHibernate && !ProfileHibernates(profile) {
+		e := invalid("profile %q does not hibernate; lifecycle.onIdle must be \"close\"", name)
+		e.Details = map[string]any{"profile": name}
+		return e
+	}
+	snapshot, err := t.e.snapshotOf(profile)
 	if err != nil {
 		return err
 	}
@@ -212,12 +252,20 @@ func (t *txn) createSession(principal string, req *Request) error {
 		CreatedBy: principal, CreatedAt: t.now, ExpiresAt: &expires, QueuedAt: &t.now,
 		ProfileSnapshot: snapshot, NextSeq: 1,
 	}
-	return t.e.placeWorkspace(t.s, req.Options.Workspace)
+	if req.Parent != "" {
+		if err := t.adopt(req.Parent, profile); err != nil {
+			return err
+		}
+	}
+	return t.e.placeWorkspace(t.s, profile, req.Options.Workspace)
 }
 
 // checkExisting applies the rules for a run on a session that exists.
 func (t *txn) checkExisting(req *Request) error {
 	s := t.s
+	if req.Parent != "" && s.ParentID != req.Parent {
+		return forbidden("Session %q is not a child of the caller.", s.ID)
+	}
 	switch {
 	case s.Status == api.SessionStatusClosed || s.Status == api.SessionStatusError:
 		return conflict(api.CodeSessionClosed, "Session %q is %s and accepts no further runs.", s.ID, s.Status)
@@ -252,18 +300,96 @@ func (t *txn) checkExisting(req *Request) error {
 	return nil
 }
 
-// checkResume validates resume entries against the pending interrupts.
-func (t *txn) checkResume(resume []agui.ResumeEntry) error {
+// resume validates the resume entries of a run against the session's
+// pending interrupts and, when they hold, records the answers. A session
+// awaiting an interrupt accepts nothing else.
+func (t *txn) resume(resume []agui.ResumeEntry, runID, principal string, addsMessages bool) error {
 	if t.s.Status != api.SessionStatusAwaitingInterrupt {
 		if len(resume) > 0 {
 			return invalid("resume was sent, but the session has no pending interrupt")
 		}
 		return nil
 	}
-	return invalid("the session is awaiting an interrupt; resume must cover every pending interrupt")
+	pending, err := t.pendingInterrupts()
+	if err != nil {
+		return err
+	}
+	byID := map[string]*store.Interrupt{}
+	for _, i := range pending {
+		byID[i.ID] = i
+	}
+	covered := map[string]bool{}
+	for n, r := range resume {
+		i := byID[r.InterruptID]
+		if i == nil {
+			// POST /v1/sessions documents no 404.
+			e := invalid("resume[%d].interruptId %q is not a pending interrupt of this session", n, r.InterruptID)
+			e.Details = map[string]any{"interruptId": r.InterruptID}
+			return e
+		}
+		covered[i.ID] = true
+		if r.Status != store.InterruptResolved {
+			continue
+		}
+		if i.ExpiresAt != nil && !t.now.Before(*i.ExpiresAt) {
+			e := Errorf(http.StatusGone, api.CodeInterruptExpired, "Interrupt %q expired; it can only be abandoned with status \"cancelled\".", i.ID)
+			e.Details = map[string]any{"interruptId": i.ID, "expiresAt": rfc3339(*i.ExpiresAt)}
+			return e
+		}
+		if err := checkPayload(i.Interrupt.ResponseSchema, r.Payload); err != nil {
+			e := invalid("resume[%d].payload does not match the interrupt's responseSchema: %v", n, err)
+			e.Details = map[string]any{"interruptId": i.ID}
+			return e
+		}
+	}
+	var missing []string
+	for _, i := range pending {
+		if !covered[i.ID] {
+			missing = append(missing, i.ID)
+		}
+	}
+	if len(missing) > 0 {
+		e := invalid("the session is awaiting an interrupt; resume must cover every pending interrupt")
+		e.Details = map[string]any{"uncoveredInterruptIds": missing}
+		return e
+	}
+	if addsMessages {
+		// The agent's turn is waiting for these answers and takes no prompt.
+		return invalid("a run that resumes an interrupt cannot add messages")
+	}
+	// Abandoning one question abandons the turn and with it the others,
+	// whatever was answered to them: the agent hears none of it, and the
+	// record says so.
+	abandoned := false
+	for _, r := range resume {
+		abandoned = abandoned || r.Status != store.InterruptResolved
+	}
+	for _, r := range resume {
+		status := r.Status
+		if abandoned {
+			status = store.InterruptCancelled
+		}
+		t.closeInterrupt(byID[r.InterruptID], status, runID, principal)
+	}
+	return nil
 }
 
-// placeWorkspace resolves the workspace of a new session.
-func (e *Engine) placeWorkspace(s *store.Session, w *api.SessionOptionsWorkspace) error {
-	return nil
+// checkPayload validates a resume payload against an interrupt's
+// responseSchema. An interrupt without a schema takes any payload.
+func checkPayload(schema map[string]any, payload json.RawMessage) error {
+	if len(schema) == 0 {
+		return nil
+	}
+	if len(payload) == 0 {
+		return errors.New("payload is required")
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return err
+	}
+	compiled, err := resulttool.Compile(raw)
+	if err != nil {
+		return nil // a schema that does not compile cannot be held against the client
+	}
+	return resulttool.Validate(compiled, payload)
 }

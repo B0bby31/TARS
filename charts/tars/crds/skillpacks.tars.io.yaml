@@ -1,0 +1,70 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: skillpacks.tars.io
+spec:
+  group: tars.io
+  names:
+    kind: SkillPack
+    listKind: SkillPackList
+    plural: skillpacks
+    singular: skillpack
+    shortNames:
+      - sp
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: OCI
+          type: string
+          jsonPath: .spec.source.oci.reference
+        - name: ConfigMap
+          type: string
+          jsonPath: .spec.source.configMapRef.name
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - source
+              properties:
+                description:
+                  type: string
+                source:
+                  type: object
+                  properties:
+                    oci:
+                      type: object
+                      required:
+                        - reference
+                      properties:
+                        reference:
+                          type: string
+                        pullPolicy:
+                          type: string
+                          enum:
+                            - Always
+                            - IfNotPresent
+                            - Never
+                    configMapRef:
+                      type: object
+                      required:
+                        - name
+                      properties:
+                        name:
+                          type: string

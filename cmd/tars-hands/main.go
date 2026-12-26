@@ -31,6 +31,18 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var prepare http.Handler
+	if cfg.Prepare {
+		// A session sandbox: the workspace starts empty and the Brain,
+		// another user of the same group, has to read what is written.
+		setUmask(0o002)
+		home, _ := os.UserHomeDir()
+		prepare = &hands.Preparer{
+			Config: cfg, Home: home, Setenv: os.Setenv, Insecure: os.Getenv("HANDS_INSECURE_REPOSITORIES") == "true",
+			TokenURL: os.Getenv("TARS_WORKSPACE_TOKEN_URL"), TokenFile: os.Getenv("TARS_WORKSPACE_TOKEN_FILE"),
+		}
+		cfg.RepoURL = "" // nothing is cloned before the session is known
+	}
 	if err := hands.BootstrapWorkspace(ctx, cfg, os.Getenv, nil); err != nil {
 		logger.Error("workspace bootstrap failed", "error", err)
 		os.Exit(1)
@@ -42,10 +54,42 @@ func main() {
 		os.Exit(1)
 	}
 
+	// With a view port, the sandbox can be watched: its terminal, and its
+	// screen where there is a desktop. The stream proxy is the only way in.
+	if port := os.Getenv("HANDS_VIEW_PORT"); port != "" {
+		views := &hands.Views{Terminal: hands.NewTerminal()}
+		tools.Terminal = views.Terminal
+		if os.Getenv("HANDS_DESKTOP") == "true" {
+			desktop := hands.Desktop{
+				Display: ":1", Geometry: envOr("HANDS_DESKTOP_GEOMETRY", "1280x800"), Port: 5900,
+				Session: envOr("HANDS_DESKTOP_SESSION", "openbox"), Logger: logger,
+			}
+			if _, _, err := desktop.Size(); err != nil {
+				logger.Error("invalid desktop configuration", "error", err)
+				os.Exit(1)
+			}
+			// What the agent starts with run_command shows on the screen.
+			os.Setenv("DISPLAY", desktop.Display)
+			desktop.Run(ctx)
+			views.VNC = desktop.Addr()
+		}
+		go func() {
+			if err := hands.ServeViews(ctx, net.JoinHostPort("0.0.0.0", port), views); err != nil {
+				logger.Error("serve views", "error", err)
+				stop()
+			}
+		}()
+	}
+
+	// With an artifact endpoint, files can be kept beyond the sandbox.
+	if url := os.Getenv("TARS_ARTIFACT_URL"); url != "" {
+		tools.Artifacts = &hands.Publisher{URL: url, TokenFile: os.Getenv("TARS_WORKSPACE_TOKEN_FILE")}
+	}
+
 	addr := net.JoinHostPort(cfg.MCPHost, strconv.Itoa(cfg.MCPPort))
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           hands.NewHTTPHandler(cfg, tools),
+		Handler:           hands.NewHTTPHandlerWith(cfg, tools, prepare),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -87,4 +131,11 @@ func parseSlogLevel(level string) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
 }

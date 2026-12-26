@@ -1,0 +1,9 @@
+{"sessionUpdate":"tool_call_update","toolCallId":"never-announced","status":"completed","rawOutput":{"ok":true}}
+{"sessionUpdate":"tool_call","toolCallId":"edit-1","title":"Edit","kind":"edit","status":"in_progress","name":"mcp__hands__edit","rawInput":{"path":"a.txt"}}
+{"sessionUpdate":"tool_call","toolCallId":"par-2","title":"Parallel","status":"pending"}
+{"sessionUpdate":"tool_call_update","toolCallId":"edit-1","status":"completed","content":[{"type":"diff","path":"a.txt","oldText":"a","newText":"b"},{"type":"content","content":{"type":"resource_link","uri":"file:///a.txt","name":"a.txt"}}]}
+{"sessionUpdate":"tool_call_update","toolCallId":"par-2","status":"failed"}
+{"sessionUpdate":"tool_call","toolCallId":"open-3","title":"Never finishes","status":"pending"}
+{"sessionUpdate":"tool_call_update","toolCallId":"open-3","status":"in_progress"}
+{"sessionUpdate":"tool_call_update","toolCallId":"","status":"completed"}
+{"end":"end_turn"}

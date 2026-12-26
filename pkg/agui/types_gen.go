@@ -25,10 +25,10 @@ type Event struct {
 	ParentMessageID     string                         `json:"parentMessageId,omitempty"`
 	Content             json.RawMessage                `json:"content,omitempty"`
 	Snapshot            json.RawMessage                `json:"snapshot,omitempty"`
-	Messages            []Message                      `json:"messages,omitempty"`
+	Messages            []Message                      `json:"messages,omitzero"`
 	ActivityType        string                         `json:"activityType,omitempty"`
 	Replace             *bool                          `json:"replace,omitempty"`
-	Patch               JsonPatch                      `json:"patch,omitempty"`
+	Patch               JsonPatch                      `json:"patch,omitzero"`
 	Event               json.RawMessage                `json:"event,omitempty"`
 	Source              string                         `json:"source,omitempty"`
 	Value               json.RawMessage                `json:"value,omitempty"`
@@ -49,6 +49,86 @@ type Event struct {
 	Description         string                         `json:"description,omitempty"`
 	ParentSubagentRunID string                         `json:"parentSubagentRunId,omitempty"`
 	ParentToolCallID    string                         `json:"parentToolCallId,omitempty"`
+}
+
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v Event) MarshalJSON() ([]byte, error) {
+	type plain Event
+	p := plain(v)
+	switch v.Type {
+	case "TEXT_MESSAGE_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role, Name: v.Name}
+	case "TEXT_MESSAGE_CONTENT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Delta: v.Delta}
+	case "TEXT_MESSAGE_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "TEXT_MESSAGE_CHUNK":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role, Name: v.Name, Delta: v.Delta}
+	case "TOOL_CALL_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, ToolCallID: v.ToolCallID, ToolCallName: v.ToolCallName, ParentMessageID: v.ParentMessageID}
+	case "TOOL_CALL_ARGS":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Delta: v.Delta, ToolCallID: v.ToolCallID}
+	case "TOOL_CALL_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, ToolCallID: v.ToolCallID}
+	case "TOOL_CALL_CHUNK":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Delta: v.Delta, ToolCallID: v.ToolCallID, ToolCallName: v.ToolCallName, ParentMessageID: v.ParentMessageID}
+	case "TOOL_CALL_RESULT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role, ToolCallID: v.ToolCallID, Content: v.Content}
+	case "STATE_SNAPSHOT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Snapshot: v.Snapshot}
+	case "STATE_DELTA":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Delta: v.Delta}
+	case "MESSAGES_SNAPSHOT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, Messages: v.Messages}
+		if p.Messages == nil {
+			p.Messages = []Message{}
+		}
+	case "ACTIVITY_SNAPSHOT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Content: v.Content, ActivityType: v.ActivityType, Replace: v.Replace}
+	case "ACTIVITY_DELTA":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, ActivityType: v.ActivityType, Patch: v.Patch}
+		if p.Patch == nil {
+			p.Patch = JsonPatch{}
+		}
+	case "RAW":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Event: v.Event, Source: v.Source}
+	case "CUSTOM":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Name: v.Name, Value: v.Value}
+	case "RUN_STARTED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, ThreadID: v.ThreadID, RunID: v.RunID, ProtocolVersion: v.ProtocolVersion, ParentRunID: v.ParentRunID, Input: v.Input}
+	case "RUN_FINISHED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, ThreadID: v.ThreadID, RunID: v.RunID, Result: v.Result, Outcome: v.Outcome, Usage: v.Usage}
+	case "RUN_ERROR":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, Usage: v.Usage, Message: v.Message, Code: v.Code}
+	case "STEP_STARTED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, StepName: v.StepName}
+	case "STEP_FINISHED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, StepName: v.StepName}
+	case "REASONING_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "REASONING_MESSAGE_START":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Role: v.Role}
+	case "REASONING_MESSAGE_CONTENT":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Delta: v.Delta}
+	case "REASONING_MESSAGE_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "REASONING_MESSAGE_CHUNK":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID, Delta: v.Delta}
+	case "REASONING_END":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, MessageID: v.MessageID}
+	case "REASONING_ENCRYPTED_VALUE":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Subtype: v.Subtype, EntityID: v.EntityID, EncryptedValue: v.EncryptedValue}
+	case "SUBAGENT_STARTED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Name: v.Name, ParentMessageID: v.ParentMessageID, Description: v.Description, ParentSubagentRunID: v.ParentSubagentRunID, ParentToolCallID: v.ParentToolCallID}
+	case "SUBAGENT_FINISHED":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Result: v.Result, Outcome: v.Outcome}
+	case "SUBAGENT_ERROR":
+		p = plain{Type: v.Type, Timestamp: v.Timestamp, RawEvent: v.RawEvent, Metadata: v.Metadata, SubagentRunID: v.SubagentRunID, Message: v.Message, Code: v.Code}
+	}
+	return json.Marshal(p)
 }
 
 // EventType is a string enumeration.
@@ -139,7 +219,7 @@ type TextMessageStartEvent struct {
 	Name          string          `json:"name,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v TextMessageStartEvent) MarshalJSON() ([]byte, error) {
 	type plain TextMessageStartEvent
 	p := plain(v)
@@ -158,7 +238,7 @@ type TextMessageContentEvent struct {
 	Delta         string          `json:"delta"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v TextMessageContentEvent) MarshalJSON() ([]byte, error) {
 	type plain TextMessageContentEvent
 	p := plain(v)
@@ -176,7 +256,7 @@ type TextMessageEndEvent struct {
 	MessageID     string          `json:"messageId"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v TextMessageEndEvent) MarshalJSON() ([]byte, error) {
 	type plain TextMessageEndEvent
 	p := plain(v)
@@ -197,7 +277,7 @@ type TextMessageChunkEvent struct {
 	Name          string          `json:"name,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v TextMessageChunkEvent) MarshalJSON() ([]byte, error) {
 	type plain TextMessageChunkEvent
 	p := plain(v)
@@ -217,7 +297,7 @@ type ToolCallStartEvent struct {
 	ParentMessageID string          `json:"parentMessageId,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ToolCallStartEvent) MarshalJSON() ([]byte, error) {
 	type plain ToolCallStartEvent
 	p := plain(v)
@@ -236,7 +316,7 @@ type ToolCallArgsEvent struct {
 	Delta         string          `json:"delta"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ToolCallArgsEvent) MarshalJSON() ([]byte, error) {
 	type plain ToolCallArgsEvent
 	p := plain(v)
@@ -254,7 +334,7 @@ type ToolCallEndEvent struct {
 	ToolCallID    string          `json:"toolCallId"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ToolCallEndEvent) MarshalJSON() ([]byte, error) {
 	type plain ToolCallEndEvent
 	p := plain(v)
@@ -275,7 +355,7 @@ type ToolCallChunkEvent struct {
 	Delta           string          `json:"delta,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ToolCallChunkEvent) MarshalJSON() ([]byte, error) {
 	type plain ToolCallChunkEvent
 	p := plain(v)
@@ -296,7 +376,7 @@ type ToolCallResultEvent struct {
 	Role          string          `json:"role,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ToolCallResultEvent) MarshalJSON() ([]byte, error) {
 	type plain ToolCallResultEvent
 	p := plain(v)
@@ -315,7 +395,7 @@ type StateSnapshotEvent struct {
 	Snapshot      json.RawMessage `json:"snapshot"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v StateSnapshotEvent) MarshalJSON() ([]byte, error) {
 	type plain StateSnapshotEvent
 	p := plain(v)
@@ -333,11 +413,14 @@ type StateDeltaEvent struct {
 	Delta         JsonPatch       `json:"delta"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v StateDeltaEvent) MarshalJSON() ([]byte, error) {
 	type plain StateDeltaEvent
 	p := plain(v)
 	p.Type = "STATE_DELTA"
+	if p.Delta == nil {
+		p.Delta = JsonPatch{}
+	}
 	return json.Marshal(p)
 }
 
@@ -350,7 +433,7 @@ type MessagesSnapshotEvent struct {
 	Messages  []Message       `json:"messages"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v MessagesSnapshotEvent) MarshalJSON() ([]byte, error) {
 	type plain MessagesSnapshotEvent
 	p := plain(v)
@@ -374,11 +457,14 @@ type ActivitySnapshotEvent struct {
 	Replace       *bool           `json:"replace,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ActivitySnapshotEvent) MarshalJSON() ([]byte, error) {
 	type plain ActivitySnapshotEvent
 	p := plain(v)
 	p.Type = "ACTIVITY_SNAPSHOT"
+	if p.Content == nil {
+		p.Content = map[string]any{}
+	}
 	return json.Marshal(p)
 }
 
@@ -394,11 +480,14 @@ type ActivityDeltaEvent struct {
 	Patch         JsonPatch       `json:"patch"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ActivityDeltaEvent) MarshalJSON() ([]byte, error) {
 	type plain ActivityDeltaEvent
 	p := plain(v)
 	p.Type = "ACTIVITY_DELTA"
+	if p.Patch == nil {
+		p.Patch = JsonPatch{}
+	}
 	return json.Marshal(p)
 }
 
@@ -413,7 +502,7 @@ type RawEvent struct {
 	Source        string          `json:"source,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RawEvent) MarshalJSON() ([]byte, error) {
 	type plain RawEvent
 	p := plain(v)
@@ -432,7 +521,7 @@ type CustomEvent struct {
 	Value         json.RawMessage `json:"value"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v CustomEvent) MarshalJSON() ([]byte, error) {
 	type plain CustomEvent
 	p := plain(v)
@@ -453,7 +542,7 @@ type RunStartedEvent struct {
 	Input           *RunAgentInput  `json:"input,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunStartedEvent) MarshalJSON() ([]byte, error) {
 	type plain RunStartedEvent
 	p := plain(v)
@@ -474,7 +563,7 @@ type RunFinishedEvent struct {
 	Usage     []TokenUsage        `json:"usage,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunFinishedEvent) MarshalJSON() ([]byte, error) {
 	type plain RunFinishedEvent
 	p := plain(v)
@@ -493,7 +582,7 @@ type RunErrorEvent struct {
 	Usage     []TokenUsage    `json:"usage,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunErrorEvent) MarshalJSON() ([]byte, error) {
 	type plain RunErrorEvent
 	p := plain(v)
@@ -511,7 +600,7 @@ type StepStartedEvent struct {
 	StepName      string          `json:"stepName"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v StepStartedEvent) MarshalJSON() ([]byte, error) {
 	type plain StepStartedEvent
 	p := plain(v)
@@ -529,7 +618,7 @@ type StepFinishedEvent struct {
 	StepName      string          `json:"stepName"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v StepFinishedEvent) MarshalJSON() ([]byte, error) {
 	type plain StepFinishedEvent
 	p := plain(v)
@@ -547,7 +636,7 @@ type ReasoningStartEvent struct {
 	MessageID     string          `json:"messageId"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningStartEvent) MarshalJSON() ([]byte, error) {
 	type plain ReasoningStartEvent
 	p := plain(v)
@@ -566,7 +655,7 @@ type ReasoningMessageStartEvent struct {
 	Role          string          `json:"role"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningMessageStartEvent) MarshalJSON() ([]byte, error) {
 	type plain ReasoningMessageStartEvent
 	p := plain(v)
@@ -586,7 +675,7 @@ type ReasoningMessageContentEvent struct {
 	Delta         string          `json:"delta"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningMessageContentEvent) MarshalJSON() ([]byte, error) {
 	type plain ReasoningMessageContentEvent
 	p := plain(v)
@@ -604,7 +693,7 @@ type ReasoningMessageEndEvent struct {
 	MessageID     string          `json:"messageId"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningMessageEndEvent) MarshalJSON() ([]byte, error) {
 	type plain ReasoningMessageEndEvent
 	p := plain(v)
@@ -623,7 +712,7 @@ type ReasoningMessageChunkEvent struct {
 	Delta         string          `json:"delta,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningMessageChunkEvent) MarshalJSON() ([]byte, error) {
 	type plain ReasoningMessageChunkEvent
 	p := plain(v)
@@ -641,7 +730,7 @@ type ReasoningEndEvent struct {
 	MessageID     string          `json:"messageId"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningEndEvent) MarshalJSON() ([]byte, error) {
 	type plain ReasoningEndEvent
 	p := plain(v)
@@ -661,7 +750,7 @@ type ReasoningEncryptedValueEvent struct {
 	EncryptedValue string                         `json:"encryptedValue"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningEncryptedValueEvent) MarshalJSON() ([]byte, error) {
 	type plain ReasoningEncryptedValueEvent
 	p := plain(v)
@@ -691,7 +780,7 @@ type SubagentStartedEvent struct {
 	ParentMessageID     string          `json:"parentMessageId,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SubagentStartedEvent) MarshalJSON() ([]byte, error) {
 	type plain SubagentStartedEvent
 	p := plain(v)
@@ -710,7 +799,7 @@ type SubagentFinishedEvent struct {
 	Outcome       *SubagentFinishedOutcome `json:"outcome,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SubagentFinishedEvent) MarshalJSON() ([]byte, error) {
 	type plain SubagentFinishedEvent
 	p := plain(v)
@@ -729,7 +818,7 @@ type SubagentErrorEvent struct {
 	Code          string          `json:"code,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SubagentErrorEvent) MarshalJSON() ([]byte, error) {
 	type plain SubagentErrorEvent
 	p := plain(v)
@@ -742,7 +831,28 @@ func (v SubagentErrorEvent) MarshalJSON() ([]byte, error) {
 type RunFinishedOutcome struct {
 	Type               string      `json:"type"`
 	PendingToolCallIds []string    `json:"pendingToolCallIds,omitempty"`
-	Interrupts         []Interrupt `json:"interrupts,omitempty"`
+	Interrupts         []Interrupt `json:"interrupts,omitzero"`
+}
+
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v RunFinishedOutcome) MarshalJSON() ([]byte, error) {
+	type plain RunFinishedOutcome
+	p := plain(v)
+	switch v.Type {
+	case "success":
+		p = plain{Type: v.Type, PendingToolCallIds: v.PendingToolCallIds}
+	case "interrupt":
+		p = plain{Type: v.Type, Interrupts: v.Interrupts}
+		if p.Interrupts == nil {
+			p.Interrupts = []Interrupt{}
+		}
+	case "cancelled":
+		p = plain{Type: v.Type}
+	}
+	return json.Marshal(p)
 }
 
 // RunFinishedSuccessOutcome is generated from the schema of the same name.
@@ -751,7 +861,7 @@ type RunFinishedSuccessOutcome struct {
 	PendingToolCallIds []string `json:"pendingToolCallIds,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunFinishedSuccessOutcome) MarshalJSON() ([]byte, error) {
 	type plain RunFinishedSuccessOutcome
 	p := plain(v)
@@ -765,7 +875,7 @@ type RunFinishedInterruptOutcome struct {
 	Interrupts []Interrupt `json:"interrupts"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunFinishedInterruptOutcome) MarshalJSON() ([]byte, error) {
 	type plain RunFinishedInterruptOutcome
 	p := plain(v)
@@ -781,7 +891,7 @@ type RunFinishedCancelledOutcome struct {
 	Type string `json:"type"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunFinishedCancelledOutcome) MarshalJSON() ([]byte, error) {
 	type plain RunFinishedCancelledOutcome
 	p := plain(v)
@@ -796,12 +906,26 @@ type SubagentFinishedOutcome struct {
 	InterruptIds []string `json:"interruptIds,omitempty"`
 }
 
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v SubagentFinishedOutcome) MarshalJSON() ([]byte, error) {
+	type plain SubagentFinishedOutcome
+	p := plain(v)
+	switch v.Type {
+	case "success":
+		p = plain{Type: v.Type}
+	}
+	return json.Marshal(p)
+}
+
 // SubagentFinishedSuccessOutcome is generated from the schema of the same name.
 type SubagentFinishedSuccessOutcome struct {
 	Type string `json:"type"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SubagentFinishedSuccessOutcome) MarshalJSON() ([]byte, error) {
 	type plain SubagentFinishedSuccessOutcome
 	p := plain(v)
@@ -815,7 +939,7 @@ type SubagentFinishedSuspendedOutcome struct {
 	InterruptIds []string `json:"interruptIds,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SubagentFinishedSuspendedOutcome) MarshalJSON() ([]byte, error) {
 	type plain SubagentFinishedSuspendedOutcome
 	p := plain(v)
@@ -871,6 +995,32 @@ type Message struct {
 	ActivityType   string          `json:"activityType,omitempty"`
 }
 
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v Message) MarshalJSON() ([]byte, error) {
+	type plain Message
+	p := plain(v)
+	switch v.Role {
+	case "developer":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	case "system":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	case "assistant":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content, ToolCalls: v.ToolCalls}
+	case "user":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Name: v.Name, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	case "tool":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content, ToolCallID: v.ToolCallID, Error: v.Error}
+	case "activity":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, Metadata: v.Metadata, Content: v.Content, ActivityType: v.ActivityType}
+	case "reasoning":
+		p = plain{SubagentRunID: v.SubagentRunID, ID: v.ID, Role: v.Role, EncryptedValue: v.EncryptedValue, Metadata: v.Metadata, Content: v.Content}
+	}
+	return json.Marshal(p)
+}
+
 // BaseMessage is generated from the schema of the same name.
 type BaseMessage struct {
 	SubagentRunID  string         `json:"subagentRunId,omitempty"`
@@ -892,7 +1042,7 @@ type DeveloperMessage struct {
 	Content        string         `json:"content"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v DeveloperMessage) MarshalJSON() ([]byte, error) {
 	type plain DeveloperMessage
 	p := plain(v)
@@ -911,7 +1061,7 @@ type SystemMessage struct {
 	Content        string         `json:"content"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v SystemMessage) MarshalJSON() ([]byte, error) {
 	type plain SystemMessage
 	p := plain(v)
@@ -931,7 +1081,7 @@ type AssistantMessage struct {
 	ToolCalls      []ToolCall     `json:"toolCalls,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v AssistantMessage) MarshalJSON() ([]byte, error) {
 	type plain AssistantMessage
 	p := plain(v)
@@ -950,7 +1100,7 @@ type UserMessage struct {
 	Content        json.RawMessage `json:"content"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v UserMessage) MarshalJSON() ([]byte, error) {
 	type plain UserMessage
 	p := plain(v)
@@ -970,7 +1120,7 @@ type ToolMessage struct {
 	Metadata       map[string]any  `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ToolMessage) MarshalJSON() ([]byte, error) {
 	type plain ToolMessage
 	p := plain(v)
@@ -988,11 +1138,14 @@ type ActivityMessage struct {
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ActivityMessage) MarshalJSON() ([]byte, error) {
 	type plain ActivityMessage
 	p := plain(v)
 	p.Role = "activity"
+	if p.Content == nil {
+		p.Content = map[string]any{}
+	}
 	return json.Marshal(p)
 }
 
@@ -1006,7 +1159,7 @@ type ReasoningMessage struct {
 	Metadata       map[string]any `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReasoningMessage) MarshalJSON() ([]byte, error) {
 	type plain ReasoningMessage
 	p := plain(v)
@@ -1023,7 +1176,7 @@ type ToolCall struct {
 	Metadata       map[string]any `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ToolCall) MarshalJSON() ([]byte, error) {
 	type plain ToolCall
 	p := plain(v)
@@ -1047,6 +1200,28 @@ type ContentPart struct {
 	Source   *PartSource     `json:"source,omitempty"`
 }
 
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v ContentPart) MarshalJSON() ([]byte, error) {
+	type plain ContentPart
+	p := plain(v)
+	switch v.Type {
+	case "text":
+		p = plain{Type: v.Type, ID: v.ID, Text: v.Text, Metadata: v.Metadata}
+	case "image":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	case "audio":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	case "video":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	case "document":
+		p = plain{Type: v.Type, ID: v.ID, Metadata: v.Metadata, Source: v.Source}
+	}
+	return json.Marshal(p)
+}
+
 // TextPart is generated from the schema of the same name.
 type TextPart struct {
 	Type     string          `json:"type"`
@@ -1055,7 +1230,7 @@ type TextPart struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v TextPart) MarshalJSON() ([]byte, error) {
 	type plain TextPart
 	p := plain(v)
@@ -1071,7 +1246,7 @@ type ImagePart struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ImagePart) MarshalJSON() ([]byte, error) {
 	type plain ImagePart
 	p := plain(v)
@@ -1087,7 +1262,7 @@ type AudioPart struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v AudioPart) MarshalJSON() ([]byte, error) {
 	type plain AudioPart
 	p := plain(v)
@@ -1103,7 +1278,7 @@ type VideoPart struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v VideoPart) MarshalJSON() ([]byte, error) {
 	type plain VideoPart
 	p := plain(v)
@@ -1119,7 +1294,7 @@ type DocumentPart struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v DocumentPart) MarshalJSON() ([]byte, error) {
 	type plain DocumentPart
 	p := plain(v)
@@ -1136,6 +1311,22 @@ type PartSource struct {
 	Provider string `json:"provider,omitempty"`
 }
 
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v PartSource) MarshalJSON() ([]byte, error) {
+	type plain PartSource
+	p := plain(v)
+	switch v.Type {
+	case "data":
+		p = plain{Type: v.Type, Value: v.Value, MimeType: v.MimeType}
+	case "url":
+		p = plain{Type: v.Type, Value: v.Value, MimeType: v.MimeType}
+	}
+	return json.Marshal(p)
+}
+
 // DataSource is generated from the schema of the same name.
 type DataSource struct {
 	Type     string `json:"type"`
@@ -1143,7 +1334,7 @@ type DataSource struct {
 	MimeType string `json:"mimeType"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v DataSource) MarshalJSON() ([]byte, error) {
 	type plain DataSource
 	p := plain(v)
@@ -1158,7 +1349,7 @@ type URLSource struct {
 	MimeType string `json:"mimeType,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v URLSource) MarshalJSON() ([]byte, error) {
 	type plain URLSource
 	p := plain(v)
@@ -1174,7 +1365,7 @@ type FileSource struct {
 	MimeType string `json:"mimeType,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v FileSource) MarshalJSON() ([]byte, error) {
 	type plain FileSource
 	p := plain(v)
@@ -1210,7 +1401,7 @@ type RunAgentInput struct {
 	Resume          []ResumeEntry   `json:"resume,omitempty"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RunAgentInput) MarshalJSON() ([]byte, error) {
 	type plain RunAgentInput
 	p := plain(v)
@@ -1349,6 +1540,30 @@ type JsonPatchOperation struct {
 	From  string          `json:"from,omitempty"`
 }
 
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
+func (v JsonPatchOperation) MarshalJSON() ([]byte, error) {
+	type plain JsonPatchOperation
+	p := plain(v)
+	switch v.Op {
+	case "add":
+		p = plain{Op: v.Op, Path: v.Path, Value: v.Value}
+	case "remove":
+		p = plain{Op: v.Op, Path: v.Path}
+	case "replace":
+		p = plain{Op: v.Op, Path: v.Path, Value: v.Value}
+	case "move":
+		p = plain{Op: v.Op, Path: v.Path, From: v.From}
+	case "copy":
+		p = plain{Op: v.Op, Path: v.Path, From: v.From}
+	case "test":
+		p = plain{Op: v.Op, Path: v.Path, Value: v.Value}
+	}
+	return json.Marshal(p)
+}
+
 // AddOperation is generated from the schema of the same name.
 type AddOperation struct {
 	Op    string          `json:"op"`
@@ -1356,7 +1571,7 @@ type AddOperation struct {
 	Value json.RawMessage `json:"value"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v AddOperation) MarshalJSON() ([]byte, error) {
 	type plain AddOperation
 	p := plain(v)
@@ -1370,7 +1585,7 @@ type RemoveOperation struct {
 	Path string `json:"path"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v RemoveOperation) MarshalJSON() ([]byte, error) {
 	type plain RemoveOperation
 	p := plain(v)
@@ -1385,7 +1600,7 @@ type ReplaceOperation struct {
 	Value json.RawMessage `json:"value"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v ReplaceOperation) MarshalJSON() ([]byte, error) {
 	type plain ReplaceOperation
 	p := plain(v)
@@ -1400,7 +1615,7 @@ type MoveOperation struct {
 	Path string `json:"path"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v MoveOperation) MarshalJSON() ([]byte, error) {
 	type plain MoveOperation
 	p := plain(v)
@@ -1415,7 +1630,7 @@ type CopyOperation struct {
 	Path string `json:"path"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v CopyOperation) MarshalJSON() ([]byte, error) {
 	type plain CopyOperation
 	p := plain(v)
@@ -1430,7 +1645,7 @@ type TestOperation struct {
 	Value json.RawMessage `json:"value"`
 }
 
-// MarshalJSON fills constant fields and encodes required lists as [].
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
 func (v TestOperation) MarshalJSON() ([]byte, error) {
 	type plain TestOperation
 	p := plain(v)

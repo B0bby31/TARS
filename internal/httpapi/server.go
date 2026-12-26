@@ -4,6 +4,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/store"
@@ -36,7 +38,20 @@ type Server struct {
 	Backend string
 	Version string
 	Stream  stream.Options
-	Logger  *slog.Logger
+	// Logs, when set, reads a session's sandbox logs; tail limits them to
+	// the last lines and follow keeps reading.
+	Logs func(ctx context.Context, sessionID string, tail *int64, follow bool) (io.ReadCloser, error)
+	// Mint signs a viewer token for an active view and says where to
+	// connect with it. It is set when live views are on.
+	Mint func(ctx context.Context, sess *store.Session, v *store.View) (api.LiveViewToken, error)
+	// Download signs a short-lived URL for an artifact's bytes. It is set
+	// when the artifacts capability is on.
+	Download func(a *store.Artifact) (url string, expiresAt time.Time, err error)
+	// Control, when set, is served at ControlPath beside the API: the
+	// control-plane MCP server.
+	Control     http.Handler
+	ControlPath string
+	Logger      *slog.Logger
 }
 
 func (s *Server) store() store.Store { return s.Engine.Store() }
@@ -68,20 +83,16 @@ func (s *Server) Handler() http.Handler {
 			return h(w, r)
 		}
 	}
-	unbuilt := func(http.ResponseWriter, *http.Request) error {
-		return engine.Errorf(http.StatusNotImplemented, api.CodeCapabilityUnsupported, "not supported by this backend")
-	}
-
 	route("GET /v1/capabilities", s.getCapabilities)
 	route("GET /v1/profiles", s.listProfiles)
-	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", unbuilt))
-	route("GET /v1/interrupts", gated(caps.Interrupts, "interrupts", unbuilt))
+	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", s.listWorkspaces))
+	route("GET /v1/interrupts", gated(caps.Interrupts, "interrupts", s.listInterrupts))
 	route("GET /v1/events", s.fleetEvents)
 
 	route("GET /v1/sessions", s.listSessions)
 	route("POST /v1/sessions", s.postSession)
 	route("GET /v1/sessions/{sessionId}", s.getSession)
-	route("GET /v1/sessions/{sessionId}/tree", gated(caps.SessionTrees, "sessionTrees", unbuilt))
+	route("GET /v1/sessions/{sessionId}/tree", gated(caps.SessionTrees, "sessionTrees", s.getTree))
 	route("GET /v1/sessions/{sessionId}/messages", s.getMessages)
 	route("GET /v1/sessions/{sessionId}/runs", s.listRuns)
 	route("GET /v1/sessions/{sessionId}/runs/{runId}", s.getRun)
@@ -90,11 +101,12 @@ func (s *Server) Handler() http.Handler {
 	route("GET /v1/sessions/{sessionId}/events", s.sessionEvents)
 	route("GET /v1/sessions/{sessionId}/logs", s.getLogs)
 
-	views := len(caps.LiveViews) > 0
-	route("GET /v1/sessions/{sessionId}/views", gated(views, "liveViews", unbuilt))
-	route("POST /v1/sessions/{sessionId}/views/{viewId}/token", gated(views, "liveViews", unbuilt))
-	route("GET /v1/sessions/{sessionId}/artifacts", gated(caps.Artifacts, "artifacts", unbuilt))
-	route("GET /v1/sessions/{sessionId}/artifacts/{artifactId}", gated(caps.Artifacts, "artifacts", unbuilt))
+	views := len(caps.LiveViews) > 0 && s.Mint != nil
+	route("GET /v1/sessions/{sessionId}/views", gated(views, "liveViews", s.listViews))
+	route("POST /v1/sessions/{sessionId}/views/{viewId}/token", gated(views, "liveViews", s.mintViewToken))
+	artifacts := caps.Artifacts && s.Download != nil
+	route("GET /v1/sessions/{sessionId}/artifacts", gated(artifacts, "artifacts", s.listArtifacts))
+	route("GET /v1/sessions/{sessionId}/artifacts/{artifactId}", gated(artifacts, "artifacts", s.getArtifact))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -103,6 +115,12 @@ func (s *Server) Handler() http.Handler {
 				s.writeError(w, r, errors.New("panic"))
 			}
 		}()
+		if s.Control != nil && r.URL.Path == s.ControlPath {
+			// The control plane authenticates its callers itself: they are
+			// sessions, not API clients.
+			s.Control.ServeHTTP(w, r)
+			return
+		}
 		if !strings.HasPrefix(r.URL.Path, "/v1/") {
 			s.writeError(w, r, engine.Errorf(http.StatusNotFound, api.CodeNotFound, "no such route"))
 			return
@@ -207,14 +225,47 @@ func cursorParam(r *http.Request) (seq int64, given bool, err error) {
 	return seq, true, nil
 }
 
-// accepts reports whether the request asks for a media type.
-func accepts(r *http.Request, mediaType string) bool {
+// accepts reports whether the request asks for a media type by name, and
+// wants it at least as much as otherwise, the type it gets when it names
+// none. A type weighted q=0 is refused, not asked for. otherwise may be
+// empty, when asking is enough.
+func accepts(r *http.Request, mediaType, otherwise string) bool {
+	want := quality(r, mediaType, false)
+	return want > 0 && (otherwise == "" || want >= quality(r, otherwise, true))
+}
+
+// quality is the weight the request's Accept header gives a media type, 0
+// when it does not accept it. Ranges such as */* count only with ranges; the
+// most specific entry that matches decides (RFC 9110 §12.5.1).
+func quality(r *http.Request, mediaType string, ranges bool) float64 {
+	major, _, _ := strings.Cut(mediaType, "/")
+	best, weight := 0, 0.0
 	for _, part := range strings.Split(r.Header.Get("Accept"), ",") {
-		if t, _, err := mime.ParseMediaType(strings.TrimSpace(part)); err == nil && t == mediaType {
-			return true
+		t, params, err := mime.ParseMediaType(strings.TrimSpace(part))
+		if err != nil {
+			continue
 		}
+		specificity := 0
+		switch {
+		case t == mediaType:
+			specificity = 3
+		case ranges && t == major+"/*":
+			specificity = 2
+		case ranges && t == "*/*":
+			specificity = 1
+		}
+		if specificity <= best {
+			continue
+		}
+		q := 1.0
+		if raw, ok := params["q"]; ok {
+			if q, err = strconv.ParseFloat(raw, 64); err != nil || q < 0 || q > 1 {
+				continue
+			}
+		}
+		best, weight = specificity, q
 	}
-	return false
+	return weight
 }
 
 // readBody reads a bounded request body.

@@ -267,6 +267,62 @@ func (st *Store) ListInterrupts(ctx context.Context, sessionID string, p store.P
 	return items, fleetSeq, next, nil
 }
 
+// ListViews implements store.Store.
+func (st *Store) ListViews(ctx context.Context, sessionID string) ([]*store.View, error) {
+	if err := st.exists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+	rows, err := st.pool.Query(ctx, `SELECT `+viewColumns+` FROM views WHERE session_id = $1 ORDER BY created_at, view_id`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.View, error) { return scanView(row) })
+}
+
+// GetArtifact implements store.Store.
+func (st *Store) GetArtifact(ctx context.Context, sessionID, artifactID string) (*store.Artifact, error) {
+	a, err := scanArtifact(st.pool.QueryRow(ctx, `SELECT `+artifactColumns+` FROM artifacts WHERE session_id = $1 AND artifact_id = $2`, sessionID, artifactID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	return a, err
+}
+
+// ListArtifacts implements store.Store.
+func (st *Store) ListArtifacts(ctx context.Context, sessionID string, p store.Page) ([]*store.Artifact, string, error) {
+	after, afterID, has, err := store.DecodeTimeCursor(p.Cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := st.exists(ctx, sessionID); err != nil {
+		return nil, "", err
+	}
+	where, args := "session_id = $1 AND status = 'ready'", []any{sessionID}
+	if has {
+		args = append(args, after, afterID)
+		where += " AND (created_at, artifact_id) < ($2, $3)"
+	}
+	limit := ""
+	if p.Limit > 0 {
+		limit = fmt.Sprintf(" LIMIT %d", p.Limit+1)
+	}
+	rows, err := st.pool.Query(ctx, `SELECT `+artifactColumns+` FROM artifacts WHERE `+where+` ORDER BY created_at DESC, artifact_id DESC`+limit, args...)
+	if err != nil {
+		return nil, "", err
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.Artifact, error) { return scanArtifact(row) })
+	if err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if p.Limit > 0 && len(items) > p.Limit {
+		items = items[:p.Limit]
+		last := items[len(items)-1]
+		next = store.EncodeTimeCursor(last.CreatedAt, last.ID)
+	}
+	return items, next, nil
+}
+
 // ReadFleetEvents implements store.Store.
 func (st *Store) ReadFleetEvents(ctx context.Context, afterSeq int64, limit int) ([]store.FleetEvent, error) {
 	rows, err := st.pool.Query(ctx, `SELECT seq, type, session_id, payload FROM fleet_events WHERE seq > $1 ORDER BY seq LIMIT $2`, afterSeq, nullableLimit(limit))

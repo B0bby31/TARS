@@ -26,9 +26,8 @@ func TestSeedHomePrefersContractPolicy(t *testing.T) {
 		files map[string]string
 		want  string
 	}{
-		"POLICY.md wins":           {map[string]string{"POLICY.md": "contract policy", "GEMINI.md": "legacy"}, "contract policy"},
-		"GEMINI.md fallback":       {map[string]string{"GEMINI.md": "legacy only"}, "legacy only"},
-		"POLICY.md alone suffices": {map[string]string{"POLICY.md": "contract only"}, "contract only"},
+		"POLICY.md is the policy":      {map[string]string{"POLICY.md": "contract policy"}, "contract policy"},
+		"a GEMINI.md beside it is not": {map[string]string{"POLICY.md": "contract policy", "GEMINI.md": "legacy"}, "contract policy"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -36,12 +35,11 @@ func TestSeedHomePrefersContractPolicy(t *testing.T) {
 			if err := os.MkdirAll(taskCfg, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			writeTestFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
 			for f, c := range tc.files {
 				writeTestFile(t, taskCfg, f, c)
 			}
 			home := filepath.Join(root, "home")
-			if err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg}); err != nil {
+			if err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg}); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(filepath.Join(home, ".gemini", "GEMINI.md"))

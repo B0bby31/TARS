@@ -145,42 +145,18 @@ func TestSeedHomeRendersCapabilities(t *testing.T) {
 	if err := os.MkdirAll(taskCfg, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, taskCfg, "mcp_config.json", `{"mcpServers":{"sandbox":{"serverUrl":"http://router/mcp"}}}`)
-	writeTestFile(t, taskCfg, "GEMINI.md", "# policy")
+	writeTestFile(t, taskCfg, "POLICY.md", "# policy")
 	writeTestFile(t, taskCfg, "capabilities.json", `{"disableWebTools": true, "allowedTools": ["mcp(sandbox/read_file)"]}`)
 	base := writeTestFile(t, root, "settings.json", `{"permissions": {"allow": ["mcp(sandbox/*)"]}}`)
 	home := filepath.Join(root, "home")
 
-	if err := seedHome(seedConfig{HomeDir: home, TaskCfgDir: taskCfg, SettingsFile: base}); err != nil {
+	if err := seedHome(seedConfig{HomeDir: home, ProfileCfgDir: taskCfg, SettingsFile: base}); err != nil {
 		t.Fatal(err)
 	}
 	assertJSONFileEqual(t, seededSettingsPath(home), `{"permissions": {
 	  "allow": ["mcp(sandbox/read_file)"],
 	  "deny": ["read_url(*)", "execute_url(*)", "download_url(*)"]
 	}}`)
-}
-
-func TestBuildAgyArgsWithOutputSchema(t *testing.T) {
-	got, err := buildAgyArgs("/usr/local/bin/agy", "/home/agy/settings.json", "/task-cfg/output_schema.json", func(k string) string {
-		return map[string]string{
-			"TASK_PROMPT":       "review",
-			"AGY_OUTPUT_FORMAT": "text", // ignored: the schema requires JSON
-			"AGY_MODEL":         "m",
-		}[k]
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{
-		"/usr/local/bin/agy", "-p", "review",
-		"--settings", "/home/agy/settings.json",
-		"--disable-slash-commands",
-		"--model", "m",
-		"--output-format", "json", "--json-schema", "/task-cfg/output_schema.json",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("args = %q\nwant   %q", got, want)
-	}
 }
 
 func toStrings(v any) []string {

@@ -1,0 +1,22 @@
+# The repositories sessions can work on (GET /v1/workspaces). A tokenSecret
+# names a Secret in agent-orchestrator whose "token" key is the repository
+# token; list it in the orchestrator's Role as well.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-workspaces
+  namespace: agent-orchestrator
+data:
+  workspaces.json: |
+    {
+      "default": "ws_main",
+      "workspaces": [
+        {
+          "workspaceId": "ws_main",
+          "name": "<your-user>/<your-repo>",
+          "location": "https://github.com/<your-user>/<your-repo>.git",
+          "defaultRef": "main",
+          "tokenSecret": "tars-repo-token"
+        }
+      ]
+    }

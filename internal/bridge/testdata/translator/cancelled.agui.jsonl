@@ -1,0 +1,19 @@
+{"type":"REASONING_START","messageId":"rsn-1"}
+{"type":"REASONING_MESSAGE_START","messageId":"rsn-1","role":"reasoning"}
+{"type":"REASONING_MESSAGE_CONTENT","messageId":"rsn-1","delta":"thinking"}
+{"type":"REASONING_MESSAGE_END","messageId":"rsn-1"}
+{"type":"REASONING_END","messageId":"rsn-1"}
+{"type":"TEXT_MESSAGE_START","messageId":"msg-2","role":"assistant"}
+{"type":"TEXT_MESSAGE_CONTENT","messageId":"msg-2","delta":"Starting"}
+{"type":"TEXT_MESSAGE_END","messageId":"msg-2"}
+{"type":"TEXT_MESSAGE_START","messageId":"msg-3","role":"assistant"}
+{"type":"TEXT_MESSAGE_CONTENT","messageId":"msg-3","delta":"still going"}
+{"type":"TEXT_MESSAGE_END","messageId":"msg-3"}
+{"type":"TOOL_CALL_START","toolCallId":"slow","toolCallName":"Slow"}
+{"type":"TOOL_CALL_ARGS","delta":"{}","toolCallId":"slow"}
+{"type":"TOOL_CALL_END","toolCallId":"slow"}
+{"end":"cancelled"}
+{"type":"TEXT_MESSAGE_START","messageId":"msg-4","role":"assistant"}
+{"type":"TEXT_MESSAGE_CONTENT","messageId":"msg-4","delta":"A new turn starts clean."}
+{"type":"TEXT_MESSAGE_END","messageId":"msg-4"}
+{"end":"end_turn"}

@@ -11,11 +11,21 @@ spec:
   values:
     controllers:
       orchestrator:
-        replicas: 1
+        # Any replica serves any request. A relay whose replica goes away
+        # attaches to another and the session carries on.
+        replicas: 2
+        strategy: RollingUpdate
+        rollingUpdate:
+          unavailable: 0
+          surge: 1
         serviceAccount:
           identifier: orchestrator
         pod:
           automountServiceAccountToken: true
+          # Longer than a shutdown takes: the delay below, then every
+          # worker stores what it has and lets its relay go, then requests
+          # under way finish.
+          terminationGracePeriodSeconds: 45
           labels:
             app.kubernetes.io/name: tars-orchestrator
           securityContext:
@@ -31,19 +41,42 @@ spec:
               repository: ghcr.io/b0bby31/tars/tars-orchestrator
               tag: latest
             env:
-              ORCHESTRATOR_NAMESPACE: agent-orchestrator
-              ORCHESTRATOR_URL: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080
-              SANDBOX_NAMESPACE: agent-sandboxes
-              SANDBOX_WARMPOOL: agy-cluster-dev-pool
-              SANDBOX_ROUTER_URL: http://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080 # match Service name in agent-sandbox-system (e.g. sandbox-router-svc or sandbox-router)
-              BRAIN_IMAGE: ghcr.io/b0bby31/tars/agy-brain:latest
-              OAUTH_SECRET_NAME: agy-oauth-bundle
-              MAX_CONCURRENT_TASKS: "4"
-              MAX_CONCURRENT_ORCHESTRATORS: "2"
-              LOG_RETENTION_DAYS: "30"
+              TARS_RUNTIME: kubernetes
+              TARS_NAMESPACE: agent-orchestrator
+              TARS_SANDBOX_NAMESPACE: agent-sandboxes
+              # Names this replica in the leader election.
+              POD_NAME:
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              # Relays attach and Hands fetches its repository token here.
+              # Never exposed outside the cluster.
+              TARS_INTERNAL_ADDR: ":8081"
+              TARS_WORKSPACES_FILE: /etc/tars/workspaces/workspaces.json
+              # Where agents that delegate reach /mcp: this release's Service.
+              TARS_CONTROL_URL: http://tars-orchestrator.agent-orchestrator.svc.cluster.local:8080/mcp
+              TARS_MAX_ACTIVE_SESSIONS: "4"
+              TARS_MAX_QUEUED_SESSIONS: "16"
+              # How long a session waits for a relay that lost its replica.
+              TARS_RELAY_GRACE_SECONDS: "60"
+              # Told to stop, a replica says it is not ready and serves on
+              # this long, until the cluster sends it no more requests. The
+              # image has no sleep for a preStop hook to run.
+              TARS_SHUTDOWN_DELAY_SECONDS: "5"
             envFrom:
               - secretRef:
                   name: tars-orchestrator-secrets # DATABASE_URL, TARS_API_TOKEN
+              # The artifact bucket: TARS_ARTIFACT_S3_BUCKET, _ENDPOINT,
+              # _ACCESS_KEY_ID, _SECRET_ACCESS_KEY and optionally _REGION,
+              # _PUBLIC_ENDPOINT, _PATH_STYLE. Without it artifacts are off.
+              - secretRef:
+                  name: tars-artifact-store
+                  optional: true
+              # Live views: TARS_VIEWER_SIGNING_KEY and TARS_STREAM_URL, with
+              # deploy/views. Without it no session has views.
+              - secretRef:
+                  name: tars-live-views
+                  optional: true
             probes:
               liveness:
                 enabled: true
@@ -51,7 +84,7 @@ spec:
                 spec:
                   httpGet:
                     path: /healthz
-                    port: 8080
+                    port: 8081
                   initialDelaySeconds: 5
                   periodSeconds: 15
               readiness:
@@ -60,7 +93,7 @@ spec:
                 spec:
                   httpGet:
                     path: /readyz
-                    port: 8080
+                    port: 8081
                   initialDelaySeconds: 3
                   periodSeconds: 10
             securityContext:
@@ -74,6 +107,15 @@ spec:
         ports:
           http:
             port: 8080
+          internal:
+            port: 8081
+    persistence:
+      workspaces:
+        type: configMap
+        name: tars-workspaces
+        globalMounts:
+          - path: /etc/tars/workspaces
+            readOnly: true
     serviceAccount:
       orchestrator:
         forceRename: tars-orchestrator
@@ -83,28 +125,24 @@ spec:
           enabled: true
           type: Role
           rules:
-            - apiGroups: ["batch"]
-              resources: ["jobs"]
-              verbs: ["create", "get", "list", "watch", "delete"]
-            # task-cfg ConfigMaps set blockOwnerDeletion on their owning Job; clusters
-            # with OwnerReferencesPermissionEnforcement require update on the owner's finalizers.
-            - apiGroups: ["batch"]
-              resources: ["jobs/finalizers"]
-              verbs: ["update"]
-            - apiGroups: [""]
-              resources: ["configmaps"]
-              verbs: ["create", "get", "delete"]
-            # get/list/watch are intentionally omitted so tars-orchestrator can
-            # never read agy-oauth-bundle or tars-orchestrator-secrets.
+            - apiGroups: ["tars.io"]
+              resources: ["agentprofiles"]
+              verbs: ["get", "list", "watch"]
+            # Repository tokens, by name: one entry per tokenSecret in the
+            # workspaces file. No other Secret can be read.
             - apiGroups: [""]
               resources: ["secrets"]
-              verbs: ["create", "delete"]
-            - apiGroups: [""]
-              resources: ["pods", "pods/log"]
-              verbs: ["get", "list", "watch"]
-            - apiGroups: ["tars.io"]
-              resources: ["agentprofiles", "skillpacks"]
-              verbs: ["get", "list", "watch"]
+              resourceNames: ["tars-repo-token"]
+              verbs: ["get"]
+            # The lease one replica holds to reap, prune and reconcile.
+            # Create cannot be limited to a name.
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              verbs: ["create"]
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              resourceNames: ["tars-orchestrator-leader"]
+              verbs: ["get", "update"]
       bindings:
         orchestrator:
           enabled: true
@@ -123,9 +161,18 @@ rules:
   - apiGroups: ["extensions.agents.x-k8s.io"]
     resources: ["sandboxclaims"]
     verbs: ["create", "get", "list", "watch", "delete"]
+  # Patched to suspend a hibernating session's sandbox and to run it again.
   - apiGroups: ["agents.x-k8s.io"]
     resources: ["sandboxes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxwarmpools", "sandboxtemplates"]
     verbs: ["get", "list", "watch"]
+  # A relay is identified by its pod: pod to sandbox to claim to session.
+  # Pods and their logs are read by name, never listed.
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

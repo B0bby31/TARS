@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -20,6 +21,9 @@ type Request struct {
 	Options api.SessionOptions
 	// Hash identifies the body, whatever its key order or spacing.
 	Hash string
+	// Parent is the session submitting this for one of its children. It is
+	// never taken from a request body.
+	Parent string
 }
 
 var threadIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -68,6 +72,12 @@ func ParseRequest(body []byte) (*Request, error) {
 	if raw, ok := members["messages"]; !ok || isNull(raw) {
 		return nil, invalid("messages is required")
 	}
+	// AG-UI 1.0 lets these be left out, and none of them be null.
+	for _, name := range []string{"state", "tools", "context", "resume"} {
+		if raw, ok := members[name]; ok && isNull(raw) {
+			return nil, invalid("%s must not be null", name)
+		}
+	}
 
 	// Activity messages are never part of the conversation.
 	kept := make([]agui.Message, 0, len(in.Messages))
@@ -84,16 +94,33 @@ func ParseRequest(body []byte) (*Request, error) {
 			return nil, invalid("messages[%d].toolCallId is required for a tool message", i)
 		}
 		seen[m.ID] = true
+		content := bytes.TrimSpace(m.Content)
+		given := len(content) > 0 && !isNull(content)
 		if m.Role == "activity" {
+			switch {
+			case m.ActivityType == "":
+				return nil, invalid("messages[%d].activityType is required for an activity message", i)
+			case !given || content[0] != '{':
+				return nil, invalid("messages[%d].content must be an object for an activity message", i)
+			}
 			continue
 		}
-		if len(m.Content) > 0 && !isNull(m.Content) {
-			first := bytes.TrimSpace(m.Content)[0]
-			if first != '"' && !(first == '[' && m.Role == "user") {
-				return nil, invalid("messages[%d].content has the wrong type", i)
+		switch {
+		case !given:
+			// Only an assistant may have said nothing.
+			if m.Role != "assistant" {
+				return nil, invalid("messages[%d].content is required", i)
 			}
-		} else if m.Role == "user" || m.Role == "system" || m.Role == "developer" || m.Role == "tool" {
-			return nil, invalid("messages[%d].content is required", i)
+		case content[0] == '"':
+		case content[0] == '[' && (m.Role == "user" || m.Role == "tool"):
+			// What a person sends and what a tool returns may come in parts.
+			parts, err := normalizeParts(content)
+			if err != nil {
+				return nil, invalid("messages[%d].content%s", i, err)
+			}
+			m.Content = parts
+		default:
+			return nil, invalid("messages[%d].content has the wrong type", i)
 		}
 		kept = append(kept, m)
 	}
@@ -142,6 +169,136 @@ func ParseRequest(body []byte) (*Request, error) {
 	sum := sha256.Sum256(sorted)
 	req.Hash = hex.EncodeToString(sum[:])
 	return req, nil
+}
+
+// partSources are the PartSource variants, with for each member whether it
+// is required.
+var partSources = map[string]map[string]bool{
+	"data": {"value": true, "mimeType": true},
+	"url":  {"value": true, "mimeType": false},
+	"file": {"value": true, "provider": false, "mimeType": false},
+}
+
+// normalizeParts checks an array content against the ContentPart variants
+// of AG-UI 1.0 and returns it with nothing but their members. A malformed
+// member of a known variant is an error, which continues the member's name.
+// A part of a type this version does not define, or with a source of one,
+// is left out like any other member that is not recognized: a newer client
+// is tolerated, not refused.
+func normalizeParts(content []byte) (json.RawMessage, error) {
+	var parts []json.RawMessage
+	if err := json.Unmarshal(content, &parts); err != nil {
+		return nil, errors.New(" has the wrong type")
+	}
+	kept := make([]json.RawMessage, 0, len(parts))
+	for n, raw := range parts {
+		var in map[string]json.RawMessage
+		if raw = bytes.TrimSpace(raw); len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &in) != nil {
+			return nil, fmt.Errorf("[%d] must be a content part object", n)
+		}
+		kind, ok, err := stringMember(in, "type")
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("[%d].type must be a string", n)
+		case !ok || kind == "":
+			return nil, fmt.Errorf("[%d].type is required", n)
+		}
+		media := kind == "image" || kind == "audio" || kind == "video" || kind == "document"
+		if kind != "text" && !media {
+			continue
+		}
+		// Written by hand, in one order, with what the variant defines.
+		members := []string{`"type":` + quote(kind)}
+		if id, ok, err := stringMember(in, "id"); err != nil {
+			return nil, fmt.Errorf("[%d].id must be a string", n)
+		} else if ok {
+			members = append(members, `"id":`+quote(id))
+		}
+		if media {
+			source, known, err := normalizeSource(in["source"])
+			if err != nil {
+				return nil, fmt.Errorf("[%d].source%w", n, err)
+			} else if !known {
+				continue
+			}
+			members = append(members, `"source":`+string(source))
+		} else {
+			text, ok, err := stringMember(in, "text")
+			switch {
+			case err != nil:
+				return nil, fmt.Errorf("[%d].text must be a string", n)
+			case !ok:
+				return nil, fmt.Errorf("[%d].text is required", n)
+			}
+			members = append(members, `"text":`+quote(text))
+		}
+		if meta, ok := in["metadata"]; ok {
+			if isNull(meta) {
+				return nil, fmt.Errorf("[%d].metadata must not be null", n)
+			}
+			members = append(members, `"metadata":`+string(meta))
+		}
+		kept = append(kept, json.RawMessage("{"+strings.Join(members, ",")+"}"))
+	}
+	return json.Marshal(kept)
+}
+
+// normalizeSource does for a media part's source what normalizeParts does
+// for the part. It reports whether the source is of a type known here.
+func normalizeSource(raw json.RawMessage) (json.RawMessage, bool, error) {
+	var in map[string]json.RawMessage
+	raw = bytes.TrimSpace(raw)
+	switch {
+	case len(raw) == 0:
+		return nil, false, errors.New(" is required")
+	case raw[0] != '{' || json.Unmarshal(raw, &in) != nil:
+		return nil, false, errors.New(" must be an object")
+	}
+	kind, ok, err := stringMember(in, "type")
+	switch {
+	case err != nil:
+		return nil, false, errors.New(".type must be a string")
+	case !ok || kind == "":
+		return nil, false, errors.New(".type is required")
+	}
+	variant, known := partSources[kind]
+	if !known {
+		return nil, false, nil
+	}
+	members := []string{`"type":` + quote(kind)}
+	for _, name := range []string{"value", "provider", "mimeType"} {
+		required, defined := variant[name]
+		if !defined {
+			continue
+		}
+		v, ok, err := stringMember(in, name)
+		switch {
+		case err != nil:
+			return nil, false, fmt.Errorf(".%s must be a string", name)
+		case !ok && required:
+			return nil, false, fmt.Errorf(".%s is required", name)
+		case ok:
+			members = append(members, quote(name)+":"+quote(v))
+		}
+	}
+	return json.RawMessage("{" + strings.Join(members, ",") + "}"), true, nil
+}
+
+// stringMember reads a member that must be a string when it is there.
+func stringMember(obj map[string]json.RawMessage, name string) (value string, ok bool, err error) {
+	raw, ok := obj[name]
+	if !ok {
+		return "", false, nil
+	}
+	if raw = bytes.TrimSpace(raw); len(raw) == 0 || raw[0] != '"' {
+		return "", false, errors.New("not a string")
+	}
+	return value, true, json.Unmarshal(raw, &value)
+}
+
+func quote(s string) string {
+	out, _ := json.Marshal(s)
+	return string(out)
 }
 
 func isNull(raw json.RawMessage) bool { return string(bytes.TrimSpace(raw)) == "null" }

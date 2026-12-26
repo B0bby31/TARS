@@ -22,6 +22,9 @@ type Config struct {
 	LogLevel              string
 	// ReadOnly (HANDS_READ_ONLY) removes write_file, edit_file and run_command:
 	// they are not registered on the MCP server and are rejected if called.
+	// Prepare makes Hands start with an empty workspace and wait for the
+	// runner's prepare request, as in a session sandbox.
+	Prepare  bool
 	ReadOnly bool
 	// ProtectedPaths (PROTECTED_PATHS, comma-separated globs) are paths that
 	// write_file and edit_file refuse to modify. AlwaysProtectedPaths are added
@@ -67,6 +70,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.ReadOnly, err = parseBool(getenv, "HANDS_READ_ONLY", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.Prepare, err = parseBool(getenv, "HANDS_PREPARE", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.ProtectedPaths, err = parseProtectedPaths(getenv("PROTECTED_PATHS")); err != nil {
