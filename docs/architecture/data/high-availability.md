@@ -12,6 +12,7 @@ The orchestrator runs two or more replicas with no sticky sessions. All state th
 | Relay WebSockets | Relay reconnects to any replica and replays. |
 | Worker state: what is open, the turn's usage and result, held questions, the ACP link's ids | Stored on the session row in every worker transaction, with the relay `seq` it reflects. The next worker starts from it. |
 | Run-timeout timers | The reaper enforces deadlines from the database. |
+| A start in progress: provisioning, waiting for the relay | The [start claim](../components/orchestrator.md#session-engine) on the session row. Another replica provisions again, and `Provision` adopts the `SandboxClaim` that exists. |
 
 ## Routing between replicas
 
@@ -46,6 +47,7 @@ One replica, chosen by a Kubernetes `Lease`, runs lifecycle reaping, reconciliat
 - On `SIGTERM` a replica reports not ready and serves on for `TARS_SHUTDOWN_DELAY_SECONDS`. Then it stops accepting relays, each worker stores its state and closes its relay with `1012` so it attaches elsewhere, the API finishes its requests and ends its streams, and the store is closed last. The replica then waits, up to 5 s, until its leader lease is released, so the others need not wait for it to run out. Clients reconnect.
 - The release keeps `unavailable: 0`, so a replica is always there to take the relays.
 - Migrations are additive within a release.
+- A session admitted by a replica that writes no start claim carries none and is not taken over: if that replica goes, it falls to the startup timeout.
 - The admission lock's key depends on the schema. Replicas from before that change use another key, so while both run the concurrency cap can be exceeded.
 - The relay envelope is versioned separately, since sandboxes started under one orchestrator release keep running under the next.
 
@@ -55,6 +57,7 @@ One replica, chosen by a Kubernetes `Lease`, runs lifecycle reaping, reconciliat
 | --- | --- | --- |
 | Replica serving the client | SSE drops; reconnect resumes. | Nothing. |
 | Replica holding the relay | A short pause. | Nothing. |
+| Replica starting a session | A short delay. | Nothing. |
 | PostgreSQL failover | Requests and streams stall. | Nothing committed. |
 | `brain` container or sandbox pod | `RUN_ERROR`. | The in-flight turn. |
 | `hands` container | Tool calls fail; it restarts. | Running commands. |

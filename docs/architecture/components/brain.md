@@ -24,7 +24,7 @@ From [ADR 0007](../decisions/0007-distroless-brain.md):
 **The relay** does not parse ACP beyond framing ([ADR 0004](../decisions/0004-outbound-relay.md)):
 
 1. Dial the orchestrator's attach endpoint, authenticating as its pod. In a warm sandbox, wait.
-2. On instruction, open the result tool's socket, then start the harness in ACP mode with the workspace as its working directory, in a process group of its own: what the harness started ends with it.
+2. On instruction, open the result tool's socket, then start the harness in ACP mode with the workspace as its working directory, in a process group of its own: what the harness started ends with it. The relay does not exit until the harness is reaped and its group killed, 3 s after its input is closed at the latest.
 3. Forward messages both ways, numbering harness output.
 4. Buffer unacknowledged output; when the buffer is full, stop reading the harness.
 5. On disconnect, keep the harness running, reconnect, replay from the last acknowledged number.

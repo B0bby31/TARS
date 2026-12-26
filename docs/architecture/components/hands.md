@@ -56,6 +56,8 @@ Enforced in Hands, whatever the Brain sends:
 2. Hands uploads straight to object storage. The URL is signed for that hash and that length, so the store rejects any other bytes.
 3. Hands confirms at `POST /internal/artifacts/{artifactId}/complete`. The orchestrator checks the object's size in the store, and its SHA-256 where the store reports one, marks the artifact ready and emits `artifact.created`. Confirming twice changes nothing.
 
+Either endpoint answers `503` with `Retry-After` when Hands' identity could not be checked just now: the tool call fails and can be made again. `401` is final.
+
 The tool's result carries the artifact id and its download path, which is how an artifact is referenced from the run's events. Bytes never pass through the orchestrator or the Brain.
 
 Hands is not trusted with what it announces: a name is a file name without path or control characters, a session keeps at most 200 artifacts of at most `TARS_ARTIFACT_MAX_BYTES` (1 GiB) each, and a session without a sandbox neither begins nor confirms one (`409 SESSION_CLOSED`). An upload not confirmed within an hour expires: it no longer counts towards the 200 and cannot be confirmed. On download only a short list of types (images other than SVG, PDF, plain text, MP4, WebM) is served inline; everything else is an attachment, and other `text/*` is served as `text/plain`, so HTML from a sandbox never renders from the store's origin.

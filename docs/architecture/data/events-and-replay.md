@@ -58,7 +58,7 @@ A connection with no cursor replays from the earliest retained run, then goes li
 
 ## Fleet feed
 
-`GET /v1/events` follows `fleet_events` the same way, except that with no cursor it starts at the head. Clients list first, read `fleetSeq` from that snapshot, and subscribe from it. Fleet events are written in the transaction of the change they describe. A stream whose cursor falls behind retention ends; the client reconnects, gets `410 CURSOR_EXPIRED` and lists again.
+`GET /v1/events` follows `fleet_events` the same way, except that with no cursor it starts at the head. Clients list first, read `fleetSeq` from that snapshot, and subscribe from it. Fleet events are written in the transaction of the change they describe. A stream whose cursor falls behind retention ends, also when nothing new is written; the client reconnects, gets `410 CURSOR_EXPIRED` and lists again.
 
 ## Stream hygiene
 
