@@ -3,12 +3,14 @@ package artifacts
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/b0bby31/tars/internal/attach"
 	"github.com/b0bby31/tars/internal/blob"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/store"
@@ -108,5 +110,22 @@ func TestCompleteHoldsTheUploadToItsHash(t *testing.T) {
 	b.object = blob.Object{Size: 7, SHA256: sha}
 	if w := post(h, "/internal/artifacts/art_1/complete", "{}"); w.Code != http.StatusOK || e.completed != 1 {
 		t.Fatalf("the announced upload: %d, completed %d", w.Code, e.completed)
+	}
+}
+
+// TestCallerThatCannotBeChecked: an outage of what checks the caller is
+// something to wait out, not a refusal.
+func TestCallerThatCannotBeChecked(t *testing.T) {
+	for err, want := range map[error]int{
+		fmt.Errorf("token review: %w", attach.ErrUnavailable): http.StatusServiceUnavailable,
+		errors.New("not a sandbox"):                           http.StatusUnauthorized,
+	} {
+		s := &Service{Engine: &fakeEngine{}, Blobs: &fakeBlobs{}, Caller: func(context.Context, *http.Request) (string, error) { return "", err }}
+		mux := http.NewServeMux()
+		s.Register(mux)
+		w := post(mux, BeginPath, `{}`)
+		if w.Code != want || (want == http.StatusServiceUnavailable) != (w.Header().Get("Retry-After") != "") {
+			t.Errorf("%v: answered %d with Retry-After %q, want %d", err, w.Code, w.Header().Get("Retry-After"), want)
+		}
 	}
 }
