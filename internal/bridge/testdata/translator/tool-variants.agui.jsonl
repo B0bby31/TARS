@@ -5,8 +5,8 @@
 {"type":"TOOL_CALL_START","toolCallId":"edit-1","toolCallName":"mcp__hands__edit"}
 {"type":"TOOL_CALL_ARGS","delta":"{\"path\":\"a.txt\"}","toolCallId":"edit-1"}
 {"type":"TOOL_CALL_END","toolCallId":"edit-1"}
-{"type":"TOOL_CALL_START","toolCallId":"par-2","toolCallName":"Parallel"}
 {"type":"TOOL_CALL_RESULT","messageId":"result-edit-1","toolCallId":"edit-1","content":"Edited a.txt\n[a.txt](file:///a.txt)"}
+{"type":"TOOL_CALL_START","toolCallId":"par-2","toolCallName":"Parallel"}
 {"type":"TOOL_CALL_ARGS","delta":"{}","toolCallId":"par-2"}
 {"type":"TOOL_CALL_END","toolCallId":"par-2"}
 {"type":"TOOL_CALL_RESULT","messageId":"result-par-2","toolCallId":"par-2","content":"The tool call failed."}

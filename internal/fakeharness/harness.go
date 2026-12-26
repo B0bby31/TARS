@@ -809,13 +809,14 @@ func rawOrNil(raw json.RawMessage) any {
 	return raw
 }
 
-func (h *harness) announce(s *session, id, title, name, kind string, input json.RawMessage) {
+// announce reports a tool call, unless that was done; it says whether it did.
+func (h *harness) announce(s *session, id, title, name, kind string, input json.RawMessage) bool {
 	s.mu.Lock()
 	done := s.announced[id]
 	s.announced[id] = true
 	s.mu.Unlock()
 	if done {
-		return
+		return false
 	}
 	if kind == "" {
 		kind = "other"
@@ -828,6 +829,7 @@ func (h *harness) announce(s *session, id, title, name, kind string, input json.
 		update["rawInput"] = v
 	}
 	h.update(s.ID, update)
+	return true
 }
 
 func (h *harness) finishTool(s *session, id, status, output string) {
@@ -839,8 +841,15 @@ func (h *harness) finishTool(s *session, id, status, output string) {
 }
 
 func (h *harness) reportTool(s *session, t ToolStep) {
-	h.announce(s, t.ID, t.Title, t.Name, t.Kind, t.Input)
-	h.update(s.ID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": t.ID, "status": "in_progress"})
+	running := map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": t.ID, "status": "in_progress"}
+	if !h.announce(s, t.ID, t.Title, t.Name, t.Kind, t.Input) {
+		// A call announced earlier gets its input now, as a harness does
+		// that announces a call before it knows what it is called with.
+		if v := rawOrNil(t.Input); v != nil {
+			running["rawInput"] = v
+		}
+	}
+	h.update(s.ID, running)
 	if t.Open {
 		return
 	}

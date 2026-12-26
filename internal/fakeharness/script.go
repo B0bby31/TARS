@@ -67,7 +67,8 @@ type Step struct {
 	Fail *RPCError `json:"fail,omitempty"`
 }
 
-// ToolStep describes a self-reported tool call.
+// ToolStep describes a self-reported tool call. A step for a call reported
+// before, left Open, goes on with it and sends Input as the call's input.
 type ToolStep struct {
 	ID     string          `json:"id"`
 	Title  string          `json:"title"`
