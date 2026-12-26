@@ -346,7 +346,7 @@ func TestCancelClosesWhatIsOpen(t *testing.T) {
 		fakeharness.Step{Say: "partial"},
 		fakeharness.Step{Hang: true},
 	), nil))
-	h.eventually("the message to be stored", func() bool { return len(h.messages("s")) == 0 && len(h.events("s")) >= 9 })
+	h.eventually("the message to be stored", func() bool { return len(h.messages("s")) == 0 && len(h.events("s")) >= 8 })
 	if _, _, err := h.e.Cancel(h.ctx, "s", "r1"); err != nil {
 		t.Fatal(err)
 	}
@@ -357,8 +357,9 @@ func TestCancelClosesWhatIsOpen(t *testing.T) {
 	h.waitRun("s", "r1", api.RunStatusCancelled)
 	equal(t, h.events("s"),
 		"RUN_STARTED", "REASONING_START", "REASONING_MESSAGE_START", "REASONING_MESSAGE_CONTENT", "REASONING_MESSAGE_END", "REASONING_END",
-		"TOOL_CALL_START", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT",
-		"TOOL_CALL_END", "TEXT_MESSAGE_END", "RUN_FINISHED")
+		"TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END",
+		// The call never got its input: it is told whole when the turn ends.
+		"TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "RUN_FINISHED")
 	h.waitStatus("s", api.SessionStatusIdle)
 	var roles []string
 	for _, m := range h.messages("s") {

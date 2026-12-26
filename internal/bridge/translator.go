@@ -13,8 +13,10 @@ import (
 
 // Translator turns the session updates of one ACP prompt turn into AG-UI
 // events. It keeps the events well ordered: text and reasoning are closed
-// before something of another kind begins, and a tool call's arguments are
-// sent once, when they are final.
+// before something of another kind begins, and a tool call is published
+// whole, its start with its arguments, once those are final. A run can end
+// while its turn goes on, and must not be left with a call whose arguments
+// only a later run could bring.
 type Translator struct {
 	// NewID makes message ids; nil means ids.New.
 	NewID func(prefix string) string
@@ -29,10 +31,12 @@ type Translator struct {
 }
 
 type toolCall struct {
+	// name is set while the call is announced and not yet published.
+	name    string
 	input   json.RawMessage
 	content json.RawMessage
 	output  json.RawMessage
-	// sealed is set once the arguments have been sent.
+	// sealed is set once the call has been published with its arguments.
 	sealed bool
 	done   bool
 }
@@ -211,15 +215,15 @@ func (t *Translator) tool(u acp.Update, out *[]agui.Event) {
 	call := t.tools[u.ToolCallID]
 	fresh := call == nil
 	if fresh {
-		// An update for a call never announced still starts it.
+		// An update for a call never announced still announces it. What is
+		// said from here on comes after the call.
 		t.closeText(out)
 		t.closeReasoning(out)
-		call = &toolCall{}
+		call = &toolCall{name: toolName(u)}
 		if t.tools == nil {
 			t.tools = map[string]*toolCall{}
 		}
 		t.tools[u.ToolCallID] = call
-		*out = append(*out, agui.Event{Type: agui.EventTypeToolCallStart, ToolCallID: u.ToolCallID, ToolCallName: toolName(u)})
 	}
 	if call.done {
 		return
@@ -236,9 +240,9 @@ func (t *Translator) tool(u acp.Update, out *[]agui.Event) {
 	if present(u.RawOutput) {
 		call.output = u.RawOutput
 	}
-	// AG-UI arguments can only be appended to, so they are sent once: when
-	// the harness fills the input in, when the call starts running with its
-	// input known, or when it is over.
+	// AG-UI arguments can only be appended to, so they are sent once, and the
+	// call is published with them: when the harness fills the input in, when
+	// the call starts running with its input known, or when it is over.
 	// An empty object is what a harness announces a call with before it knows
 	// the input: it is not an input to settle on while more may come.
 	if !call.sealed && (terminal(u.Status) || revised || (u.Status == acp.ToolInProgress && filled(call.input))) {
@@ -255,12 +259,21 @@ func (t *Translator) tool(u acp.Update, out *[]agui.Event) {
 	}
 }
 
+// seal publishes a tool call: its start, its arguments and their end at
+// once, so that no run is ever left with a call half told.
 func (t *Translator) seal(id string, call *toolCall, out *[]agui.Event) {
 	input := string(call.input)
 	if !present(call.input) {
 		input = "{}"
 	}
-	call.sealed, call.input = true, nil
+	// A call without a name was started by a translator that published the
+	// start with the announcement, and handed over since.
+	if call.name != "" {
+		t.closeText(out)
+		t.closeReasoning(out)
+		*out = append(*out, agui.Event{Type: agui.EventTypeToolCallStart, ToolCallID: id, ToolCallName: call.name})
+	}
+	call.sealed, call.input, call.name = true, nil, ""
 	*out = append(*out,
 		agui.Event{Type: agui.EventTypeToolCallArgs, ToolCallID: id, Delta: agui.Text(input)},
 		agui.Event{Type: agui.EventTypeToolCallEnd, ToolCallID: id})
@@ -323,17 +336,18 @@ func toolOutput(call *toolCall, status string) string {
 	return ""
 }
 
-// End finishes the turn and resets the translator. A turn that ended
-// normally closes what it left open; a cancelled one leaves that to whoever
-// ends the run, which closes everything in order.
+// End finishes the turn and resets the translator. Calls not yet published
+// are, with the input known of them: nothing more will come. A turn that
+// ended normally also closes what it left open; a cancelled one leaves that
+// to whoever ends the run, which closes everything in order.
 func (t *Translator) End(cancelled bool) []agui.Event {
 	var out []agui.Event
 	if !cancelled {
 		t.closeText(&out)
 		t.closeReasoning(&out)
-		for _, id := range t.unsealed() {
-			t.seal(id, t.tools[id], &out)
-		}
+	}
+	for _, id := range t.unsealed() {
+		t.seal(id, t.tools[id], &out)
 	}
 	*t = Translator{NewID: t.NewID}
 	return out
@@ -341,10 +355,11 @@ func (t *Translator) End(cancelled bool) []agui.Event {
 
 // Suspend closes what the turn has open without ending it, for a run that
 // may stop while its turn waits for an answer about the tool call asked.
-// That call's arguments are as final as they get, and are sent. Other calls
-// keep theirs: the harness may still be filling them in, and the run may
-// well go on. Tool calls are remembered, so their results still find them
-// when the turn goes on.
+// That call's arguments are as final as they get, and it is published. Other
+// calls are not: the harness may still be filling them in, and a run that
+// stops here would close them without their arguments. They are published
+// in whichever run their arguments arrive in. Tool calls are remembered, so
+// their results still find them when the turn goes on.
 func (t *Translator) Suspend(asked string) []agui.Event {
 	var out []agui.Event
 	t.closeText(&out)
@@ -367,6 +382,7 @@ type translatorState struct {
 }
 
 type toolState struct {
+	Name    string          `json:"name,omitempty"`
 	Input   json.RawMessage `json:"input,omitempty"`
 	Content json.RawMessage `json:"content,omitempty"`
 	Output  json.RawMessage `json:"output,omitempty"`
@@ -380,7 +396,7 @@ func (t *Translator) State() json.RawMessage {
 	if len(t.tools) > 0 {
 		st.Tools = make(map[string]toolState, len(t.tools))
 		for id, c := range t.tools {
-			st.Tools[id] = toolState{Input: c.input, Content: c.content, Output: c.output, Sealed: c.sealed, Done: c.done}
+			st.Tools[id] = toolState{Name: c.name, Input: c.input, Content: c.content, Output: c.output, Sealed: c.sealed, Done: c.done}
 		}
 	}
 	for key := range t.used {
@@ -404,7 +420,7 @@ func (t *Translator) Restore(raw json.RawMessage) error {
 		if t.tools == nil {
 			t.tools = map[string]*toolCall{}
 		}
-		t.tools[id] = &toolCall{input: c.Input, content: c.Content, output: c.Output, sealed: c.Sealed, done: c.Done}
+		t.tools[id] = &toolCall{name: c.Name, input: c.Input, content: c.Content, output: c.Output, sealed: c.Sealed, done: c.Done}
 	}
 	for _, key := range st.Used {
 		if t.used == nil {
@@ -415,8 +431,7 @@ func (t *Translator) Restore(raw json.RawMessage) error {
 	return nil
 }
 
-// unsealed lists the tool calls whose arguments were never sent, in a
-// stable order.
+// unsealed lists the tool calls not yet published, in a stable order.
 func (t *Translator) unsealed() []string {
 	var out []string
 	for id, call := range t.tools {

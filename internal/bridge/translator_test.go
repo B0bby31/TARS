@@ -172,24 +172,95 @@ func TestSuspendLeavesOtherToolCallsAlone(t *testing.T) {
 	// The first question: its own call comes with its input.
 	got := tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc1", acp.ToolPending, `{"cmd":"one"}`)).Events
 	got = append(got, tr.Suspend("tc1")...)
-	if want := `TOOL_CALL_ARGS:tc1={"cmd":"one"} TOOL_CALL_END:tc1`; types(got) != want {
+	if want := `TOOL_CALL_START:tc1 TOOL_CALL_ARGS:tc1={"cmd":"one"} TOOL_CALL_END:tc1`; types(got) != want {
 		t.Fatalf("the first question emitted %s, want %s", types(got), want)
 	}
 	// The second, a moment later.
 	got = tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc2", acp.ToolPending, `{"cmd":"two"}`)).Events
 	got = append(got, tr.Suspend("tc2")...)
-	if want := `TOOL_CALL_ARGS:tc2={"cmd":"two"} TOOL_CALL_END:tc2`; types(got) != want {
+	if want := `TOOL_CALL_START:tc2 TOOL_CALL_ARGS:tc2={"cmd":"two"} TOOL_CALL_END:tc2`; types(got) != want {
 		t.Fatalf("the second question emitted %s, want %s", types(got), want)
 	}
 	// A question about a call that came with no input settles it as empty,
 	// and one that names no call settles none.
 	tr.Update(toolUpdate(acp.UpdateToolCall, "tc3", acp.ToolPending, ""))
 	tr.Update(toolUpdate(acp.UpdateToolCall, "tc4", acp.ToolPending, ""))
-	if got := types(tr.Suspend("tc3")); got != `TOOL_CALL_ARGS:tc3={} TOOL_CALL_END:tc3` {
+	if got := types(tr.Suspend("tc3")); got != `TOOL_CALL_START:tc3 TOOL_CALL_ARGS:tc3={} TOOL_CALL_END:tc3` {
 		t.Fatalf("a question about a call without input emitted %s", got)
 	}
 	if got := tr.Suspend(""); len(got) != 0 {
 		t.Fatalf("a question about no call emitted %s", types(got))
+	}
+}
+
+// TestToolCallIsPublishedWhole: a run can stop at a question while another
+// call still waits for its input. Nothing of that call may be in the run,
+// which would have to close it without arguments; it is published whole
+// when its input comes, also by the translator of another replica, and
+// text said meanwhile is closed ahead of it.
+func TestToolCallIsPublishedWhole(t *testing.T) {
+	var tr Translator
+	var open Open
+	admit := func(events []agui.Event) []agui.Event {
+		t.Helper()
+		for i := range events {
+			if err := open.Admit(&events[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return events
+	}
+	got := tr.Update(toolUpdate(acp.UpdateToolCall, "a", acp.ToolPending, `{}`)).Events
+	got = append(got, tr.Update(toolUpdate(acp.UpdateToolCall, "b", acp.ToolPending, `{}`)).Events...)
+	if len(got) != 0 {
+		t.Fatalf("calls without their input were published: %s", types(got))
+	}
+	if got := types(admit(tr.Suspend("a"))); got != `TOOL_CALL_START:a TOOL_CALL_ARGS:a={} TOOL_CALL_END:a` {
+		t.Fatalf("the question emitted %s", got)
+	}
+	if !open.Empty() {
+		t.Fatalf("the run would stop with %+v open", open)
+	}
+
+	// The run ends here and another begins, perhaps on another replica.
+	open = Open{}
+	var next Translator
+	if err := next.Restore(tr.State()); err != nil {
+		t.Fatal(err)
+	}
+	admit(next.Update(acp.Update{SessionUpdate: acp.UpdateAgentMessage, Content: json.RawMessage(`{"type":"text","text":"now b"}`)}).Events)
+	got = admit(next.Update(toolUpdate(acp.UpdateToolCallMore, "b", acp.ToolInProgress, `{"cmd":"two"}`)).Events)
+	if want := `TEXT_MESSAGE_END TOOL_CALL_START:b TOOL_CALL_ARGS:b={"cmd":"two"} TOOL_CALL_END:b`; types(got) != want {
+		t.Fatalf("the input emitted %s, want %s", types(got), want)
+	}
+	if got[1].ToolCallName != "Run" {
+		t.Fatalf("the call is named %q", got[1].ToolCallName)
+	}
+	got = admit(next.Update(toolUpdate(acp.UpdateToolCallMore, "b", acp.ToolCompleted, `{"cmd":"late"}`)).Events)
+	got = append(got, admit(next.Update(toolUpdate(acp.UpdateToolCallMore, "a", acp.ToolCompleted, "")).Events)...)
+	if want := `TOOL_CALL_RESULT:b= TOOL_CALL_RESULT:a=`; types(got) != want {
+		t.Fatalf("the results emitted %s, want %s", types(got), want)
+	}
+
+	// A call nobody heard more of is published when its turn is over, however
+	// that went.
+	for _, cancelled := range []bool{false, true} {
+		var tr Translator
+		tr.Update(toolUpdate(acp.UpdateToolCall, "c", acp.ToolPending, `{"cmd":"three"}`))
+		if got := types(tr.End(cancelled)); got != `TOOL_CALL_START:c TOOL_CALL_ARGS:c={"cmd":"three"} TOOL_CALL_END:c` {
+			t.Fatalf("the turn's end (cancelled: %v) emitted %s", cancelled, got)
+		}
+	}
+
+	// A call another version started with its announcement is not started
+	// again.
+	var old Translator
+	if err := old.Restore(json.RawMessage(`{"tools":{"o":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	got = old.Update(toolUpdate(acp.UpdateToolCallMore, "o", acp.ToolInProgress, `{"x":1}`)).Events
+	if want := `TOOL_CALL_ARGS:o={"x":1} TOOL_CALL_END:o`; types(got) != want {
+		t.Fatalf("a call started before emitted %s, want %s", types(got), want)
 	}
 }
 
@@ -202,14 +273,14 @@ func TestEmptyInputIsNotFinal(t *testing.T) {
 		t.Fatalf("an empty input was settled on: %s", types(got))
 	}
 	got := tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc1", acp.ToolInProgress, `{"path":"a"}`)).Events
-	if want := `TOOL_CALL_ARGS:tc1={"path":"a"} TOOL_CALL_END:tc1`; types(got) != want {
+	if want := `TOOL_CALL_START:tc1 TOOL_CALL_ARGS:tc1={"path":"a"} TOOL_CALL_END:tc1`; types(got) != want {
 		t.Fatalf("the input emitted %s, want %s", types(got), want)
 	}
 	// A call that never gets one ends with the empty object.
 	tr.Update(toolUpdate(acp.UpdateToolCall, "tc2", acp.ToolPending, `{}`))
 	tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc2", acp.ToolInProgress, ""))
 	got = tr.Update(toolUpdate(acp.UpdateToolCallMore, "tc2", acp.ToolCompleted, "")).Events
-	if want := `TOOL_CALL_ARGS:tc2={} TOOL_CALL_END:tc2 TOOL_CALL_RESULT:tc2=`; types(got) != want {
+	if want := `TOOL_CALL_START:tc2 TOOL_CALL_ARGS:tc2={} TOOL_CALL_END:tc2 TOOL_CALL_RESULT:tc2=`; types(got) != want {
 		t.Fatalf("the call's end emitted %s, want %s", types(got), want)
 	}
 }
