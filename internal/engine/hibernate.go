@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/b0bby31/tars/internal/store"
@@ -150,13 +151,26 @@ func (e *Engine) hibernateIdle(sessionID string) {
 
 // provision asks the runtime for a session's compute. A session waking
 // from a suspension that never happened has that done first, so that what
-// comes up is a new agent and not what is left of the old one.
+// comes up is a new agent and not what is left of the old one. That it was
+// done is stored before the compute is asked for: a replica that takes the
+// start over then does not suspend what this one brought up.
 func (e *Engine) provision(ctx context.Context, s *store.Session) error {
 	if state, err := loadCarry(s); err == nil && state.Unsuspended != nil {
 		if sus, ok := e.runtime.(Suspender); ok {
 			if err := sus.Suspend(ctx, s.ID); err != nil {
 				return err
 			}
+		}
+		owned, err := e.ownStart(ctx, s.ID, func(t *txn, state carry) error {
+			state.Unsuspended = nil
+			t.touch()
+			return saveCarry(t.s, state)
+		})
+		if err != nil {
+			return err
+		}
+		if !owned {
+			return errors.New("the session is no longer this replica's to start")
 		}
 	}
 	return e.runtime.Provision(ctx, s)
