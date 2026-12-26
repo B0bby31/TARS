@@ -522,17 +522,30 @@ type FleetEvent struct {
 	MimeType              string  `json:"mimeType,omitempty"`
 }
 
-// MarshalJSON writes what the value's variant calls for: required lists and
-// maps as [] and {}, and its nullable fields as null when unset.
+// MarshalJSON writes what the value's variant calls for: the fields it
+// declares and no other variant's, required lists and maps as [] and {}, and
+// its nullable fields as null when unset. A value whose discriminator names no
+// variant is written as it is.
 func (v FleetEvent) MarshalJSON() ([]byte, error) {
 	type plain FleetEvent
 	p := plain(v)
 	var nulls []string
-	switch p.Type {
+	switch v.Type {
 	case "session.updated":
+		p = plain{Seq: v.Seq, Type: v.Type, SessionID: v.SessionID, Timestamp: v.Timestamp, Status: v.Status, ActiveRunID: v.ActiveRunID, PendingInterruptCount: v.PendingInterruptCount}
 		if p.ActiveRunID == nil {
 			nulls = append(nulls, "activeRunId")
 		}
+	case "run.updated":
+		p = plain{Seq: v.Seq, Type: v.Type, SessionID: v.SessionID, Timestamp: v.Timestamp, Status: v.Status, RunID: v.RunID}
+	case "interrupt.created":
+		p = plain{Seq: v.Seq, Type: v.Type, SessionID: v.SessionID, Timestamp: v.Timestamp, RunID: v.RunID, InterruptID: v.InterruptID, Reason: v.Reason}
+	case "interrupt.resolved":
+		p = plain{Seq: v.Seq, Type: v.Type, SessionID: v.SessionID, Timestamp: v.Timestamp, Status: v.Status, RunID: v.RunID, InterruptID: v.InterruptID}
+	case "view.updated":
+		p = plain{Seq: v.Seq, Type: v.Type, SessionID: v.SessionID, Timestamp: v.Timestamp, Status: v.Status, ViewID: v.ViewID, Kind: v.Kind}
+	case "artifact.created":
+		p = plain{Seq: v.Seq, Type: v.Type, SessionID: v.SessionID, Timestamp: v.Timestamp, RunID: v.RunID, ArtifactID: v.ArtifactID, Name: v.Name, MimeType: v.MimeType}
 	}
 	b, err := json.Marshal(p)
 	if err != nil {
