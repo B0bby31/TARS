@@ -3,6 +3,7 @@ package attach_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -42,9 +43,18 @@ type backend struct {
 	claimed chan struct{}
 	// waited receives how each wait in Session ended.
 	waited chan error
+	// auth, when set, may refuse a credential.
+	auth func() error
 }
 
-func (b *backend) Authenticate(*http.Request) (attach.Identity, error) { return "pod-1", nil }
+func (b *backend) Authenticate(*http.Request) (attach.Identity, error) {
+	if b.auth != nil {
+		if err := b.auth(); err != nil {
+			return "", err
+		}
+	}
+	return "pod-1", nil
+}
 
 func (b *backend) Session(ctx context.Context, _ attach.Identity) (string, error) {
 	if b.claimed == nil {
@@ -257,5 +267,109 @@ func TestWarmRelayThatLeaves(t *testing.T) {
 				t.Fatal("the server went on waiting for a relay that had left")
 			}
 		})
+	}
+}
+
+// TestCredentialThatCannotBeChecked: a relay comes back while the backend
+// cannot check who it is. That is no refusal, which would end the relay and
+// its harness with it: the relay is told to come back, and does.
+func TestCredentialThatCannotBeChecked(t *testing.T) {
+	var outage atomic.Bool
+	b := &backend{claimed: make(chan struct{}), waited: make(chan error, 1)}
+	var checks atomic.Int64
+	taken := make(chan struct{}, 1)
+	b.auth = func() error {
+		checks.Add(1)
+		if outage.Load() {
+			return fmt.Errorf("%w: the token's pod: the API server is restarting", attach.ErrUnavailable)
+		}
+		taken <- struct{}{}
+		return nil
+	}
+	srv := &attach.Server{Backend: b}
+	// The relay's first connection is to a replica that sends it away; the
+	// later ones reach the server.
+	first := make(chan *websocket.Conn, 1)
+	var connections atomic.Int64
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if connections.Add(1) > 1 {
+			srv.ServeHTTP(w, r)
+			return
+		}
+		if ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil); err == nil {
+			first <- ws
+		}
+	}))
+	defer front.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var left error
+	done := make(chan struct{})
+	r := &relay.Runner{
+		URL: "ws" + strings.TrimPrefix(front.URL, "http"), Token: func() (string, error) { return "t", nil },
+		Harness: []string{"cat"}, Dir: t.TempDir(), Reconnect: 30 * time.Second,
+	}
+	go func() {
+		left = r.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	var ws *websocket.Conn
+	select {
+	case ws = <-first:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relay did not connect")
+	}
+	defer ws.Close()
+	readFrame(t, ws)
+	zero := int64(0)
+	if err := ws.WriteJSON(relay.Frame{LastAckedSeq: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	// The outage begins, and the relay's connection is lost in it.
+	outage.Store(true)
+	_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(relay.CloseRetry, "restarting"), time.Now().Add(time.Second))
+	deadline := time.Now().Add(10 * time.Second)
+	for checks.Load() < 2 {
+		select {
+		case <-done:
+			t.Fatalf("the relay gave up when its credential could not be checked: %v", left)
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the relay did not come back")
+		}
+	}
+	// What it was told: to come back, not that it is refused.
+	req := httptest.NewRequest(http.MethodGet, "/internal/acp/attach", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("answered %d (Retry-After %q), want 503 and when to come back", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	// An identity that was checked and found wanting is still refused.
+	other := &attach.Server{Backend: &backend{auth: func() error { return errors.New("the token was not accepted") }}}
+	rec = httptest.NewRecorder()
+	other.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("a refused credential answered %d", rec.Code)
+	}
+
+	// The outage ends: the same relay is taken in.
+	outage.Store(false)
+	select {
+	case <-taken:
+	case <-done:
+		t.Fatalf("the relay gave up: %v", left)
+	case <-time.After(15 * time.Second):
+		t.Fatal("the relay did not come back after the outage")
+	}
+	select {
+	case <-done:
+		t.Fatalf("the relay left: %v", left)
+	case <-time.After(200 * time.Millisecond):
 	}
 }

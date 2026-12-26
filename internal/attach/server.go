@@ -26,7 +26,8 @@ import (
 // harness is to be told.
 type Backend interface {
 	// Authenticate says who the relay is, from its credential. The relay
-	// does not get to say which session it is.
+	// does not get to say which session it is. An error that wraps
+	// ErrUnavailable says the credential could not be checked just now.
 	Authenticate(r *http.Request) (Identity, error)
 	// Session returns the session the relay's sandbox belongs to. A relay
 	// in a warm sandbox belongs to none yet: Session waits until it does,
@@ -35,6 +36,15 @@ type Backend interface {
 	// Setup describes the session's workspace and harness session.
 	Setup(ctx context.Context, sessionID string) (Setup, error)
 }
+
+// ErrUnavailable is wrapped by a Backend that could not check a credential:
+// what it asks was out of reach. It says nothing about the credential, and
+// the relay is to come back, where any other error turns it away for good.
+var ErrUnavailable = errors.New("the credential could not be checked")
+
+// RetryAfter is what a relay turned away with ErrUnavailable is told to wait,
+// in seconds.
+const RetryAfter = "2"
 
 // Servers returns MCP servers a session gets besides those of its runtime.
 type Servers func(ctx context.Context, sessionID string) ([]acp.MCPServer, error)
@@ -81,6 +91,13 @@ func (s *Server) log() *slog.Logger {
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	who, err := s.Backend.Authenticate(r)
+	if errors.Is(err, ErrUnavailable) {
+		// Not a refusal: 401 would end a relay whose harness is running.
+		s.log().Warn("relay attach put off", "error", err)
+		w.Header().Set("Retry-After", RetryAfter)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		s.log().Warn("relay attach refused", "error", err)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
