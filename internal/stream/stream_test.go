@@ -171,6 +171,29 @@ func TestServeFleetEndsWhenItFallsBehindRetention(t *testing.T) {
 	}
 }
 
+// TestServeFleetEndsWhenAllItHasNotReadIsPruned: retention took everything
+// after the cursor and nothing is written since. The stream ends all the
+// same, rather than wait for an event that would show the hole.
+func TestServeFleetEndsWhenAllItHasNotReadIsPruned(t *testing.T) {
+	st := &fleetStore{}
+	for seq := int64(1); seq <= 7; seq++ {
+		st.events = append(st.events, store.FleetEvent{Seq: seq, Type: "session.updated", Payload: json.RawMessage(`{}`)})
+	}
+	st.onRead = func(n int) {
+		if n == 1 { // after 3 and 4 went out
+			st.mu.Lock()
+			st.pruned = 7
+			st.mu.Unlock()
+		}
+	}
+	body := served(t, func(ctx context.Context, rec *httptest.ResponseRecorder) {
+		ServeFleet(ctx, rec, st, 2, Options{Batch: 2, Keepalive: time.Hour, Poll: 10 * time.Millisecond})
+	})
+	if !strings.Contains(body, "id: 4\n") || strings.Contains(body, "id: 5\n") {
+		t.Fatalf("the stream sent %q; want it to end after 4", body)
+	}
+}
+
 // runStore has a finished run whose events may be gone.
 type runStore struct {
 	store.Store
