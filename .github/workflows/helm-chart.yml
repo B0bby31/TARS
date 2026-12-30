@@ -21,6 +21,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
+  LOCAL_REGISTRY: registry.de.plutode.com
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -118,8 +119,40 @@ jobs:
           {
             echo "### Published Helm chart"
             echo
-            echo "- Reference: \`${target}/tars:${CHART_VERSION}\`"
+            echo "- GHCR: \`${target}/tars:${CHART_VERSION}\`"
             if [[ -n "${digest}" ]]; then
-              echo "- Digest: \`${digest}\`"
+              echo "  - Digest: \`${digest}\`"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Log in to local Zot registry
+        if: github.event_name != 'pull_request'
+        env:
+          ZOT_USERNAME: ${{ secrets.ZOT_USERNAME }}
+          ZOT_PASSWORD: ${{ secrets.ZOT_PASSWORD }}
+        run: |
+          if [[ -z "${ZOT_USERNAME}" || -z "${ZOT_PASSWORD}" ]]; then
+            echo "::error::ZOT_USERNAME and ZOT_PASSWORD secrets must be set to mirror to ${LOCAL_REGISTRY}"
+            exit 1
+          fi
+          printf '%s' "${ZOT_PASSWORD}" | helm registry login "${LOCAL_REGISTRY}" \
+            --username "${ZOT_USERNAME}" \
+            --password-stdin
+
+      - name: Mirror chart to local Zot registry
+        if: github.event_name != 'pull_request'
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          CHART_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          target="oci://${LOCAL_REGISTRY}/charts"
+          output="$(helm push "${ARCHIVE}" "${target}" 2>&1)"
+          printf '%s\n' "${output}"
+
+          digest="$(printf '%s\n' "${output}" | awk '/^Digest:/ { print $2; exit }')"
+          {
+            echo "- Zot: \`${target}/tars:${CHART_VERSION}\`"
+            if [[ -n "${digest}" ]]; then
+              echo "  - Digest: \`${digest}\`"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
