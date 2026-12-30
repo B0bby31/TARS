@@ -32,10 +32,16 @@ permissions:
 jobs:
   chart:
     name: Lint, Package & Push
-    runs-on: ubuntu-latest
+    if: github.repository == 'B0bby31/TARS' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'B0bby31/TARS')
+    runs-on: galaxy-tars
     permissions:
       contents: read
       packages: write
+    env:
+      HELM_CONFIG_HOME: ${{ runner.temp }}/helm-config
+      HELM_CACHE_HOME: ${{ runner.temp }}/helm-cache
+      HELM_DATA_HOME: ${{ runner.temp }}/helm-data
+      HELM_REGISTRY_CONFIG: ${{ runner.temp }}/helm-registry.json
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -54,8 +60,9 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          rm -rf /tmp/helm-dist
-          mkdir -p /tmp/helm-dist
+          dist_dir="${RUNNER_TEMP}/helm-dist"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
 
           if [[ "${REF_TYPE}" == "tag" ]]; then
             version="${REF_NAME#v}"
@@ -66,15 +73,15 @@ jobs:
             helm package charts/tars \
               --version "${version}" \
               --app-version "${version}" \
-              --destination /tmp/helm-dist
+              --destination "${dist_dir}"
           else
-            helm package charts/tars --destination /tmp/helm-dist
+            helm package charts/tars --destination "${dist_dir}"
           fi
 
           shopt -s nullglob
-          archives=(/tmp/helm-dist/*.tgz)
+          archives=("${dist_dir}"/*.tgz)
           if [[ "${#archives[@]}" -ne 1 ]]; then
-            echo "::error::expected exactly one chart archive in /tmp/helm-dist, found ${#archives[@]}"
+            echo "::error::expected exactly one chart archive in ${dist_dir}, found ${#archives[@]}"
             exit 1
           fi
           archive="${archives[0]}"
