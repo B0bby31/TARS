@@ -1,0 +1,43 @@
+# Skill pack manifest for developing TARS with agy-brain profiles.
+# Format mirrors skills/packs.yaml and is validated by internal/skillpack.
+version: 1
+packs:
+  - name: tars-dev
+    image: ghcr.io/b0bby31/tars-skill-pack-tars-dev
+    sources:
+      - local: examples/tars-dev/base/skills
+        paths:
+          # Role policies (loaded via policyFrom in each profile's skills.json)
+          - policies/tars-lead.md
+          - policies/tars-architect.md
+          - policies/tars-go-engineer.md
+          - policies/tars-k8s-ops.md
+          - policies/tars-web-qa.md
+          - policies/tars-spec-docs.md
+          - policies/tars-security-reviewer.md
+          # Shared rules (loaded under ~/.gemini/config/rules/)
+          - rules/tars-security-invariants.md
+          - rules/tars-contract-first.md
+          - rules/git-hygiene.md
+          # Modular playbooks (loaded under ~/.gemini/config/skills/)
+          - skills/delegation-waves
+          - skills/architecture-planning
+          - skills/go-tdd-race
+          - skills/postgres-ha-testing
+          - skills/k8s-manifest-hardening
+          - skills/container-hardening
+          - skills/browser-cdp-qa
+          - skills/openapi-typegen
+          - skills/zero-trust-audit
+          - skills/verification-gate
+      # Optional: pin curated upstream skills from sickn33/agentic-awesome-skills.
+      # Replace <40-hex-commit-sha> with the exact commit SHA you audited before
+      # enabling this source, then stage and build with tars-skillpack.
+      #
+      # - repo: https://github.com/sickn33/agentic-awesome-skills.git
+      #   ref: <40-hex-commit-sha>
+      #   license: LICENSE
+      #   paths:
+      #     - skills/brainstorming
+      #     - skills/systematic-debugging
+      #     - skills/verification-before-completion

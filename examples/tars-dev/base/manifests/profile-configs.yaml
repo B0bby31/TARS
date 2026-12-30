@@ -1,0 +1,318 @@
+# Per-profile static configuration read by `tars-brain-runner seed-home`
+# from /profile-cfg inside the init container.
+#
+# Every JSON file is strictly decoded against pkg/contract:
+#   - capabilities.json: disableLocalTools, disableWebTools, disableSlashCommands, allowedTools
+#   - skills.json:       policyFrom, skills
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-cfg-lead
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableLocalTools": true,
+      "disableWebTools": true,
+      "disableSlashCommands": true,
+      "allowedTools": [
+        "mcp(tars/*)",
+        "mcp(tars-result/*)"
+      ]
+    }
+  skills.json: |
+    {
+      "policyFrom": {
+        "skillPack": "tars-dev",
+        "sourcePath": "policies/tars-lead.md"
+      },
+      "skills": [
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-security-invariants.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-contract-first.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/delegation-waves"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/verification-gate"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-cfg-architect
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableLocalTools": false,
+      "disableWebTools": true,
+      "disableSlashCommands": true,
+      "allowedTools": [
+        "read_file(*)",
+        "mcp(hands/*)",
+        "mcp(tars-result/*)"
+      ]
+    }
+  skills.json: |
+    {
+      "policyFrom": {
+        "skillPack": "tars-dev",
+        "sourcePath": "policies/tars-architect.md"
+      },
+      "skills": [
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-security-invariants.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-contract-first.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/architecture-planning"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/verification-gate"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-cfg-go
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableLocalTools": false,
+      "disableWebTools": true,
+      "disableSlashCommands": true,
+      "allowedTools": [
+        "read_file(*)",
+        "mcp(hands/*)"
+      ]
+    }
+  skills.json: |
+    {
+      "policyFrom": {
+        "skillPack": "tars-dev",
+        "sourcePath": "policies/tars-go-engineer.md"
+      },
+      "skills": [
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-security-invariants.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-contract-first.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/git-hygiene.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/go-tdd-race"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/postgres-ha-testing"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/verification-gate"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-cfg-k8s
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableLocalTools": false,
+      "disableWebTools": true,
+      "disableSlashCommands": true,
+      "allowedTools": [
+        "read_file(*)",
+        "mcp(hands/*)"
+      ]
+    }
+  skills.json: |
+    {
+      "policyFrom": {
+        "skillPack": "tars-dev",
+        "sourcePath": "policies/tars-k8s-ops.md"
+      },
+      "skills": [
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-security-invariants.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/git-hygiene.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/k8s-manifest-hardening"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/container-hardening"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/verification-gate"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-cfg-web
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableLocalTools": false,
+      "disableWebTools": true,
+      "disableSlashCommands": true,
+      "allowedTools": [
+        "read_file(*)",
+        "mcp(hands/*)",
+        "mcp(tars-result/*)"
+      ]
+    }
+  skills.json: |
+    {
+      "policyFrom": {
+        "skillPack": "tars-dev",
+        "sourcePath": "policies/tars-web-qa.md"
+      },
+      "skills": [
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-security-invariants.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-contract-first.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/git-hygiene.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/browser-cdp-qa"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/verification-gate"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-cfg-docs
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableLocalTools": false,
+      "disableWebTools": true,
+      "disableSlashCommands": true,
+      "allowedTools": [
+        "read_file(*)",
+        "mcp(hands/*)"
+      ]
+    }
+  skills.json: |
+    {
+      "policyFrom": {
+        "skillPack": "tars-dev",
+        "sourcePath": "policies/tars-spec-docs.md"
+      },
+      "skills": [
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-security-invariants.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-contract-first.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/git-hygiene.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/openapi-typegen"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/verification-gate"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tars-agy-cfg-security
+  namespace: agent-sandboxes
+data:
+  capabilities.json: |
+    {
+      "disableLocalTools": false,
+      "disableWebTools": true,
+      "disableSlashCommands": true,
+      "allowedTools": [
+        "read_file(*)",
+        "mcp(hands/*)",
+        "mcp(tars-result/*)"
+      ]
+    }
+  skills.json: |
+    {
+      "policyFrom": {
+        "skillPack": "tars-dev",
+        "sourcePath": "policies/tars-security-reviewer.md"
+      },
+      "skills": [
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-security-invariants.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "rules/tars-contract-first.md"
+        },
+        {
+          "skillPack": "tars-dev",
+          "sourcePath": "skills/zero-trust-audit"
+        }
+      ]
+    }

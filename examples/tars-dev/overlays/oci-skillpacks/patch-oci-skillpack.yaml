@@ -1,0 +1,9 @@
+# Replaces volume index 2 (skill-pack-tars-dev ConfigMap) with a read-only
+# OCI ImageVolume across all seven SandboxTemplates.
+- op: replace
+  path: /spec/podTemplate/spec/volumes/2
+  value:
+    name: skill-pack-tars-dev
+    image:
+      reference: ghcr.io/b0bby31/tars-skill-pack-tars-dev:latest
+      pullPolicy: IfNotPresent

@@ -1,0 +1,30 @@
+# Opt-in immutable OCI ImageVolume overlay: swaps the generated ConfigMap
+# skill-pack volume for an OCI image built from examples/tars-dev/base/skills/packs.yaml
+# via `tars-skillpack stage` and `build/skillpack.Dockerfile`.
+#
+# Requires Kubernetes ImageVolume support (enabled by default in 1.33+ or via
+# the ImageVolume feature gate in 1.31+).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+patches:
+  - target:
+      group: extensions.agents.x-k8s.io
+      version: v1beta1
+      kind: SandboxTemplate
+    path: patch-oci-skillpack.yaml
+  - target:
+      group: tars.io
+      version: v1alpha1
+      kind: SkillPack
+      name: tars-dev
+    patch: |-
+      - op: replace
+        path: /spec/source
+        value:
+          oci:
+            reference: ghcr.io/b0bby31/tars-skill-pack-tars-dev:latest
+            pullPolicy: IfNotPresent

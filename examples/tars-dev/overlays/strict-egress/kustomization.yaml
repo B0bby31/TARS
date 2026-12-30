@@ -1,0 +1,12 @@
+# Opt-in strict FQDN egress overlay (Cilium): layers per-role
+# CiliumNetworkPolicy allowlists selected by `tars.io/profile-role`.
+#
+# To enforce these instead of the broad `world:443` rule in
+# deploy/networkpolicies/network-policies.yaml, remove the `toEntities: [world]`
+# rule from `tars-session-sandbox` in your cluster deployment.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - network-policies.yaml

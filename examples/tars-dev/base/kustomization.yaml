@@ -1,0 +1,41 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - manifests/profile-configs.yaml
+  - manifests/sandboxes.yaml
+  - manifests/profiles.yaml
+  - skills/skillpack-crds.yaml
+
+# Generates ConfigMap `tars-dev-skills` directly from skills/ with the `--`
+# key flattening expected by cmd/tars-brain-runner/skills.go (no duplicated
+# Markdown copies).
+configMapGenerator:
+  - name: tars-dev-skills
+    namespace: agent-sandboxes
+    options:
+      disableNameSuffixHash: true
+    files:
+      # Policies
+      - policies--tars-lead.md=skills/policies/tars-lead.md
+      - policies--tars-architect.md=skills/policies/tars-architect.md
+      - policies--tars-go-engineer.md=skills/policies/tars-go-engineer.md
+      - policies--tars-k8s-ops.md=skills/policies/tars-k8s-ops.md
+      - policies--tars-web-qa.md=skills/policies/tars-web-qa.md
+      - policies--tars-spec-docs.md=skills/policies/tars-spec-docs.md
+      - policies--tars-security-reviewer.md=skills/policies/tars-security-reviewer.md
+      # Rules
+      - rules--tars-security-invariants.md=skills/rules/tars-security-invariants.md
+      - rules--tars-contract-first.md=skills/rules/tars-contract-first.md
+      - rules--git-hygiene.md=skills/rules/git-hygiene.md
+      # Skills
+      - skills--delegation-waves--SKILL.md=skills/skills/delegation-waves/SKILL.md
+      - skills--architecture-planning--SKILL.md=skills/skills/architecture-planning/SKILL.md
+      - skills--go-tdd-race--SKILL.md=skills/skills/go-tdd-race/SKILL.md
+      - skills--postgres-ha-testing--SKILL.md=skills/skills/postgres-ha-testing/SKILL.md
+      - skills--k8s-manifest-hardening--SKILL.md=skills/skills/k8s-manifest-hardening/SKILL.md
+      - skills--container-hardening--SKILL.md=skills/skills/container-hardening/SKILL.md
+      - skills--browser-cdp-qa--SKILL.md=skills/skills/browser-cdp-qa/SKILL.md
+      - skills--openapi-typegen--SKILL.md=skills/skills/openapi-typegen/SKILL.md
+      - skills--zero-trust-audit--SKILL.md=skills/skills/zero-trust-audit/SKILL.md
+      - skills--verification-gate--SKILL.md=skills/skills/verification-gate/SKILL.md

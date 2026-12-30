@@ -1,0 +1,28 @@
+# Replaces the workspace emptyDir (index 3) with a ReadWriteOnce PVC and
+# adds a dedicated brain-state PVC mounted ONLY on the brain container's
+# conversations subdirectory — leaving credentials on the ephemeral brain-home
+# emptyDir and completely unreachable from hands.
+- op: remove
+  path: /spec/podTemplate/spec/volumes/3
+- op: add
+  path: /spec/podTemplate/spec/containers/0/volumeMounts/-
+  value:
+    name: brain-state
+    mountPath: /home/brain/.gemini/antigravity-cli/conversations
+- op: add
+  path: /spec/volumeClaimTemplates
+  value:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 4Gi
+    - metadata:
+        name: brain-state
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 512Mi

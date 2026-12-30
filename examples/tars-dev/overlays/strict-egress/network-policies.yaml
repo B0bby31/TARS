@@ -1,0 +1,273 @@
+# Example per-role Cilium FQDN egress policies for examples/tars-dev.
+# Untested on a live cluster; verify exact LLM provider and registry hostnames
+# required by your agy auth method and build environment before enforcing.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-dev-egress-lead
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/profile-role: lead
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+            - port: "8081"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: generativelanguage.googleapis.com
+        - matchName: oauth2.googleapis.com
+        - matchPattern: "*.googleapis.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-dev-egress-readonly
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/profile-role: readonly
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: github.com
+        - matchName: api.github.com
+        - matchName: generativelanguage.googleapis.com
+        - matchName: oauth2.googleapis.com
+        - matchPattern: "*.googleapis.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-dev-egress-go
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/profile-role: go
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: github.com
+        - matchName: api.github.com
+        - matchName: proxy.golang.org
+        - matchName: sum.golang.org
+        - matchName: storage.googleapis.com
+        - matchName: generativelanguage.googleapis.com
+        - matchName: oauth2.googleapis.com
+        - matchPattern: "*.googleapis.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-dev-egress-k8s
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/profile-role: k8s
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: github.com
+        - matchName: api.github.com
+        - matchName: ghcr.io
+        - matchName: pkg-containers.githubusercontent.com
+        - matchName: raw.githubusercontent.com
+        - matchName: get.helm.sh
+        - matchName: generativelanguage.googleapis.com
+        - matchName: oauth2.googleapis.com
+        - matchPattern: "*.googleapis.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-dev-egress-web
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/profile-role: web
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: github.com
+        - matchName: api.github.com
+        - matchName: registry.npmjs.org
+        - matchName: proxy.golang.org
+        - matchName: sum.golang.org
+        - matchName: storage.googleapis.com
+        - matchName: generativelanguage.googleapis.com
+        - matchName: oauth2.googleapis.com
+        - matchPattern: "*.googleapis.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tars-dev-egress-docs
+  namespace: agent-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      tars.io/role: session-sandbox
+      tars.io/profile-role: docs
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agent-orchestrator
+            app.kubernetes.io/name: tars-orchestrator
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: github.com
+        - matchName: api.github.com
+        - matchName: proxy.golang.org
+        - matchName: sum.golang.org
+        - matchName: generativelanguage.googleapis.com
+        - matchName: oauth2.googleapis.com
+        - matchPattern: "*.googleapis.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

@@ -1,0 +1,150 @@
+name: Build TARS Hands Images
+
+on:
+  push:
+    branches:
+      - main
+      - feat/helm-chart
+      - feat/tars-dev-profiles
+    paths:
+      - "build/tars-hands.Dockerfile"
+      - "cmd/tars-hands/**"
+      - "internal/hands/**"
+      - "internal/mcpserver/**"
+      - "go.mod"
+      - "go.sum"
+      - "examples/tars-dev/containers/**"
+      - ".github/workflows/build-hands.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Primary image tag to push (in addition to sha-<short>)"
+        required: false
+        default: "latest"
+        type: string
+      only:
+        description: "Optional single hands-* image to rebuild (empty = all five)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - hands-readonly
+          - hands-go-dev
+          - hands-k8s-ops
+          - hands-web-qa
+          - hands-spec-docs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: registry.de.plutode.com
+  REPO_PREFIX: tars
+
+jobs:
+  build-tars-hands:
+    name: Build base (tars-hands)
+    if: github.repository == 'B0bby31/TARS'
+    runs-on: galaxy-tars
+    outputs:
+      hands_image: ${{ steps.ref.outputs.hands_image }}
+      primary_tag: ${{ steps.ref.outputs.primary_tag }}
+      sha_tag: ${{ steps.ref.outputs.sha_tag }}
+      images: ${{ steps.tags.outputs.images }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Zot registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ZOT_USERNAME }}
+          password: ${{ secrets.ZOT_PASSWORD }}
+
+      - name: Compute tags and image matrix
+        id: tags
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ONLY: ${{ inputs.only }}
+        run: |
+          PRIMARY_TAG="${INPUT_TAG:-latest}"
+          SHA_TAG="sha-$(git rev-parse --short=7 HEAD)"
+          if [[ -n "${INPUT_ONLY}" ]]; then
+            IMAGES_JSON="[\"${INPUT_ONLY}\"]"
+          else
+            IMAGES_JSON='["hands-readonly","hands-go-dev","hands-k8s-ops","hands-web-qa","hands-spec-docs"]'
+          fi
+          echo "primary_tag=${PRIMARY_TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=${SHA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "images=${IMAGES_JSON}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push tars-hands
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: build/tars-hands.Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/tars-hands:${{ steps.tags.outputs.primary_tag }}
+            ${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/tars-hands:${{ steps.tags.outputs.sha_tag }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/buildcache/tars-hands:cache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/buildcache/tars-hands:cache,mode=max
+
+      - name: Export digest-pinned base image reference
+        id: ref
+        run: |
+          echo "hands_image=${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/tars-hands@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+          echo "primary_tag=${{ steps.tags.outputs.primary_tag }}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=${{ steps.tags.outputs.sha_tag }}" >> "$GITHUB_OUTPUT"
+
+  build-hands:
+    name: Build (${{ matrix.name }})
+    if: github.repository == 'B0bby31/TARS'
+    needs: build-tars-hands
+    runs-on: galaxy-tars
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        name: ${{ fromJson(needs.build-tars-hands.outputs.images) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Zot registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ZOT_USERNAME }}
+          password: ${{ secrets.ZOT_PASSWORD }}
+
+      - name: Build and push ${{ matrix.name }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: examples/tars-dev/containers/${{ matrix.name }}.Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            HANDS_IMAGE=${{ needs.build-tars-hands.outputs.hands_image }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/${{ matrix.name }}:${{ needs.build-tars-hands.outputs.primary_tag }}
+            ${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/${{ matrix.name }}:${{ needs.build-tars-hands.outputs.sha_tag }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/buildcache/${{ matrix.name }}:cache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO_PREFIX }}/buildcache/${{ matrix.name }}:cache,mode=max
