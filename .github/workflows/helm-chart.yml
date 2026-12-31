@@ -38,17 +38,21 @@ jobs:
     permissions:
       contents: read
       packages: write
-    env:
-      HELM_CONFIG_HOME: ${{ runner.temp }}/helm-config
-      HELM_CACHE_HOME: ${{ runner.temp }}/helm-cache
-      HELM_DATA_HOME: ${{ runner.temp }}/helm-data
-      HELM_REGISTRY_CONFIG: ${{ runner.temp }}/helm-registry.json
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Helm
         uses: azure/setup-helm@v4
+
+      - name: Configure isolated Helm paths
+        run: |
+          {
+            echo "HELM_CONFIG_HOME=${RUNNER_TEMP}/helm-config"
+            echo "HELM_CACHE_HOME=${RUNNER_TEMP}/helm-cache"
+            echo "HELM_DATA_HOME=${RUNNER_TEMP}/helm-data"
+            echo "HELM_REGISTRY_CONFIG=${RUNNER_TEMP}/helm-registry.json"
+          } >> "${GITHUB_ENV}"
 
       - name: Lint and render chart
         run: |
