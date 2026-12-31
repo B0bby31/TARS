@@ -18,7 +18,7 @@ func TestGeneratedTypesValidate(t *testing.T) {
 	}
 	now := "2026-12-17T00:10:00Z"
 	session := api.Session{
-		SessionID: "s1", Profile: "default", Status: api.SessionStatusQueued, CreatedAt: now,
+		SessionID: "s1", Profile: "default", Harness: "claude", Status: api.SessionStatusQueued, CreatedAt: now,
 		Lifecycle: api.Lifecycle{RunTimeoutSeconds: 1, MaxLifetimeSeconds: 1, OnIdle: api.OnIdleClose},
 	}
 	run := api.Run{RunID: "r1", SessionID: "s1", Status: api.RunStatusQueued, CreatedAt: now}
@@ -28,8 +28,13 @@ func TestGeneratedTypesValidate(t *testing.T) {
 		"ProfileList":          api.ProfileList{},
 		"Profile": api.Profile{Name: "default", Limits: api.ProfileLimits{
 			DefaultRunTimeoutSeconds: 1, MaxRunTimeoutSeconds: 1, MaxLifetimeSeconds: 1}},
-		"WorkspaceList":        api.WorkspaceList{},
-		"Session":              session,
+		"WorkspaceList":               api.WorkspaceList{},
+		"Harness":                     api.Harness{Harness: "claude", Status: api.HarnessAuthStatusUnauthenticated},
+		"HarnessList":                 api.HarnessList{},
+		"HarnessLoginRequest":         api.HarnessLoginRequest{Method: api.HarnessAuthMethodApiKey},
+		"HarnessLoginResponse":        api.HarnessLoginResponse{Status: api.HarnessLoginStatusPending},
+		"HarnessLoginCompleteRequest": api.HarnessLoginCompleteRequest{},
+		"Session":                     session,
 		"SessionList":          api.SessionList{Items: []api.Session{session}},
 		"SessionTreeNode":      api.SessionTreeNode{Session: session},
 		"Run":                  run,

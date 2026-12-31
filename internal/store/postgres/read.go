@@ -343,3 +343,59 @@ func (st *Store) FleetWatermark(ctx context.Context) (head, prunedThrough int64,
 	err = st.pool.QueryRow(ctx, `SELECT head_seq, pruned_through_seq FROM fleet_counter`).Scan(&head, &prunedThrough)
 	return head, prunedThrough, err
 }
+
+// GetHarness implements store.Store.
+func (st *Store) GetHarness(ctx context.Context, name string) (*store.HarnessRecord, error) {
+	h, err := scanHarness(st.pool.QueryRow(ctx, `SELECT `+harnessColumns+` FROM harness_catalog WHERE harness = $1`, name))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	return h, err
+}
+
+// ListHarnesses implements store.Store.
+func (st *Store) ListHarnesses(ctx context.Context) ([]*store.HarnessRecord, error) {
+	rows, err := st.pool.Query(ctx, `SELECT `+harnessColumns+` FROM harness_catalog ORDER BY harness ASC`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.HarnessRecord, error) { return scanHarness(row) })
+}
+
+// PutHarness implements store.Store.
+func (st *Store) PutHarness(ctx context.Context, h *store.HarnessRecord) error {
+	authMethods := h.AuthMethods
+	if authMethods == nil {
+		authMethods = []api.HarnessAuthMethod{}
+	}
+	models := h.Models
+	if models == nil {
+		models = []api.HarnessModel{}
+	}
+	_, err := st.pool.Exec(ctx, `
+		INSERT INTO harness_catalog (`+harnessColumns+`, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp())
+		ON CONFLICT (harness) DO UPDATE SET
+			display_name = EXCLUDED.display_name,
+			status = EXCLUDED.status,
+			auth_methods = EXCLUDED.auth_methods,
+			default_model = EXCLUDED.default_model,
+			models = EXCLUDED.models,
+			models_refreshed_at = EXCLUDED.models_refreshed_at,
+			error_message = EXCLUDED.error_message,
+			updated_at = clock_timestamp()`,
+		h.Harness, h.DisplayName, string(h.Status), jsonOrNull(authMethods), h.DefaultModel, jsonOrNull(models), h.ModelsRefreshedAt, h.ErrorMessage)
+	return err
+}
+
+// DeleteHarness implements store.Store.
+func (st *Store) DeleteHarness(ctx context.Context, name string) error {
+	tag, err := st.pool.Exec(ctx, `DELETE FROM harness_catalog WHERE harness = $1`, name)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}

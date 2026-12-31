@@ -61,25 +61,45 @@ type ConfigMapRef struct {
 	Name string `json:"name"`
 }
 
-// AgentProfile defines a Brain + Hands configuration profile for TARS tasks.
+// AgentProfile defines a harness-agnostic agent profile for TARS sessions.
 type AgentProfile struct {
 	TypeMeta
 	Metadata ObjectMeta       `json:"metadata"`
 	Spec     AgentProfileSpec `json:"spec"`
 }
 
-// AgentProfileSpec specifies the Brain harness, policy, Hands sandbox, and orchestration settings.
+// AgentProfileSpec specifies a profile's role, policy, skills, capabilities,
+// Hands sandbox, and orchestration settings. It is decoupled from any Brain
+// image or harness; harness and model are chosen per session.
 type AgentProfileSpec struct {
-	Description    string             `json:"description,omitempty"`
-	Brain          BrainSpec          `json:"brain"`
-	Policy         string             `json:"policy,omitempty"`
-	PolicyFrom     *PolicyFromRef     `json:"policyFrom,omitempty"`
-	Hands          HandsSpec          `json:"hands"`
-	Orchestration  *OrchestrationSpec `json:"orchestration,omitempty"`
-	OutputSchema   json.RawMessage    `json:"outputSchema,omitempty"`
-	PromptTemplate string             `json:"promptTemplate,omitempty"`
-	Sandbox        *SandboxSpec       `json:"sandbox,omitempty"`
-	Limits         *LimitsSpec        `json:"limits,omitempty"`
+	Description      string               `json:"description,omitempty"`
+	Role             string               `json:"role,omitempty"`
+	Policy           string               `json:"policy,omitempty"`
+	PolicyFrom       *PolicyFromRef       `json:"policyFrom,omitempty"`
+	Skills           []SkillRef           `json:"skills,omitempty"`
+	Capabilities     *ProfileCapabilities `json:"capabilities,omitempty"`
+	Defaults         *ProfileDefaults     `json:"defaults,omitempty"`
+	AllowedHarnesses []string             `json:"allowedHarnesses,omitempty"`
+	Hands            HandsSpec            `json:"hands"`
+	Orchestration    *OrchestrationSpec   `json:"orchestration,omitempty"`
+	OutputSchema     json.RawMessage      `json:"outputSchema,omitempty"`
+	PromptTemplate   string               `json:"promptTemplate,omitempty"`
+	Sandbox          *SandboxSpec         `json:"sandbox,omitempty"`
+	Limits           *LimitsSpec          `json:"limits,omitempty"`
+}
+
+// ProfileCapabilities declares harness-agnostic Brain tool restrictions.
+type ProfileCapabilities struct {
+	WorkspaceRead *bool `json:"workspaceRead,omitempty"`
+	WebTools      *bool `json:"webTools,omitempty"`
+	SlashCommands *bool `json:"slashCommands,omitempty"`
+}
+
+// ProfileDefaults selects the default harness and model for sessions using a
+// profile when the request omits them.
+type ProfileDefaults struct {
+	Harness string `json:"harness,omitempty"`
+	Model   string `json:"model,omitempty"`
 }
 
 // SandboxSpec names where the profile's session sandboxes come from.
@@ -105,36 +125,6 @@ type LimitsSpec struct {
 	DefaultIdleTTLSeconds    int64 `json:"defaultIdleTtlSeconds,omitempty"`
 	MaxIdleTTLSeconds        int64 `json:"maxIdleTtlSeconds,omitempty"`
 	MaxLifetimeSeconds       int64 `json:"maxLifetimeSeconds,omitempty"`
-}
-
-// BrainSpec configures the Brain container image, harness, credentials, and skills.
-type BrainSpec struct {
-	Harness string         `json:"harness"`
-	Image   string         `json:"image"`
-	Auth    *BrainAuthSpec `json:"auth,omitempty"`
-	Model   string         `json:"model,omitempty"`
-	Effort  string         `json:"effort,omitempty"`
-	Skills  []SkillRef     `json:"skills,omitempty"`
-	// SessionMeta is sent to the harness as _meta of ACP session/new: the
-	// harness's own options, such as which built-in tools are on. The
-	// orchestrator passes it through without reading it.
-	SessionMeta json.RawMessage `json:"sessionMeta,omitempty"`
-}
-
-// BrainAuthSpec binds model credentials to a Brain pod.
-type BrainAuthSpec struct {
-	SecretMount  *SecretMountAuth  `json:"secretMount,omitempty"`
-	SecretEnvRef *SecretEnvRefAuth `json:"secretEnvRef,omitempty"`
-}
-
-// SecretMountAuth mounts a Secret containing OAuth seed files at /oauth-seed.
-type SecretMountAuth struct {
-	SecretName string `json:"secretName"`
-}
-
-// SecretEnvRefAuth injects API keys from a Secret via envFrom.
-type SecretEnvRefAuth struct {
-	SecretName string `json:"secretName"`
 }
 
 // SkillRef selects a skill path inside a referenced SkillPack.

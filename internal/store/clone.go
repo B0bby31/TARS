@@ -108,6 +108,22 @@ func (a *Artifact) Clone() *Artifact {
 	return &c
 }
 
+// Clone returns a deep copy.
+func (h *HarnessRecord) Clone() *HarnessRecord {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	if h.AuthMethods != nil {
+		c.AuthMethods = append([]api.HarnessAuthMethod(nil), h.AuthMethods...)
+	}
+	if h.Models != nil {
+		c.Models = append([]api.HarnessModel(nil), h.Models...)
+	}
+	c.ModelsRefreshedAt = cloneTime(h.ModelsRefreshedAt)
+	return &c
+}
+
 func (i *Interrupt) Clone() *Interrupt {
 	if i == nil {
 		return nil

@@ -35,16 +35,18 @@ func (v CapabilitiesResponse) MarshalJSON() ([]byte, error) {
 
 // Profile is generated from the schema of the same name.
 type Profile struct {
-	Name          string                 `json:"name"`
-	Description   string                 `json:"description,omitempty"`
-	Runnable      bool                   `json:"runnable"`
-	Problems      []string               `json:"problems,omitempty"`
-	Warnings      []string               `json:"warnings,omitempty"`
-	Capabilities  agui.AgentCapabilities `json:"capabilities"`
-	OutputSchema  map[string]any         `json:"outputSchema,omitempty"`
-	Limits        ProfileLimits          `json:"limits"`
-	Orchestration ProfileOrchestration   `json:"orchestration"`
-	Metadata      map[string]any         `json:"metadata,omitempty"`
+	Name             string                 `json:"name"`
+	Description      string                 `json:"description,omitempty"`
+	Runnable         bool                   `json:"runnable"`
+	Problems         []string               `json:"problems,omitempty"`
+	Warnings         []string               `json:"warnings,omitempty"`
+	Capabilities     agui.AgentCapabilities `json:"capabilities"`
+	OutputSchema     map[string]any         `json:"outputSchema,omitempty"`
+	Limits           ProfileLimits          `json:"limits"`
+	Orchestration    ProfileOrchestration   `json:"orchestration"`
+	AllowedHarnesses []string               `json:"allowedHarnesses,omitempty"`
+	Defaults         *ProfileDefaults       `json:"defaults,omitempty"`
+	Metadata         map[string]any         `json:"metadata,omitempty"`
 }
 
 // ProfileList is generated from the schema of the same name.
@@ -97,6 +99,103 @@ func (v WorkspaceList) MarshalJSON() ([]byte, error) {
 	return json.Marshal(p)
 }
 
+// HarnessAuthStatus is a string enumeration.
+type HarnessAuthStatus string
+
+const (
+	HarnessAuthStatusAuthenticated   HarnessAuthStatus = "authenticated"
+	HarnessAuthStatusUnauthenticated HarnessAuthStatus = "unauthenticated"
+	HarnessAuthStatusExpired         HarnessAuthStatus = "expired"
+	HarnessAuthStatusError           HarnessAuthStatus = "error"
+)
+
+// HarnessAuthMethod is a string enumeration.
+type HarnessAuthMethod string
+
+const (
+	HarnessAuthMethodApiKey HarnessAuthMethod = "api_key"
+	HarnessAuthMethodOauth  HarnessAuthMethod = "oauth"
+)
+
+// HarnessLoginStatus is a string enumeration.
+type HarnessLoginStatus string
+
+const (
+	HarnessLoginStatusAuthenticated HarnessLoginStatus = "authenticated"
+	HarnessLoginStatusPending       HarnessLoginStatus = "pending"
+)
+
+// HarnessModel is generated from the schema of the same name.
+type HarnessModel struct {
+	ModelID     string `json:"modelId"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// Harness is generated from the schema of the same name.
+type Harness struct {
+	Harness           string              `json:"harness"`
+	DisplayName       string              `json:"displayName,omitempty"`
+	Status            HarnessAuthStatus   `json:"status"`
+	AuthMethods       []HarnessAuthMethod `json:"authMethods"`
+	DefaultModel      *string             `json:"defaultModel"`
+	Models            []HarnessModel      `json:"models"`
+	ModelsRefreshedAt *string             `json:"modelsRefreshedAt"`
+	ErrorMessage      *string             `json:"errorMessage"`
+}
+
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
+func (v Harness) MarshalJSON() ([]byte, error) {
+	type plain Harness
+	p := plain(v)
+	if p.AuthMethods == nil {
+		p.AuthMethods = []HarnessAuthMethod{}
+	}
+	if p.Models == nil {
+		p.Models = []HarnessModel{}
+	}
+	return json.Marshal(p)
+}
+
+// HarnessList is generated from the schema of the same name.
+type HarnessList struct {
+	Items []Harness `json:"items"`
+}
+
+// MarshalJSON fills constant fields and encodes required lists and maps as [] and {}.
+func (v HarnessList) MarshalJSON() ([]byte, error) {
+	type plain HarnessList
+	p := plain(v)
+	if p.Items == nil {
+		p.Items = []Harness{}
+	}
+	return json.Marshal(p)
+}
+
+// HarnessLoginRequest is generated from the schema of the same name.
+type HarnessLoginRequest struct {
+	Method      HarnessAuthMethod `json:"method"`
+	APIKey      string            `json:"apiKey,omitempty"`
+	Token       string            `json:"token,omitempty"`
+	RedirectUri string            `json:"redirectUri,omitempty"`
+}
+
+// HarnessLoginResponse is generated from the schema of the same name.
+type HarnessLoginResponse struct {
+	Status       HarnessLoginStatus `json:"status"`
+	LoginID      string             `json:"loginId,omitempty"`
+	AuthURL      string             `json:"authUrl,omitempty"`
+	ExpiresAt    *string            `json:"expiresAt"`
+	Instructions string             `json:"instructions,omitempty"`
+	Harness      *Harness           `json:"harness,omitempty"`
+}
+
+// HarnessLoginCompleteRequest is generated from the schema of the same name.
+type HarnessLoginCompleteRequest struct {
+	Code        string `json:"code,omitempty"`
+	CallbackURL string `json:"callbackUrl,omitempty"`
+}
+
 // SessionStatus is a string enumeration.
 type SessionStatus string
 
@@ -142,6 +241,8 @@ type Session struct {
 	ParentSessionID       *string           `json:"parentSessionId"`
 	Depth                 int64             `json:"depth"`
 	Profile               string            `json:"profile"`
+	Harness               string            `json:"harness"`
+	Model                 *string           `json:"model"`
 	Status                SessionStatus     `json:"status"`
 	Workspace             *SessionWorkspace `json:"workspace,omitempty"`
 	Lifecycle             Lifecycle         `json:"lifecycle"`
@@ -195,6 +296,8 @@ func (v SessionTreeNode) MarshalJSON() ([]byte, error) {
 // SessionOptions is generated from the schema of the same name.
 type SessionOptions struct {
 	Profile   *string                  `json:"profile"`
+	Harness   *string                  `json:"harness"`
+	Model     *string                  `json:"model"`
 	Workspace *SessionOptionsWorkspace `json:"workspace"`
 	Lifecycle *SessionOptionsLifecycle `json:"lifecycle"`
 }
@@ -572,6 +675,7 @@ type CapabilitiesResponseCapabilities struct {
 	Interrupts     bool     `json:"interrupts"`
 	Workspaces     bool     `json:"workspaces"`
 	Artifacts      bool     `json:"artifacts"`
+	Harnesses      bool     `json:"harnesses"`
 	HistoryEditing bool     `json:"historyEditing"`
 	LiveViews      []string `json:"liveViews"`
 }
@@ -611,6 +715,12 @@ func (v ProfileOrchestration) MarshalJSON() ([]byte, error) {
 		p.AllowedChildProfiles = []string{}
 	}
 	return json.Marshal(p)
+}
+
+// ProfileDefaults is generated from the schema of the same name.
+type ProfileDefaults struct {
+	Harness string `json:"harness,omitempty"`
+	Model   string `json:"model,omitempty"`
 }
 
 // SessionOptionsWorkspace is generated from the schema of the same name.

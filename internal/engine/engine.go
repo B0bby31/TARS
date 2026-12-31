@@ -93,6 +93,7 @@ type Capabilities struct {
 	Interrupts   bool
 	Workspaces   bool
 	Artifacts    bool
+	Harnesses    bool
 	LiveViews    []string
 }
 
@@ -111,6 +112,9 @@ type Config struct {
 	// Workspaces are the repositories sessions can work on. Setting it
 	// turns the workspaces capability on.
 	Workspaces *Workspaces
+	// DefaultHarness is used when neither the request nor the profile
+	// names a harness. Empty means DefaultHarness constant.
+	DefaultHarness string
 	// MaxActiveSessions caps sessions holding compute; 0 means no cap.
 	MaxActiveSessions int
 	// MaxQueuedSessions caps the admission queue; 0 means no cap.

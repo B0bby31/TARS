@@ -205,20 +205,15 @@ metadata:
   namespace: agent-orchestrator
 spec:
   description: "Implements a change in the workspace; its sessions can hibernate while idle."
-  brain:
-    harness: claude
-    image: ghcr.io/b0bby31/tars/session-brain:latest
-    sessionMeta:
-      systemPrompt:
-        append: |
-          You work on the repository in the current directory. Read and search it with your own tools.
-          Change files, run commands and use git only through the `hands` MCP tools.
-          Commit your work to the branch that is checked out and push it.
-      claudeCode:
-        options:
-          tools: ["Read", "Grep", "Glob"]
-          settingSources: []
-          strictMcpConfig: true
+  role: coding-agent
+  policy: |
+    You work on the repository in the current directory. Read and search it with your own tools.
+    Change files, run commands and use git only through the `hands` MCP tools.
+    Commit your work to the branch that is checked out and push it.
+  capabilities:
+    workspaceRead: true
+    webTools: false
+    slashCommands: false
   hands:
     provider: agent-sandbox
   sandbox:

@@ -34,6 +34,7 @@ type Store struct {
 	fleetHead   int64
 	fleetPruned int64
 	idempotency map[string]store.IdempotencyRecord
+	harnesses   map[string]*store.HarnessRecord
 
 	admission sync.Mutex
 	hub       *store.Hub
@@ -58,6 +59,7 @@ func New(opts ...Option) *Store {
 	st := &Store{
 		sessions:    map[string]*sessionData{},
 		idempotency: map[string]store.IdempotencyRecord{},
+		harnesses:   map[string]*store.HarnessRecord{},
 		hub:         store.NewHub(),
 		now:         time.Now,
 	}
@@ -719,6 +721,48 @@ func (st *Store) FleetWatermark(context.Context) (int64, int64, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.fleetHead, st.fleetPruned, nil
+}
+
+// GetHarness implements store.Store.
+func (st *Store) GetHarness(_ context.Context, name string) (*store.HarnessRecord, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	h, ok := st.harnesses[name]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return h.Clone(), nil
+}
+
+// ListHarnesses implements store.Store.
+func (st *Store) ListHarnesses(_ context.Context) ([]*store.HarnessRecord, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]*store.HarnessRecord, 0, len(st.harnesses))
+	for _, h := range st.harnesses {
+		out = append(out, h.Clone())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Harness < out[j].Harness })
+	return out, nil
+}
+
+// PutHarness implements store.Store.
+func (st *Store) PutHarness(_ context.Context, h *store.HarnessRecord) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.harnesses[h.Harness] = h.Clone()
+	return nil
+}
+
+// DeleteHarness implements store.Store.
+func (st *Store) DeleteHarness(_ context.Context, name string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, ok := st.harnesses[name]; !ok {
+		return store.ErrNotFound
+	}
+	delete(st.harnesses, name)
+	return nil
 }
 
 // Prune implements store.Store.

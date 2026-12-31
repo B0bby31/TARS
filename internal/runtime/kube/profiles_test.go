@@ -14,6 +14,7 @@ import (
 
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/pkg/api"
+	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 )
 
 func object(apiVersion, kind, namespace, name string, spec map[string]any) *unstructured.Unstructured {
@@ -26,9 +27,6 @@ func object(apiVersion, kind, namespace, name string, spec map[string]any) *unst
 
 func TestProfiles(t *testing.T) {
 	profile := func(name string, spec map[string]any) *unstructured.Unstructured {
-		if spec["brain"] == nil {
-			spec["brain"] = map[string]any{"harness": "claude", "image": "brain:1"}
-		}
 		if spec["hands"] == nil {
 			spec["hands"] = map[string]any{"provider": "agent-sandbox"}
 		}
@@ -40,13 +38,15 @@ func TestProfiles(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{profileGVR: "AgentProfileList", poolGVR: "SandboxWarmPoolList", claimGVR: "SandboxClaimList"},
 		profile("worker", map[string]any{
-			"description": "Writes code.",
-			"brain": map[string]any{"harness": "claude", "image": "brain:1", "sessionMeta": map[string]any{
-				"claudeCode": map[string]any{"options": map[string]any{"tools": []any{"Read"}}},
-			}},
-			"sandbox":      map[string]any{"warmPool": "tars-worker", "liveViews": []any{"terminal_pty", "vnc"}, "hibernate": true},
-			"limits":       map[string]any{"maxRunTimeoutSeconds": int64(7200), "defaultIdleTtlSeconds": int64(60)},
-			"outputSchema": map[string]any{"type": "object"},
+			"description":      "Writes code.",
+			"role":             "coding-agent",
+			"policy":           "Read locally; edit via hands.",
+			"capabilities":     map[string]any{"workspaceRead": true, "webTools": false, "slashCommands": false},
+			"defaults":         map[string]any{"harness": "claude", "model": "claude-sonnet-4-6"},
+			"allowedHarnesses": []any{"claude", "agy"},
+			"sandbox":          map[string]any{"warmPool": "tars-worker", "liveViews": []any{"terminal_pty", "vnc"}, "hibernate": true},
+			"limits":           map[string]any{"maxRunTimeoutSeconds": int64(7200), "defaultIdleTtlSeconds": int64(60)},
+			"outputSchema":     map[string]any{"type": "object"},
 		}),
 		profile("meta", map[string]any{
 			"sandbox":       map[string]any{"warmPool": "tars-meta"},
@@ -96,10 +96,24 @@ func TestProfiles(t *testing.T) {
 	worker, _ := p.Get("worker")
 	wantLimits := api.ProfileLimits{DefaultRunTimeoutSeconds: 900, MaxRunTimeoutSeconds: 7200, DefaultIdleTTLSeconds: 60, MaxIdleTTLSeconds: 1800, MaxLifetimeSeconds: 14400}
 	if !worker.Runnable || worker.Limits != wantLimits || worker.OutputSchema["type"] != "object" ||
-		worker.Capabilities.Identity.Type != "claude" || worker.Description != "Writes code." {
+		worker.Capabilities.Identity.Type != "coding-agent" || worker.Description != "Writes code." ||
+		strings.Join(worker.AllowedHarnesses, ",") != "claude,agy" ||
+		worker.Defaults == nil || worker.Defaults.Harness != "claude" || worker.Defaults.Model != "claude-sonnet-4-6" {
 		t.Fatalf("worker = %+v", worker)
 	}
-	if sb, _ := p.Sandbox("worker"); sb != (Sandbox{WarmPool: "tars-worker", Hands: true, SessionMeta: `{"claudeCode":{"options":{"tools":["Read"]}}}`}) || !p.UsesWorkspace("worker") {
+	tr, fl := true, false
+	wantSB := Sandbox{
+		WarmPool:     "tars-worker",
+		Hands:        true,
+		Policy:       "Read locally; edit via hands.",
+		Capabilities: v1alpha1.ProfileCapabilities{WorkspaceRead: &tr, WebTools: &fl, SlashCommands: &fl},
+	}
+	sb, _ := p.Sandbox("worker")
+	if sb.WarmPool != wantSB.WarmPool || sb.Hands != wantSB.Hands || sb.Policy != wantSB.Policy ||
+		sb.Capabilities.WorkspaceRead == nil || *sb.Capabilities.WorkspaceRead != true ||
+		sb.Capabilities.WebTools == nil || *sb.Capabilities.WebTools != false ||
+		sb.Capabilities.SlashCommands == nil || *sb.Capabilities.SlashCommands != false ||
+		!p.UsesWorkspace("worker") {
 		t.Fatalf("worker sandbox = %+v", sb)
 	}
 	if got := engine.ProfileViews(worker); len(got) != 2 || got[0] != "terminal_pty" || got[1] != "vnc" {
@@ -119,6 +133,7 @@ func TestProfiles(t *testing.T) {
 		t.Fatalf("meta's views = %v", meta.Capabilities.Custom)
 	}
 	if !meta.Runnable || !meta.Orchestration.AllowSpawn || meta.Orchestration.MaxChildren != 3 ||
+		meta.Capabilities.Identity.Type != "agent" ||
 		len(meta.Orchestration.AllowedChildProfiles) != 1 || len(meta.Warnings) != 0 || p.UsesWorkspace("meta") ||
 		p.ResolvesChildInterrupts("worker") {
 		t.Fatalf("meta = %+v", meta)

@@ -5,7 +5,8 @@ Every credential, who holds it, and what it can do.
 | Credential | Held by | Scope | Lifetime |
 | --- | --- | --- | --- |
 | API bearer token | API clients | The public API. | Until rotated. |
-| Model OAuth bundle or API key | `brain` containers | The model provider account. Should carry a spend limit. | Until rotated. |
+| Model OAuth bundle or API key | `agent-orchestrator` Secrets *(target)*; `brain` containers *(after claim)* | The model provider account. Should carry a spend limit. | Until rotated. |
+| Broker internal auth token | `tars-orchestrator` and `tars-harness-broker` *(planned)* | Internal HTTP API on `tars-harness-broker` (`:8083`). | Until rotated. |
 | Repository token | The `hands` container of a session on that workspace | One repository, fine-grained. | Until rotated. |
 | Pod identity tokens | A sandbox's relay, and its Hands | Attach as that pod; fetch that session's repository token. | Short; rotated by the kubelet. |
 | `/mcp` token | A Meta-Orchestrator's harness | `/mcp`, as that parent session. | The session. |
@@ -49,7 +50,9 @@ A JWT signed with Ed25519, so the stream proxy verifies it without calling the o
 
 ## Model credentials
 
-`seed-home` copies them from the Secret into an `emptyDir` `$HOME` in the Brain. The Secret itself is mounted on `seed-home` only. They never touch a persistent volume.
+**Today:** `seed-home` copies `agy` credentials from a Secret in `agent-sandboxes` into an `emptyDir` `$HOME`, and Claude credentials are injected into the `brain` container's environment from a Secret in `agent-sandboxes`.
+
+**Target ([ADR 0019](../decisions/0019-harness-agnostic-profiles-and-runner.md), [ADR 0020](../decisions/0020-harness-broker-auth-and-models.md)):** model credentials are stored exclusively as Kubernetes Secrets in `agent-orchestrator` (`tars-harness-cred-<harness>`). Zero model Secrets live in `agent-sandboxes`. Warm pods hold no credentials; after claim, `tars-brain-runner` fetches *only* its session's chosen harness credential from `/internal/harness-credential` on `:8081`, authenticated with its pod-bound `tars-attach` token and issued once per pod UID (mirroring the [repository token](#repository-token)). `tars-harness-broker` receives credentials transiently only to validate logins or probe models and persists nothing. They never touch a persistent volume.
 
 ### The symlink path
 

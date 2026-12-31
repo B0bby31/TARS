@@ -1,5 +1,7 @@
 # 0017: `agy` gets its configuration from a seeded home
 
+> **Status:** Init-container and per-pool parts superseded by [ADR 0019](./0019-harness-agnostic-profiles-and-runner.md) once the harness-decoupling rebuild lands. The `agy >= 1.5.30` gate, pinned binary verification, bundle sanitization, and `--settings` lockdown remain in force inside `tars-brain-runner`.
+
 ## Context
 
 Claude takes its tool restrictions and policy in `_meta` of `session/new` ([ADR 0012](./0012-harness-options-in-session-meta.md)). `agy acp` reads them from `settings.json` and `GEMINI.md` in its home, and logs in from files there. The Brain's home is an `emptyDir` and its image has no shell. `agy` before 1.5.30 ignored deny rules under ACP.

@@ -80,7 +80,7 @@ func utc(t *time.Time) *time.Time {
 	return &u
 }
 
-const sessionColumns = `session_id, parent_session_id, depth, profile, status, workspace, lifecycle, active_run_id, latest_run_id,
+const sessionColumns = `session_id, parent_session_id, depth, profile, harness, model, status, workspace, lifecycle, active_run_id, latest_run_id,
 	pending_interrupt_count, usage, created_by, created_at, started_at, last_activity_at, expires_at, closed_at, error_message,
 	runtime, profile_snapshot, next_seq, pruned_through_seq, attach_generation, last_applied_relay_seq, translator_state,
 	acp_session_id, last_completed_run_id, last_terminal_seq, idle_since, queued_at, starting_at, next_deadline_at, run_ordinal, control_token_hash, link_lost_at`
@@ -89,7 +89,7 @@ func scanSession(row pgx.Row) (*store.Session, error) {
 	var s store.Session
 	var status string
 	var workspace, lifecycle, usage, runtime, snapshot, translator []byte
-	err := row.Scan(&s.ID, &s.ParentID, &s.Depth, &s.Profile, &status, &workspace, &lifecycle, &s.ActiveRunID, &s.LatestRunID,
+	err := row.Scan(&s.ID, &s.ParentID, &s.Depth, &s.Profile, &s.Harness, &s.Model, &status, &workspace, &lifecycle, &s.ActiveRunID, &s.LatestRunID,
 		&s.PendingInterruptCount, &usage, &s.CreatedBy, &s.CreatedAt, &s.StartedAt, &s.LastActivityAt, &s.ExpiresAt, &s.ClosedAt, &s.ErrorMessage,
 		&runtime, &snapshot, &s.NextSeq, &s.PrunedThroughSeq, &s.AttachGeneration, &s.LastAppliedRelaySeq, &translator,
 		&s.AgentSessionID, &s.LastCompletedRunID, &s.LastTerminalSeq, &s.IdleSince, &s.QueuedAt, &s.StartingAt, &s.NextDeadlineAt, &s.RunOrdinal, &s.ControlTokenHash, &s.LinkLostAt)
@@ -123,9 +123,10 @@ func scanSession(row pgx.Row) (*store.Session, error) {
 func (t *sessionTx) writeSession(s *store.Session) error {
 	_, err := t.tx.Exec(t.ctx, `
 		INSERT INTO sessions (`+sessionColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
 		ON CONFLICT (session_id) DO UPDATE SET
-			parent_session_id = EXCLUDED.parent_session_id, depth = EXCLUDED.depth, profile = EXCLUDED.profile, status = EXCLUDED.status,
+			parent_session_id = EXCLUDED.parent_session_id, depth = EXCLUDED.depth, profile = EXCLUDED.profile,
+			harness = EXCLUDED.harness, model = EXCLUDED.model, status = EXCLUDED.status,
 			workspace = EXCLUDED.workspace, lifecycle = EXCLUDED.lifecycle, active_run_id = EXCLUDED.active_run_id,
 			latest_run_id = EXCLUDED.latest_run_id, pending_interrupt_count = EXCLUDED.pending_interrupt_count, usage = EXCLUDED.usage,
 			created_by = EXCLUDED.created_by, started_at = EXCLUDED.started_at, last_activity_at = EXCLUDED.last_activity_at,
@@ -137,7 +138,7 @@ func (t *sessionTx) writeSession(s *store.Session) error {
 			last_terminal_seq = EXCLUDED.last_terminal_seq, idle_since = EXCLUDED.idle_since, queued_at = EXCLUDED.queued_at,
 			starting_at = EXCLUDED.starting_at, next_deadline_at = EXCLUDED.next_deadline_at, run_ordinal = EXCLUDED.run_ordinal,
 			control_token_hash = EXCLUDED.control_token_hash, link_lost_at = EXCLUDED.link_lost_at`,
-		s.ID, s.ParentID, s.Depth, s.Profile, string(s.Status), jsonOrNull(s.Workspace), jsonOrNull(s.Lifecycle), s.ActiveRunID, s.LatestRunID,
+		s.ID, s.ParentID, s.Depth, s.Profile, s.Harness, s.Model, string(s.Status), jsonOrNull(s.Workspace), jsonOrNull(s.Lifecycle), s.ActiveRunID, s.LatestRunID,
 		s.PendingInterruptCount, jsonOrNull(s.Usage), s.CreatedBy, s.CreatedAt, s.StartedAt, s.LastActivityAt, s.ExpiresAt, s.ClosedAt, s.ErrorMessage,
 		jsonOrNull(s.Runtime), rawOrNull(s.ProfileSnapshot), s.NextSeq, s.PrunedThroughSeq, s.AttachGeneration, s.LastAppliedRelaySeq, rawOrNull(s.TranslatorState),
 		s.AgentSessionID, s.LastCompletedRunID, s.LastTerminalSeq, s.IdleSince, s.QueuedAt, s.StartingAt, s.NextDeadlineAt, s.RunOrdinal, s.ControlTokenHash, s.LinkLostAt)
@@ -190,6 +191,26 @@ func scanView(row pgx.Row) (*store.View, error) {
 	}
 	v.CreatedAt = v.CreatedAt.UTC()
 	return &v, nil
+}
+
+const harnessColumns = `harness, display_name, status, auth_methods, default_model, models, models_refreshed_at, error_message`
+
+func scanHarness(row pgx.Row) (*store.HarnessRecord, error) {
+	var h store.HarnessRecord
+	var status string
+	var authMethods, models []byte
+	if err := row.Scan(&h.Harness, &h.DisplayName, &status, &authMethods, &h.DefaultModel, &models, &h.ModelsRefreshedAt, &h.ErrorMessage); err != nil {
+		return nil, err
+	}
+	h.Status = api.HarnessAuthStatus(status)
+	h.ModelsRefreshedAt = utc(h.ModelsRefreshedAt)
+	if err := decode(authMethods, &h.AuthMethods); err != nil {
+		return nil, err
+	}
+	if err := decode(models, &h.Models); err != nil {
+		return nil, err
+	}
+	return &h, nil
 }
 
 const artifactColumns = `session_id, artifact_id, run_id, name, mime_type, size_bytes, sha256, status, created_at`

@@ -18,7 +18,7 @@ func timePtr(t *time.Time) *string {
 // SessionView is the API form of a session.
 func SessionView(s *store.Session) api.Session {
 	return api.Session{
-		SessionID: s.ID, ParentSessionID: strPtr(s.ParentID), Depth: int64(s.Depth), Profile: s.Profile, Status: s.Status,
+		SessionID: s.ID, ParentSessionID: strPtr(s.ParentID), Depth: int64(s.Depth), Profile: s.Profile, Harness: s.Harness, Model: strPtr(s.Model), Status: s.Status,
 		Workspace: s.Workspace, Lifecycle: s.Lifecycle, ActiveRunID: strPtr(s.ActiveRunID), LatestRunID: strPtr(s.LatestRunID),
 		PendingInterruptCount: int64(s.PendingInterruptCount), Usage: s.Usage, CreatedBy: s.CreatedBy,
 		CreatedAt: rfc3339(s.CreatedAt), StartedAt: timePtr(s.StartedAt), LastActivityAt: timePtr(s.LastActivityAt),

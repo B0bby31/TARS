@@ -8,6 +8,7 @@ TARS runs autonomous coding and operations agents on Kubernetes. Each session ru
 flowchart LR
     Client["Client (Web / Tauri)"]
     Orch["tars-orchestrator"]
+    Broker["tars-harness-broker"]
     PG[("PostgreSQL")]
     subgraph Sandbox["Session sandbox (one pod, one Kata VM)"]
         Brain["brain: runner + harness"]
@@ -23,6 +24,7 @@ flowchart LR
 
     Client -->|"REST + AG-UI SSE"| Orch
     Orch <--> PG
+    Orch -->|"auth + model probe"| Broker
     Brain -->|"outbound WebSocket, raw ACP"| Orch
     Client -.->|"live views"| Proxy
     Proxy -.-> Router
@@ -33,7 +35,8 @@ flowchart LR
 | Component | Namespace | Role | Today |
 | --- | --- | --- | --- |
 | [`tars-orchestrator`](./components/orchestrator.md) | `agent-orchestrator` | Stateless control plane. Serves the API and `/mcp`, drives harnesses over ACP, translates to AG-UI. | Built; run once on a cluster, from the chart. |
-| [Session sandbox](./components/session-sandbox.md) | `agent-sandboxes` | One per session: `brain` and `hands` containers sharing a workspace. | Built; run once on a cluster, without Kata. |
+| [`tars-harness-broker`](./components/harness-broker.md) | `agent-orchestrator` | Internal service for harness OAuth/API-key login and ephemeral ACP model probing. | Planned ([ADR 0020](./decisions/0020-harness-broker-auth-and-models.md)). |
+| [Session sandbox](./components/session-sandbox.md) | `agent-sandboxes` | One per session: `brain` and `hands` containers sharing a workspace. Target: unified Brain fetches credential and session bundle on claim ([ADR 0019](./decisions/0019-harness-agnostic-profiles-and-runner.md)). | Built; run once on a cluster, without Kata. |
 | [`tars-stream-proxy`](./components/stream-proxy.md) | `agent-orchestrator` | Verifies viewer tokens, forwards view-only streams. | New. |
 | PostgreSQL (CloudNativePG) | `agent-orchestrator` | The only durable store; coordinates replicas. | Exists; new schema. |
 | `agent-sandbox` controller, `sandbox-router` | `agent-sandbox-system` | Third-party. Manages sandboxes; the router carries live views. | Exists. |
@@ -45,6 +48,7 @@ flowchart LR
 | --- | --- | --- |
 | Client ↔ orchestrator | REST + AG-UI 1.0 over SSE | [api-spec.md](../api/api-spec.md), [ADR 0001](./decisions/0001-ag-ui-client-protocol.md) |
 | Orchestrator ↔ Brain | ACP over an outbound WebSocket | [ACP bridge](./protocols/acp-bridge.md) |
+| Orchestrator ↔ harness broker | Internal HTTP (bearer auth) | [Harness broker](./components/harness-broker.md) |
 | Brain ↔ Hands | MCP on `localhost` | [Hands](./components/hands.md) |
 | Brain ↔ workspace | Read-only mount | [ADR 0008](./decisions/0008-brain-reads-natively.md) |
 | Meta-Orchestrator Brain ↔ orchestrator | MCP at `/mcp` | [Control-plane MCP](./protocols/control-plane-mcp.md) |

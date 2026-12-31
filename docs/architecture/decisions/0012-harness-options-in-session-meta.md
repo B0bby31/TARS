@@ -1,5 +1,7 @@
 # 0012: Harness options travel in `session/new`
 
+> **Status:** Superseded by [ADR 0019](./0019-harness-agnostic-profiles-and-runner.md) once the harness-decoupling rebuild lands.
+
 ## Context
 
 ACP has no field for what a profile fixes about its harness: which built-in tools are on, which settings files are loaded, the policy. Each harness takes these its own way. Writing them into `$HOME` from a per-profile ConfigMap needs a `seed-home` step that knows every harness, and the orchestrator must know none.

@@ -75,6 +75,8 @@ func TestSkillPackJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func TestAgentProfileJSONRoundTrip(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","required":["risk_level","approved"],"properties":{"risk_level":{"type":"string"},"approved":{"type":"boolean"}}}`)
 
@@ -95,24 +97,27 @@ func TestAgentProfileJSONRoundTrip(t *testing.T) {
 				},
 				Spec: AgentProfileSpec{
 					Description: "Read-only security audit.",
-					Brain: BrainSpec{
-						Harness: "agy",
-						Image:   "ghcr.io/b0bby31/tars/agy-brain:latest",
-						Auth: &BrainAuthSpec{
-							SecretMount: &SecretMountAuth{SecretName: "agy-oauth-bundle"},
-						},
-						Effort: "high",
-						Skills: []SkillRef{
-							{SkillPackRef: "core-workflows", Path: "skills/security-review"},
-						},
+					Role:        "reviewer",
+					Skills: []SkillRef{
+						{SkillPackRef: "core-workflows", Path: "skills/security-review"},
 					},
 					PolicyFrom: &PolicyFromRef{
 						SkillPackRef: "local-policies",
 						Path:         "policies/security-reviewer.md",
 					},
+					Capabilities: &ProfileCapabilities{
+						WorkspaceRead: boolPtr(true),
+						WebTools:      boolPtr(false),
+						SlashCommands: boolPtr(false),
+					},
+					Defaults: &ProfileDefaults{
+						Harness: "claude",
+						Model:   "claude-sonnet-4-6",
+					},
+					AllowedHarnesses: []string{"claude", "agy"},
 					Hands: HandsSpec{
 						Provider:     "agent-sandbox",
-						Warmpool:     "agy-cluster-dev-pool-ro",
+						Warmpool:     "tars-session-readonly",
 						Namespace:    "agent-sandboxes",
 						WorkspaceDir: "/workspace/repo",
 						ReadOnly:     true,
@@ -120,6 +125,18 @@ func TestAgentProfileJSONRoundTrip(t *testing.T) {
 							"mcp(sandbox/read_file)",
 							"mcp(sandbox/list_files)",
 						},
+					},
+					Sandbox: &SandboxSpec{
+						WarmPool:  "tars-session-readonly",
+						LiveViews: []string{"terminal_pty"},
+						Hibernate: true,
+					},
+					Limits: &LimitsSpec{
+						DefaultRunTimeoutSeconds: 900,
+						MaxRunTimeoutSeconds:     3600,
+						DefaultIdleTTLSeconds:    120,
+						MaxIdleTTLSeconds:        600,
+						MaxLifetimeSeconds:       14400,
 					},
 					OutputSchema:   schema,
 					PromptTemplate: "{{prompt}}",
@@ -139,14 +156,13 @@ func TestAgentProfileJSONRoundTrip(t *testing.T) {
 				},
 				Spec: AgentProfileSpec{
 					Description: "Meta-orchestrator agent.",
-					Brain: BrainSpec{
-						Harness: "agy",
-						Image:   "ghcr.io/b0bby31/tars/agy-brain:latest",
-						Auth: &BrainAuthSpec{
-							SecretEnvRef: &SecretEnvRefAuth{SecretName: "anthropic-api-key"},
-						},
+					Role:        "orchestrator",
+					Policy:      "# Orchestrator Policy",
+					Capabilities: &ProfileCapabilities{
+						WorkspaceRead: boolPtr(false),
+						WebTools:      boolPtr(false),
+						SlashCommands: boolPtr(false),
 					},
-					Policy: "# Orchestrator Policy",
 					Hands: HandsSpec{
 						Provider:     "none",
 						AllowedTools: []string{"mcp(tars/*)"},

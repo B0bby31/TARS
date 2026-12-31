@@ -47,7 +47,7 @@ func (s stub) handler() http.Handler {
 		switch r.URL.Path {
 		case "/v1/capabilities":
 			caps := map[string]any{"sessions": false, "sessionTrees": false, "hibernation": false, "interrupts": false,
-				"workspaces": false, "artifacts": false, "historyEditing": s.historyEditing, "liveViews": []string{}}
+				"workspaces": false, "artifacts": false, "harnesses": false, "historyEditing": s.historyEditing, "liveViews": []string{}}
 			writeJSON(w, http.StatusOK, map[string]any{"apiVersion": "1", "backend": "stub", "version": "0", "eventProtocol": "ag-ui/1.0", "capabilities": caps})
 		case "/v1/profiles":
 			names := []string{"alpha", "beta", "gamma"}

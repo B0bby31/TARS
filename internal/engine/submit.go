@@ -16,6 +16,10 @@ import (
 // DefaultProfile is used by a request that names none.
 const DefaultProfile = "default"
 
+// DefaultHarness is used when neither the request, profile, nor engine config
+// names a harness.
+const DefaultHarness = "default"
+
 // idempotencyPath scopes Idempotency-Key records to their endpoint.
 const idempotencyPath = "POST /v1/sessions"
 
@@ -246,9 +250,25 @@ func (t *txn) createSession(principal string, req *Request) error {
 	if err != nil {
 		return err
 	}
+	harness := ""
+	if req.Options.Harness != nil && *req.Options.Harness != "" {
+		harness = *req.Options.Harness
+	} else if profile.Defaults != nil && profile.Defaults.Harness != "" {
+		harness = profile.Defaults.Harness
+	} else if t.e.cfg.DefaultHarness != "" {
+		harness = t.e.cfg.DefaultHarness
+	} else {
+		harness = DefaultHarness
+	}
+	model := ""
+	if req.Options.Model != nil && *req.Options.Model != "" {
+		model = *req.Options.Model
+	} else if profile.Defaults != nil && profile.Defaults.Model != "" {
+		model = profile.Defaults.Model
+	}
 	expires := t.now.Add(seconds(lifecycle.MaxLifetimeSeconds))
 	t.s = &store.Session{
-		ID: req.Input.ThreadID, Profile: name, Status: api.SessionStatusQueued, Lifecycle: lifecycle,
+		ID: req.Input.ThreadID, Profile: name, Harness: harness, Model: model, Status: api.SessionStatusQueued, Lifecycle: lifecycle,
 		CreatedBy: principal, CreatedAt: t.now, ExpiresAt: &expires, QueuedAt: &t.now,
 		ProfileSnapshot: snapshot, NextSeq: 1,
 	}
@@ -278,6 +298,12 @@ func (t *txn) checkExisting(req *Request) error {
 	o := req.Options
 	if o.Profile != nil && *o.Profile != s.Profile {
 		return invalid("forwardedProps.session.profile cannot change on an existing session (it is %q)", s.Profile)
+	}
+	if o.Harness != nil && *o.Harness != "" && *o.Harness != s.Harness {
+		return invalid("forwardedProps.session.harness cannot change on an existing session (it is %q)", s.Harness)
+	}
+	if o.Model != nil && *o.Model != "" && *o.Model != s.Model {
+		return invalid("forwardedProps.session.model cannot change on an existing session (it is %q)", s.Model)
 	}
 	if w := o.Workspace; w != nil {
 		if s.Workspace == nil || w.WorkspaceID != s.Workspace.WorkspaceID ||

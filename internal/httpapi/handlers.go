@@ -28,7 +28,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, _ *http.Request) error {
 		Backend: s.Backend, Version: s.Version, EventProtocol: "ag-ui/" + agui.ProtocolVersion,
 		Capabilities: api.CapabilitiesResponseCapabilities{
 			Sessions: true, SessionTrees: caps.SessionTrees, Hibernation: caps.Hibernation, Interrupts: caps.Interrupts,
-			Workspaces: caps.Workspaces, Artifacts: caps.Artifacts, HistoryEditing: false, LiveViews: views,
+			Workspaces: caps.Workspaces, Artifacts: caps.Artifacts, Harnesses: caps.Harnesses, HistoryEditing: false, LiveViews: views,
 		},
 	})
 	return nil

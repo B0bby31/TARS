@@ -62,6 +62,7 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		"PruneSessionKeys":     pruneSessionKeys,
 		"Artifacts":            artifacts,
 		"Views":                views,
+		"Harnesses":            harnesses,
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -79,6 +80,7 @@ func sessionRoundTrip(t *testing.T, st store.Store) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	later := now.Add(time.Hour)
 	create(t, st, "s", now, func(s *store.Session) {
+		s.Harness, s.Model = "claude", "claude-sonnet-4-6"
 		s.Workspace = &api.SessionWorkspace{WorkspaceID: "ws", Ref: "main"}
 		s.Usage = []agui.TokenUsage{{Model: "m", InputTokens: agui.Ptr(int64(3))}}
 		s.ExpiresAt, s.CreatedBy, s.ParentID, s.Depth = &later, "alex", "parent", 2
@@ -91,7 +93,8 @@ func sessionRoundTrip(t *testing.T, st store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Workspace == nil || got.Workspace.Ref != "main" || *got.Usage[0].InputTokens != 3 || !got.ExpiresAt.Equal(later) ||
+	if got.Harness != "claude" || got.Model != "claude-sonnet-4-6" ||
+		got.Workspace == nil || got.Workspace.Ref != "main" || *got.Usage[0].InputTokens != 3 || !got.ExpiresAt.Equal(later) ||
 		got.CreatedBy != "alex" || got.ParentID != "parent" || got.Depth != 2 || got.AttachGeneration != 4 || got.RunOrdinal != 2 ||
 		got.ErrorMessage != "boom" || got.Runtime["sandboxName"] != "x" || !got.CreatedAt.Equal(now) || got.NextSeq != 1 {
 		t.Fatalf("round trip lost something: %+v", got)
@@ -959,5 +962,75 @@ func views(t *testing.T, st store.Store) {
 	}
 	if v := got[1]; v.ID != "v2" || v.Status != store.ViewActive || v.Announced || v.Metadata["width"] != float64(1280) {
 		t.Errorf("second view: %+v", v)
+	}
+}
+
+func harnesses(t *testing.T, st store.Store) {
+	if _, err := st.GetHarness(ctx, "claude"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing harness get: %v", err)
+	}
+	if err := st.DeleteHarness(ctx, "claude"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing harness delete: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	claude := &store.HarnessRecord{
+		Harness:           "claude",
+		DisplayName:       "Claude Code",
+		Status:            api.HarnessAuthStatusAuthenticated,
+		AuthMethods:       []api.HarnessAuthMethod{api.HarnessAuthMethodApiKey, api.HarnessAuthMethodOauth},
+		DefaultModel:      "claude-sonnet-4-6",
+		Models:            []api.HarnessModel{{ModelID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6"}},
+		ModelsRefreshedAt: &now,
+	}
+	agy := &store.HarnessRecord{
+		Harness:     "agy",
+		DisplayName: "AGY",
+		Status:      api.HarnessAuthStatusUnauthenticated,
+		AuthMethods: []api.HarnessAuthMethod{api.HarnessAuthMethodOauth},
+	}
+	if err := st.PutHarness(ctx, claude); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutHarness(ctx, agy); err != nil {
+		t.Fatal(err)
+	}
+	// Mutating caller value after Put must not affect stored state.
+	claude.Status = api.HarnessAuthStatusError
+	got, err := st.GetHarness(ctx, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != api.HarnessAuthStatusAuthenticated || got.DisplayName != "Claude Code" ||
+		got.DefaultModel != "claude-sonnet-4-6" || len(got.AuthMethods) != 2 || len(got.Models) != 1 ||
+		got.Models[0].ModelID != "claude-sonnet-4-6" || got.ModelsRefreshedAt == nil || !got.ModelsRefreshedAt.Equal(now) {
+		t.Fatalf("GetHarness(claude) = %+v", got)
+	}
+	// Mutating returned value must not affect stored state.
+	got.Models[0].Name = "tampered"
+	again, err := st.GetHarness(ctx, "claude")
+	if err != nil || again.Models[0].Name != "Claude Sonnet 4.6" {
+		t.Fatalf("returned harness aliases stored state: %+v, %v", again, err)
+	}
+	list, err := st.ListHarnesses(ctx)
+	if err != nil || len(list) != 2 || list[0].Harness != "agy" || list[1].Harness != "claude" {
+		t.Fatalf("ListHarnesses = %+v, %v", list, err)
+	}
+	// Upsert updates existing record.
+	updated := again.Clone()
+	updated.Status = api.HarnessAuthStatusExpired
+	updated.ErrorMessage = "token expired"
+	updated.Models = nil
+	if err := st.PutHarness(ctx, updated); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.GetHarness(ctx, "claude")
+	if err != nil || got.Status != api.HarnessAuthStatusExpired || got.ErrorMessage != "token expired" || len(got.Models) != 0 {
+		t.Fatalf("after upsert: %+v, %v", got, err)
+	}
+	if err := st.DeleteHarness(ctx, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetHarness(ctx, "claude"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("after delete: %v", err)
 	}
 }

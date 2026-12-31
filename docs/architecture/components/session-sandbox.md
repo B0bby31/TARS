@@ -4,6 +4,8 @@ Every session that holds compute runs in one `agent-sandbox` `Sandbox`: one pod 
 
 **Today:** built (`internal/runtime/kube`, `deploy/sandboxes/`, `build/session-brain.Dockerfile`) and tested against fake Kubernetes clients with real relay and harness processes. On a cluster it has run one `agy` session from the chart, under runc; **it has not run under Kata** ([open question 6](../open-questions.md#6-what-has-not-run-on-a-cluster)).
 
+**Target ([ADR 0019](../decisions/0019-harness-agnostic-profiles-and-runner.md)):** warm pools are harness-agnostic and shared across profiles and harnesses. They fix only the Hands shape, read-only mode, persistence, live views, and network policy labels. Model credential Secrets move out of `agent-sandboxes` into `agent-orchestrator`; the Brain fetches only the chosen harness's credential and the session's policy/skills bundle on claim. Persistent pools mount one neutral PVC (`/var/lib/tars/state`), and `tars-brain-runner` symlinks the chosen harness's session subdirectory into it.
+
 ## The pod
 
 | Part | Mounted in | Purpose |
@@ -47,7 +49,7 @@ The left column is the trust cost of this design; see [trust boundaries](../secu
 
 A warm pod exists before its session, and `agent-sandbox` forces a cold start if a claim injects environment or volumes. So:
 
-- **One template and pool per profile,** whatever the workspace, created by the operator. Images, policy, skills and tool restrictions are fixed in the template. A profile whose pool is missing is reported as not runnable.
+- **Today:** one template and pool per profile, created by the operator; images, policy, skills and tool restrictions are fixed in the template. **Target ([ADR 0019](../decisions/0019-harness-agnostic-profiles-and-runner.md)):** one template and pool per Hands/runtime shape (worker, readonly, lead, desktop, resumable), shared across harness-agnostic `AgentProfile`s and all harnesses; policy, skills, and the chosen harness's credential are fetched on claim. A profile whose pool is missing is reported as not runnable.
 - **Nothing session-specific is mounted,** including the repository and its token. The workspace is cloned after the claim; the prompt travels in ACP; a Meta-Orchestrator's `/mcp` token is passed in `session/new`.
 - **Each container authenticates as its pod.** The orchestrator validates the service account token against the Kubernetes API and maps pod to claim to session.
 
