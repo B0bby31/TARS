@@ -127,12 +127,15 @@ func (p *Profiles) Sandbox(name string) (Sandbox, bool) {
 }
 
 func sandboxOf(spec *v1alpha1.AgentProfile) Sandbox {
-	out := Sandbox{Hands: spec.Spec.Hands.Provider != "none"}
+	out := Sandbox{
+		Hands:  spec.Spec.Hands.Provider != "none",
+		Policy: spec.Spec.Policy,
+	}
 	if spec.Spec.Sandbox != nil {
 		out.WarmPool = spec.Spec.Sandbox.WarmPool
 	}
-	if meta := spec.Spec.Brain.SessionMeta; len(meta) > 0 && string(meta) != "null" {
-		out.SessionMeta = string(meta)
+	if spec.Spec.Capabilities != nil {
+		out.Capabilities = *spec.Spec.Capabilities
 	}
 	return out
 }
@@ -152,13 +155,23 @@ func (p *Profiles) UsesWorkspace(name string) bool {
 
 func (p *Profiles) convert(in *v1alpha1.AgentProfile) api.Profile {
 	spec := in.Spec
+	role := spec.Role
+	if role == "" {
+		role = "agent"
+	}
 	out := api.Profile{
 		Name: in.Metadata.Name, Description: spec.Description, Limits: DefaultLimits,
 		Capabilities: agui.AgentCapabilities{
-			Identity:  &agui.IdentityCapabilities{Name: in.Metadata.Name, Type: spec.Brain.Harness},
+			Identity:  &agui.IdentityCapabilities{Name: in.Metadata.Name, Type: role},
 			Transport: &agui.TransportCapabilities{Streaming: agui.Ptr(true)},
 		},
 		Orchestration: api.ProfileOrchestration{AllowedChildProfiles: []string{}},
+	}
+	if len(spec.AllowedHarnesses) > 0 {
+		out.AllowedHarnesses = append([]string(nil), spec.AllowedHarnesses...)
+	}
+	if d := spec.Defaults; d != nil {
+		out.Defaults = &api.ProfileDefaults{Harness: d.Harness, Model: d.Model}
 	}
 	if o := spec.Orchestration; o != nil {
 		out.Orchestration.AllowSpawn = o.AllowSpawn

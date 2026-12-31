@@ -17,9 +17,9 @@ spec:
       served: true
       storage: true
       additionalPrinterColumns:
-        - name: Harness
+        - name: Pool
           type: string
-          jsonPath: .spec.brain.harness
+          jsonPath: .spec.sandbox.warmPool
         - name: Provider
           type: string
           jsonPath: .spec.hands.provider
@@ -41,58 +41,48 @@ spec:
             spec:
               type: object
               required:
-                - brain
                 - hands
               properties:
                 description:
                   type: string
-                brain:
+                role:
+                  description: Harness-agnostic role reported as capabilities.identity.type (for example coding-agent, reviewer, orchestrator).
+                  type: string
+                skills:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - skillPackRef
+                      - path
+                    properties:
+                      skillPackRef:
+                        type: string
+                      path:
+                        type: string
+                capabilities:
+                  description: Harness-agnostic Brain tool restrictions applied at runtime.
                   type: object
-                  required:
-                    - harness
-                    - image
+                  properties:
+                    workspaceRead:
+                      type: boolean
+                    webTools:
+                      type: boolean
+                    slashCommands:
+                      type: boolean
+                defaults:
+                  description: Default harness and model for sessions using this profile when omitted.
+                  type: object
                   properties:
                     harness:
                       type: string
-                    image:
-                      type: string
-                    auth:
-                      type: object
-                      properties:
-                        secretMount:
-                          type: object
-                          required:
-                            - secretName
-                          properties:
-                            secretName:
-                              type: string
-                        secretEnvRef:
-                          type: object
-                          required:
-                            - secretName
-                          properties:
-                            secretName:
-                              type: string
                     model:
                       type: string
-                    effort:
-                      type: string
-                    sessionMeta:
-                      description: Sent to the harness as _meta of ACP session/new, unread by the orchestrator.
-                      type: object
-                      x-kubernetes-preserve-unknown-fields: true
-                    skills:
-                      type: array
-                      items:
-                        type: object
-                        required:
-                          - skillPackRef
-                          - path
-                        properties:
-                          skillPackRef:
-                            type: string
-                          path:
-                            type: string
+                allowedHarnesses:
+                  description: Optional allowlist of harnesses permitted for this profile.
+                  type: array
+                  items:
+                    type: string
                 policy:
                   type: string
                 policyFrom:

@@ -179,6 +179,10 @@ func checkCapabilityGating(ctx context.Context, e *Env) error {
 	}
 	session := "/v1/sessions/" + unknownID
 	endpoints := []gated{
+		{!caps.Harnesses, "harnesses", http.MethodGet, "/v1/harnesses"},
+		{!caps.Harnesses, "harnesses", http.MethodPost, "/v1/harnesses/claude/login"},
+		{!caps.Harnesses, "harnesses", http.MethodDelete, "/v1/harnesses/claude/auth"},
+		{!caps.Harnesses, "harnesses", http.MethodPost, "/v1/harnesses/claude/models/refresh"},
 		{!caps.Workspaces, "workspaces", http.MethodGet, "/v1/workspaces"},
 		{!caps.Interrupts, "interrupts", http.MethodGet, "/v1/interrupts"},
 		{!caps.SessionTrees, "sessionTrees", http.MethodGet, session + "/tree"},

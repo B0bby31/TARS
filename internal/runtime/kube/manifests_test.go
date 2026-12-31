@@ -204,9 +204,11 @@ func TestSessionManifests(t *testing.T) {
 		if want := map[bool]string{true: "true", false: "false"}[p.Spec.Hands.ReadOnly]; hnd != nil && env(hnd, "HANDS_READ_ONLY") != want {
 			t.Errorf("profile %s: hands.readOnly is %v but its template sets HANDS_READ_ONLY=%s", name, p.Spec.Hands.ReadOnly, env(hnd, "HANDS_READ_ONLY"))
 		}
-		var meta map[string]any
-		if err := json.Unmarshal(p.Spec.Brain.SessionMeta, &meta); err != nil || meta == nil {
-			t.Errorf("profile %s: brain.sessionMeta is not an object", name)
+		if strings.TrimSpace(p.Spec.Policy) == "" {
+			t.Errorf("profile %s: spec.policy must be set", name)
+		}
+		if p.Spec.Capabilities == nil {
+			t.Errorf("profile %s: spec.capabilities must be set", name)
 		}
 		if l := p.Spec.Limits; l == nil || l.MaxIdleTTLSeconds == 0 {
 			t.Errorf("profile %s: set limits.maxIdleTtlSeconds; an idle session holds a sandbox", name)

@@ -17,6 +17,7 @@ const (
 	CodeInterruptExpired      = "INTERRUPT_EXPIRED"
 	CodeCursorExpired         = "CURSOR_EXPIRED"
 	CodeProfileNotRunnable    = "PROFILE_NOT_RUNNABLE"
+	CodeHarnessNotAuthenticated = "HARNESS_NOT_AUTHENTICATED"
 	CodeConcurrencyLimit      = "CONCURRENCY_LIMIT"
 	CodeCapabilityUnsupported = "CAPABILITY_UNSUPPORTED"
 	CodeInternalError         = "INTERNAL_ERROR"

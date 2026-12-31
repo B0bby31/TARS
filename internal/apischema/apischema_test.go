@@ -37,7 +37,7 @@ func TestValidateComponent(t *testing.T) {
 	if err := c.ValidateComponent("ErrorEnvelope", []byte(`{"error":{"code":"NOT_FOUND"}}`)); err == nil {
 		t.Fatal("an envelope without a message must fail")
 	}
-	if err := c.ValidateComponent("CapabilitiesResponse", []byte(`{"apiVersion":"1","backend":"x","version":"1","eventProtocol":"ag-ui/1.0","capabilities":{"sessions":true,"sessionTrees":false,"hibernation":false,"interrupts":false,"workspaces":false,"artifacts":false,"historyEditing":true,"liveViews":[]}}`)); err == nil {
+	if err := c.ValidateComponent("CapabilitiesResponse", []byte(`{"apiVersion":"1","backend":"x","version":"1","eventProtocol":"ag-ui/1.0","capabilities":{"sessions":true,"sessionTrees":false,"hibernation":false,"interrupts":false,"workspaces":false,"artifacts":false,"harnesses":false,"historyEditing":true,"liveViews":[]}}`)); err == nil {
 		t.Fatal("historyEditing: true must fail")
 	}
 }

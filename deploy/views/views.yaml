@@ -336,20 +336,15 @@ metadata:
   namespace: agent-orchestrator
 spec:
   description: "Works in the workspace with a browser on a screen that can be watched."
-  brain:
-    harness: claude
-    image: ghcr.io/b0bby31/tars/session-brain:latest
-    sessionMeta:
-      systemPrompt:
-        append: |
-          You work on the repository in the current directory. Read and search it with your own tools.
-          Change files, run commands and use git only through the `hands` MCP tools.
-          Commands run on a desktop: start `chromium $CHROMIUM_FLAGS <url> &` to open a page on its screen.
-      claudeCode:
-        options:
-          tools: ["Read", "Grep", "Glob"]
-          settingSources: []
-          strictMcpConfig: true
+  role: browser-agent
+  policy: |
+    You work on the repository in the current directory. Read and search it with your own tools.
+    Change files, run commands and use git only through the `hands` MCP tools.
+    Commands run on a desktop: start `chromium $CHROMIUM_FLAGS <url> &` to open a page on its screen.
+  capabilities:
+    workspaceRead: true
+    webTools: false
+    slashCommands: false
   hands:
     provider: agent-sandbox
   sandbox:

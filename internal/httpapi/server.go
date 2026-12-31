@@ -85,6 +85,14 @@ func (s *Server) Handler() http.Handler {
 	}
 	route("GET /v1/capabilities", s.getCapabilities)
 	route("GET /v1/profiles", s.listProfiles)
+	harnessNotImplemented := func(http.ResponseWriter, *http.Request) error {
+		return engine.Errorf(http.StatusNotImplemented, api.CodeCapabilityUnsupported, "harnesses is not supported by this backend")
+	}
+	route("GET /v1/harnesses", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
+	route("POST /v1/harnesses/{harness}/login", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
+	route("POST /v1/harnesses/{harness}/login/{loginId}/complete", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
+	route("DELETE /v1/harnesses/{harness}/auth", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
+	route("POST /v1/harnesses/{harness}/models/refresh", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
 	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", s.listWorkspaces))
 	route("GET /v1/interrupts", gated(caps.Interrupts, "interrupts", s.listInterrupts))
 	route("GET /v1/events", s.fleetEvents)

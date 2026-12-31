@@ -31,6 +31,8 @@ type Session struct {
 	ParentID              string
 	Depth                 int
 	Profile               string
+	Harness               string
+	Model                 string
 	Status                api.SessionStatus
 	Workspace             *api.SessionWorkspace
 	Lifecycle             api.Lifecycle
@@ -233,6 +235,19 @@ type Artifact struct {
 	CreatedAt time.Time
 }
 
+// HarnessRecord is one row of harness_catalog: auth status and dynamically
+// discovered models for a harness. It holds no credentials.
+type HarnessRecord struct {
+	Harness           string
+	DisplayName       string
+	Status            api.HarnessAuthStatus
+	AuthMethods       []api.HarnessAuthMethod
+	DefaultModel      string
+	Models            []api.HarnessModel
+	ModelsRefreshedAt *time.Time
+	ErrorMessage      string
+}
+
 // FleetEvent is one row of the fleet feed. Payload is the complete data
 // object, including seq.
 type FleetEvent struct {
@@ -399,6 +414,15 @@ type Store interface {
 	// FleetWatermark returns the highest assigned fleet sequence number and
 	// the highest one removed by retention.
 	FleetWatermark(ctx context.Context) (head, prunedThrough int64, err error)
+
+	// GetHarness returns the catalog record for name, or ErrNotFound.
+	GetHarness(ctx context.Context, name string) (*HarnessRecord, error)
+	// ListHarnesses returns all catalog records ordered by harness name ascending.
+	ListHarnesses(ctx context.Context) ([]*HarnessRecord, error)
+	// PutHarness inserts or updates a catalog record.
+	PutHarness(ctx context.Context, h *HarnessRecord) error
+	// DeleteHarness removes a catalog record, or returns ErrNotFound.
+	DeleteHarness(ctx context.Context, name string) error
 
 	// Prune applies the retention policy. Pruned events advance their
 	// session's PrunedThroughSeq, and pruned fleet events the fleet's.
