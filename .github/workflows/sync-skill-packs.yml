@@ -44,23 +44,18 @@ jobs:
     name: Validate Skill Pack Manifests
     if: github.repository == 'B0bby31/TARS' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'B0bby31/TARS')
     runs-on: galaxy-tars
+    container: golang:1.26-bookworm
     outputs:
       packs: ${{ steps.list.outputs.packs }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: false
-
       - name: Cache Go modules and build
         uses: actions/cache@v4
         with:
           path: |
-            ~/go/pkg/mod
+            /go/pkg/mod
             ~/.cache/go-build
           key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
@@ -70,6 +65,8 @@ jobs:
         run: go run ./cmd/tars-skillpack validate
 
       - name: Test skillpack stager
+        env:
+          CGO_ENABLED: "1"
         run: go test -race -v ./internal/skillpack/...
 
       - name: List packs
