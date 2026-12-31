@@ -11,6 +11,7 @@ TARS assumes the agent can be prompt-injected and that any code it runs may be h
 | Harness and model output | **Untrusted.** |
 | Hands and everything it runs | **Untrusted.** |
 | `tars-stream-proxy` | Trusted code that holds nothing. |
+| `tars-harness-broker` *(planned)* | Trusted with transient login/probe credentials only; holds no DB, K8s, workspace, or signing-key access. Runs untrusted harness binaries in isolated temp dirs. |
 | API clients | Authenticated; not trusted with infrastructure fields. |
 
 Two rules follow:
@@ -37,7 +38,7 @@ The container boundary separates filesystems, Secrets, processes and users. The 
 - **A guest-kernel exploit crosses the boundary** and yields the model credential and attach credential. Accepted, provided the credential is low-value and rotatable and the guest kernel is kept patched.
 - **The workspace is a channel.** The one attack that follows is the [symlink path](./credentials.md#the-symlink-path).
 
-The model credential Secret lives in `agent-sandboxes`, and any pod spec there can mount it. Who may change sandbox templates is therefore who may reach it. Repository tokens are kept in `agent-orchestrator` and handed out [per session](./credentials.md#repository-token).
+The model credential Secret currently lives in `agent-sandboxes`, and any pod spec there can mount it. Who may change sandbox templates is therefore who may reach it. In the target design ([ADR 0019](../decisions/0019-harness-agnostic-profiles-and-runner.md)), model credentials move to `agent-orchestrator` and are issued per claimed pod via `/internal/harness-credential`, matching repository tokens. Repository tokens are kept in `agent-orchestrator` and handed out [per session](./credentials.md#repository-token).
 
 ## What is not protected
 
@@ -55,6 +56,7 @@ The model credential Secret lives in `agent-sandboxes`, and any pod spec there c
 | Session sandbox | The node on Hands' port `8000`, for its readiness probe; with live views, `sandbox-router` on the view port `8001`. | DNS, `world:443`, orchestrator `8081`, and the object store when it is in the cluster (`networkPolicies.artifactStore` in the chart; no rule in `deploy/`). |
 | Meta-Orchestrator sandbox | As above. | As above, plus orchestrator `8080` for `/mcp`. |
 | `tars-stream-proxy` | Ingress controller. | `sandbox-router`, DNS. |
+| `tars-harness-broker` *(planned)* | `tars-orchestrator` on internal port `8083`. | DNS, `world:443` (model providers & OAuth). **Nothing towards DB, K8s API, or sandboxes.** |
 | Anything else in `agent-sandboxes` | Denied. | Denied. |
 
 The default deny means a mislabelled pod gets no access instead of unrestricted access.

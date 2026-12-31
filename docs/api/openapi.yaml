@@ -43,6 +43,7 @@ tags:
   - name: Runs
   - name: Views
   - name: Artifacts
+  - name: Harnesses
 
 paths:
   /capabilities:
@@ -95,6 +96,148 @@ paths:
               schema:
                 $ref: "#/components/schemas/WorkspaceList"
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /harnesses:
+    get:
+      tags: [Harnesses]
+      operationId: listHarnesses
+      summary: List supported harnesses, auth status, and dynamically discovered models.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      responses:
+        "200":
+          description: Supported harnesses and their model catalogs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HarnessList"
+        "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /harnesses/{harness}/login:
+    post:
+      tags: [Harnesses]
+      operationId: loginHarness
+      summary: Authenticate a harness directly or start an interactive 2-step OAuth flow.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      parameters:
+        - name: harness
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HarnessLoginRequest"
+      responses:
+        "200":
+          description: Direct credential login succeeded.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HarnessLoginResponse"
+        "202":
+          description: Interactive 2-step OAuth login started; complete via `/login/{loginId}/complete`.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HarnessLoginResponse"
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /harnesses/{harness}/login/{loginId}/complete:
+    post:
+      tags: [Harnesses]
+      operationId: completeHarnessLogin
+      summary: Complete a pending interactive OAuth login for a harness.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      parameters:
+        - name: harness
+          in: path
+          required: true
+          schema: { type: string }
+        - name: loginId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HarnessLoginCompleteRequest"
+      responses:
+        "200":
+          description: OAuth login completed, credentials stored, and models refreshed.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HarnessLoginResponse"
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /harnesses/{harness}/auth:
+    delete:
+      tags: [Harnesses]
+      operationId: logoutHarness
+      summary: Clear stored credentials and cached models for a harness.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      parameters:
+        - name: harness
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204":
+          description: Credentials and cached models cleared.
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /harnesses/{harness}/models/refresh:
+    post:
+      tags: [Harnesses]
+      operationId: refreshHarnessModels
+      summary: Re-probe an authenticated harness over ACP and refresh its model catalog.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      parameters:
+        - name: harness
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated harness with refreshed models.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Harness"
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
 
@@ -726,6 +869,7 @@ components:
         | `INTERRUPT_EXPIRED` | 410 |
         | `CURSOR_EXPIRED` | 410 |
         | `PROFILE_NOT_RUNNABLE` | 422 |
+        | `HARNESS_NOT_AUTHENTICATED` | 422 |
         | `CONCURRENCY_LIMIT` | 429 |
         | `INTERNAL_ERROR` | 500 |
         | `CAPABILITY_UNSUPPORTED` | 501 |
@@ -744,6 +888,7 @@ components:
         - INTERRUPT_EXPIRED
         - CURSOR_EXPIRED
         - PROFILE_NOT_RUNNABLE
+        - HARNESS_NOT_AUTHENTICATED
         - CONCURRENCY_LIMIT
         - INTERNAL_ERROR
         - CAPABILITY_UNSUPPORTED
@@ -795,6 +940,7 @@ components:
             interrupts: { type: boolean }
             workspaces: { type: boolean }
             artifacts: { type: boolean }
+            harnesses: { type: boolean }
             historyEditing:
               description: Reserved; MUST be `false` in v1.
               type: boolean
@@ -882,6 +1028,86 @@ components:
         nextCursor: { type: string }
 
     # ------------------------------------------------------------------
+    # Harnesses & Models
+    # ------------------------------------------------------------------
+    HarnessAuthStatus:
+      type: string
+      enum: [authenticated, unauthenticated, expired, error]
+
+    HarnessAuthMethod:
+      type: string
+      enum: [api_key, oauth]
+
+    HarnessLoginStatus:
+      type: string
+      enum: [authenticated, pending]
+
+    HarnessModel:
+      type: object
+      required: [modelId, name]
+      properties:
+        modelId: { type: string }
+        name: { type: string }
+        description: { type: string }
+
+    Harness:
+      type: object
+      required: [harness, status, authMethods, models]
+      properties:
+        harness: { type: string }
+        displayName: { type: string }
+        status: { $ref: "#/components/schemas/HarnessAuthStatus" }
+        authMethods:
+          type: array
+          items: { $ref: "#/components/schemas/HarnessAuthMethod" }
+        defaultModel: { type: [string, "null"] }
+        models:
+          type: array
+          items: { $ref: "#/components/schemas/HarnessModel" }
+        modelsRefreshedAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        errorMessage: { type: [string, "null"] }
+
+    HarnessList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Harness" }
+
+    HarnessLoginRequest:
+      type: object
+      required: [method]
+      properties:
+        method: { $ref: "#/components/schemas/HarnessAuthMethod" }
+        apiKey: { type: string }
+        token: { type: string }
+        redirectUri: { type: string }
+
+    HarnessLoginResponse:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: "#/components/schemas/HarnessLoginStatus" }
+        loginId: { type: string }
+        authUrl: { type: string }
+        expiresAt:
+          anyOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        instructions: { type: string }
+        harness: { $ref: "#/components/schemas/Harness" }
+
+    HarnessLoginCompleteRequest:
+      type: object
+      properties:
+        code: { type: string }
+        callbackUrl: { type: string }
+
+    # ------------------------------------------------------------------
     # Sessions
     # ------------------------------------------------------------------
     SessionStatus:
@@ -937,6 +1163,8 @@ components:
             - { type: "null" }
         depth: { type: integer, minimum: 0 }
         profile: { type: string }
+        harness: { type: string }
+        model: { type: string }
         status: { $ref: "#/components/schemas/SessionStatus" }
         workspace:
           description: Omitted for profiles that do not operate on a codebase.
@@ -1001,6 +1229,8 @@ components:
       type: [object, "null"]
       properties:
         profile: { type: [string, "null"] }
+        harness: { type: [string, "null"] }
+        model: { type: [string, "null"] }
         workspace:
           type: [object, "null"]
           required: [workspaceId]

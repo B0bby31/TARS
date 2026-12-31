@@ -132,6 +132,7 @@ Canonical error codes:
 | `410` | `INTERRUPT_EXPIRED` | Resumed with `status: "resolved"` against an interrupt whose `expiresAt` has passed (must use `"cancelled"`). |
 | `410` | `CURSOR_EXPIRED` | `Last-Event-ID` or `afterSeq` is older than the earliest retained sequence (`afterSeq > 0 && afterSeq < prunedThroughSeq`; `details` includes `prunedThroughSeq`). |
 | `422` | `PROFILE_NOT_RUNNABLE` | Profile exists but cannot currently be scheduled or run. |
+| `422` | `HARNESS_NOT_AUTHENTICATED` | Requested harness is supported by this backend but has no active login. |
 | `429` | `CONCURRENCY_LIMIT` | Hard admission limit exceeded (e.g., max queue depth, max active sessions per principal, or parent `maxChildren`); normal slot contention queues with `status: "queued"`. |
 | `501` | `CAPABILITY_UNSUPPORTED` | Requested endpoint or lifecycle option is disabled in `GET /v1/capabilities`. |
 | `500` | `INTERNAL_ERROR` | Unexpected backend error. |
@@ -162,6 +163,7 @@ Allows a client to discover what a backend supports at connection time without h
     "interrupts": true,
     "workspaces": true,
     "artifacts": true,
+    "harnesses": true,
     "historyEditing": false,
     "liveViews": ["vnc", "terminal_pty"]
   }
@@ -171,7 +173,8 @@ Allows a client to discover what a backend supports at connection time without h
 - `backend`: Opaque backend identifier string (for example, `"remote-sandbox"` or `"local-daemon"`). Frontends SHOULD gate behavior on `capabilities` flags rather than branching on `backend`.
 - **Baseline AG-UI HTTP-SSE:** Direct AG-UI 1.0 HTTP-SSE streaming (`Accept: text/event-stream` on `POST /v1/sessions`) is required on all conformant v1 backends.
 - **Reserved capability:** `historyEditing` is reserved for a future specification revision and **MUST be `false` in v1**.
-- **Uniform capability enforcement:** Whenever a capability flag is `false` (or `liveViews` is empty), invoking the corresponding endpoint or lifecycle option MUST return **`501 CAPABILITY_UNSUPPORTED`** (for example: `GET /v1/workspaces` when `workspaces: false`, `lifecycle.onIdle: "hibernate"` when `hibernation: false`, `/views` when `liveViews` is `[]`, or `/artifacts` when `artifacts: false`).
+- **Optional additive capability:** `harnesses` is optional in v1; when `false` or absent, `/v1/harnesses*` endpoints return `501 CAPABILITY_UNSUPPORTED`.
+- **Uniform capability enforcement:** Whenever a capability flag is `false` (or `liveViews` is empty), invoking the corresponding endpoint or lifecycle option MUST return **`501 CAPABILITY_UNSUPPORTED`** (for example: `GET /v1/workspaces` when `workspaces: false`, `lifecycle.onIdle: "hibernate"` when `hibernation: false`, `/views` when `liveViews` is `[]`, `/artifacts` when `artifacts: false`, or `/v1/harnesses*` when `harnesses` is `false` or absent).
 
 ### 3.2 `Profile` (`GET /v1/profiles`)
 
@@ -279,6 +282,8 @@ A `Session` is an AG-UI 1.0 thread: its `sessionId` **is** the AG-UI `threadId` 
   "parentSessionId": "sess_01JQ8X61A0000001",
   "depth": 1,
   "profile": "e2e-browser",
+  "harness": "claude",
+  "model": "claude-sonnet-4-6",
   "status": "running",
   "workspace": {
     "workspaceId": "ws_checkout_app",
@@ -321,6 +326,7 @@ A `Session` is an AG-UI 1.0 thread: its `sessionId` **is** the AG-UI `threadId` 
 ```
 
 - `workspace`: Optional. Omitted for profiles that do not operate on a codebase (e.g., orchestrators or standalone research/browser agents).
+- `harness`, `model`: Optional. The resolved harness and model selected for the session at creation (fixed for the session's lifetime).
 - `runtime`: Optional opaque map for backend-specific diagnostic identifiers (never required by the client).
 
 #### Lifecycle Clocks (`lifecycle`)
@@ -504,6 +510,66 @@ When the client is ready to connect to the media stream, it calls `POST /v1/sess
 }
 ```
 
+### 3.10 `Harness` & Login Schemas (`GET /v1/harnesses`)
+
+Reports supported agent harnesses, their authentication state, and the models loaded dynamically from logged-in harnesses:
+
+```json
+{
+  "harness": "claude",
+  "displayName": "Claude Code",
+  "status": "authenticated",
+  "authMethods": ["api_key", "oauth"],
+  "defaultModel": "claude-sonnet-4-6",
+  "models": [
+    {
+      "modelId": "claude-sonnet-4-6",
+      "name": "Claude Sonnet 4.6",
+      "description": "Balanced coding and reasoning model."
+    }
+  ],
+  "modelsRefreshedAt": "2026-12-31T09:30:00Z",
+  "errorMessage": null
+}
+```
+
+- `status`: `"authenticated" | "unauthenticated" | "expired" | "error"`. Unauthenticated harnesses return `models: []`.
+- `authMethods`: Supported login methods for the harness (`"api_key"`, `"oauth"`).
+- `defaultModel`: Default model reported by the harness when authenticated, or `null`.
+- `models`: Models discovered dynamically from the harness's ACP session handshake.
+
+Login request (`POST /v1/harnesses/{harness}/login`):
+
+```json
+{
+  "method": "api_key",
+  "apiKey": "sk-ant-..."
+}
+```
+
+For `"oauth"`, omit `apiKey`/`token` (optionally supply `redirectUri`). A direct login returns `200 OK` with `status: "authenticated"` and the updated `harness`; an interactive 2-step OAuth login returns `202 Accepted` (`Cache-Control: no-store`):
+
+```json
+{
+  "status": "pending",
+  "loginId": "login_01JQ8X91ABCD",
+  "authUrl": "https://auth.example.com/oauth/authorize?...",
+  "expiresAt": "2026-12-31T09:40:00Z",
+  "instructions": "Open authUrl in your browser and paste the authorization code or callback URL."
+}
+```
+
+Completion request (`POST /v1/harnesses/{harness}/login/{loginId}/complete`):
+
+```json
+{
+  "code": "4/0AY0e-g7...",
+  "callbackUrl": "http://localhost:1455/callback?code=..."
+}
+```
+
+Supply either `code` or `callbackUrl`. On success returns `200 OK` (`Cache-Control: no-store`) with `status: "authenticated"` and the refreshed `harness` (including discovered `models`).
+
 ---
 
 ## 4. Endpoint Reference
@@ -586,6 +652,8 @@ Strict **AG-UI 1.0 `RunAgentInput`** endpoint that creates a session (if `thread
   "forwardedProps": {
     "session": {
       "profile": "e2e-browser",
+      "harness": "claude",
+      "model": "claude-sonnet-4-6",
       "workspace": {
         "workspaceId": "ws_checkout_app",
         "ref": "main",
@@ -602,11 +670,11 @@ Strict **AG-UI 1.0 `RunAgentInput`** endpoint that creates a session (if `thread
 }
 ```
 
-- **Session options (`forwardedProps.session`):** `forwardedProps` is AG-UI's application-defined channel, so this API reads only the single reserved key `session` (`{ profile?, workspace?, lifecycle? }`) and never interprets any other key; the whole of `forwardedProps` is still passed through to the agent untouched.
+- **Session options (`forwardedProps.session`):** `forwardedProps` is AG-UI's application-defined channel, so this API reads only the single reserved key `session` (`{ profile?, harness?, model?, workspace?, lifecycle? }`) and never interprets any other key; the whole of `forwardedProps` is still passed through to the agent untouched.
 - **Upsert-by-`threadId` & default fallback rules:**
   - `threadId` MUST match `^[A-Za-z0-9._-]{1,128}$` (`422 INVALID_INPUT` otherwise) and becomes the session's `sessionId`.
-  - **New `threadId`:** Auto-creates the `Session` (`sessionId = threadId`) and starts `runId`. An omitted `forwardedProps`, or a `forwardedProps.session` or any of its `profile`, `workspace`, or `lifecycle` members that is omitted or `null`, falls back to the backend's configured defaults (`default` profile, default workspace, and default lifecycle). `forwardedProps` itself MUST NOT be `null` (AG-UI 1.0 forbids it; `422 INVALID_INPUT`).
-  - **Existing `threadId`:** Starts `runId` as the next run on the existing session (or resumes an interrupted run when `resume` is present); see the validation rules below. Session options are fixed at creation: supplying a different `profile`, `workspace`, or `lifecycle` in `forwardedProps.session` on an already-existing session returns `422 INVALID_INPUT` (omitting them or repeating the original values is allowed, so a stock client configured with a static `forwardedProps.session` works on every turn). A `threadId` that belongs to a session the caller may not access returns `403 FORBIDDEN`; clients SHOULD generate unguessable IDs (UUID or ULID).
+  - **New `threadId`:** Auto-creates the `Session` (`sessionId = threadId`) and starts `runId`. An omitted `forwardedProps`, or a `forwardedProps.session` or any of its `profile`, `harness`, `model`, `workspace`, or `lifecycle` members that is omitted or `null`, falls back to the backend's or profile's configured defaults (`default` profile, default authenticated harness and its `defaultModel`, default workspace, and default lifecycle). `forwardedProps` itself MUST NOT be `null` (AG-UI 1.0 forbids it; `422 INVALID_INPUT`). Selecting an unauthenticated harness returns `422 HARNESS_NOT_AUTHENTICATED`; selecting an unknown harness or a model not advertised for that harness returns `422 INVALID_INPUT`.
+  - **Existing `threadId`:** Starts `runId` as the next run on the existing session (or resumes an interrupted run when `resume` is present); see the validation rules below. Session options are fixed at creation: supplying a different `profile`, `harness`, `model`, `workspace`, or `lifecycle` in `forwardedProps.session` on an already-existing session returns `422 INVALID_INPUT` (omitting them or repeating the original values is allowed, so a stock client configured with a static `forwardedProps.session` works on every turn). A `threadId` that belongs to a session the caller may not access returns `403 FORBIDDEN`; clients SHOULD generate unguessable IDs (UUID or ULID).
 - **Content negotiation (`Accept`):**
   - **`Accept: text/event-stream`** (AG-UI 1.0 HTTP-SSE binding): Returns **`200 OK`** with `Content-Type: text/event-stream`, LF (`\n`) line endings, and one AG-UI 1.0 JSON event per `data:` frame (with `id: <seq>`), closing cleanly after `RUN_FINISHED` or `RUN_ERROR`.
   - **`Accept: application/json`**: Returns **`202 Accepted`** with `{ "session": Session, "run": Run }`; events stream on `GET /v1/sessions/{sessionId}/events`.
@@ -737,6 +805,18 @@ Backends that do not enable these capabilities in `GET /v1/capabilities` return 
 | `POST /v1/sessions/{sessionId}/views/{viewId}/token` | `200 LiveViewToken` (`Cache-Control: no-store`) | Mints a fresh short-lived viewer `token` and `streamUrl` for connecting to the view. |
 | `GET /v1/sessions/{sessionId}/artifacts` | `200 { items: Artifact[], nextCursor? }` | Lists persisted artifacts produced across runs in this session. |
 | `GET /v1/sessions/{sessionId}/artifacts/{artifactId}` | `302`, `200` bytes, or `200` JSON | By default redirects (`302`) or streams bytes for `fetch()` clients. With `Accept: application/json` (or `?redirect=false`), returns `200 { "artifactId": "...", "presignedUrl": "...", "expiresAt": "..." }` (`Cache-Control: no-store`) for browser `<a href>` / `<img>` elements. |
+
+### 4.4 Harnesses & Models (Capability-Gated)
+
+Backends that do not set `capabilities.harnesses: true` return `501 CAPABILITY_UNSUPPORTED`.
+
+| Method & Path | Response | Description |
+| --- | --- | --- |
+| `GET /v1/harnesses` | `200 { items: Harness[] }` | Lists supported harnesses, their authentication status, and dynamically discovered models. |
+| `POST /v1/harnesses/{harness}/login` | `200` or `202 HarnessLoginResponse` (`Cache-Control: no-store`) | Logs into a harness directly (`api_key` → `200`) or starts an interactive 2-step OAuth flow (`oauth` → `202` with `loginId` and `authUrl`). |
+| `POST /v1/harnesses/{harness}/login/{loginId}/complete` | `200 HarnessLoginResponse` (`Cache-Control: no-store`) | Completes a pending OAuth login with `code` or `callbackUrl`, stores credentials, and refreshes models. |
+| `DELETE /v1/harnesses/{harness}/auth` | `204` | Clears stored credentials and cached models for the harness. |
+| `POST /v1/harnesses/{harness}/models/refresh` | `200 Harness` | Re-probes the authenticated harness over ACP and updates its cached model catalog. |
 
 ---
 

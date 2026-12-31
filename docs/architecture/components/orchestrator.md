@@ -4,6 +4,8 @@ The control plane: a stateless Go service with two or more replicas. It serves t
 
 **Today:** `cmd/tars-orchestrator` serves the session API and `/mcp` as far as the [plan](../implementation-plan.md) has got. It keeps state in PostgreSQL when `DATABASE_URL` is set and in memory otherwise; `TARS_ADMISSION=off` makes a replica serve the API without hosting agents. Agents are fake harnesses inside the process by default. `TARS_HARNESS_COMMAND` runs each session as a `tars-brain-runner relay` and that harness as local processes, with no isolation. `TARS_RUNTIME=kubernetes` runs each session in a [session sandbox](./session-sandbox.md) (`internal/runtime/kube`); the manifests in `deploy/` do that and **have not been run on a cluster**. Relays attach through `TARS_INTERNAL_ADDR`, which also serves `/healthz` and `/readyz`: a replica is ready while it is not shutting down, its profiles and warm pools are listed and its store answers.
 
+**Target ([ADR 0019](../decisions/0019-harness-agnostic-profiles-and-runner.md), [ADR 0020](../decisions/0020-harness-broker-auth-and-models.md)):** `tars-orchestrator` also serves `/v1/harnesses*` backed by [`tars-harness-broker`](./harness-broker.md) (`TARS_HARNESS_BROKER_URL`), stores per-harness credentials in `agent-orchestrator` Secrets (`tars-harness-cred-<harness>`), caches discovered models in PostgreSQL (`harness_catalog`), validates optional `harness`/`model` on `POST /v1/sessions`, and serves `/internal/harness-credential` and `/internal/session-bundle` on `:8081`.
+
 ## Structure
 
 ```mermaid
@@ -47,7 +49,7 @@ flowchart TB
 - A request without a profile uses the one named `default`.
 - The profile is snapshotted into the session at creation.
 - Each profile names its warm pool in `spec.sandbox.warmPool`; the operator creates the pool and its template ([session sandbox](./session-sandbox.md#warm-pools)). Without the pool the profile is not runnable.
-- `spec.brain.sessionMeta` is passed to the harness untouched ([ADR 0012](../decisions/0012-harness-options-in-session-meta.md)).
+- **Today:** `spec.brain.sessionMeta` is passed to the harness untouched ([ADR 0012](../decisions/0012-harness-options-in-session-meta.md)). **Target ([ADR 0019](../decisions/0019-harness-agnostic-profiles-and-runner.md)):** `AgentProfile` drops `spec.brain` in favour of harness-agnostic `policy`, `policyFrom`, `skills`, `capabilities`, and optional `defaults` / `allowedHarnesses`; per-harness ACP translation lives in the orchestrator.
 - Writable profiles should keep `maxIdleTtlSeconds` low, since an idle session holds a sandbox.
 
 **Workspaces.** `GET /v1/workspaces` lists the repositories of the file `TARS_WORKSPACES_FILE` names (a ConfigMap): id, name, `https` location, default ref and, for a private repository, the Secret holding its token. The file may name a default workspace for sessions that ask for none. Any profile's pool serves any workspace; a profile without Hands takes none. The session's branch is its `branchPrefix` (default `tars/`) plus a name derived from the session id.

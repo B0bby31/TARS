@@ -22,3 +22,5 @@ Why the design is shaped the way it is. Each record is short: context, decision,
 | [0016](./0016-hibernation.md) | Hibernation is a profile's property, and suspension is ordered by the admission lock. |
 | [0017](./0017-agy-session-harness.md) | `agy` gets its configuration from a seeded home. |
 | [0018](./0018-sandbox-network-policy-management.md) | Every sandbox template says who manages its network policy. |
+| [0019](./0019-harness-agnostic-profiles-and-runner.md) | Harness-agnostic profiles and runtime harness selection. |
+| [0020](./0020-harness-broker-auth-and-models.md) | Dedicated harness broker for authentication and dynamic model discovery. |

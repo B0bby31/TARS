@@ -2,7 +2,7 @@
 
 PostgreSQL is the only durable store: resources, the per-session event log, the fleet feed, and the command queue between replicas ([ADR 0005](../decisions/0005-postgres-event-log.md)).
 
-**Today:** `internal/store/postgres` holds this schema as a `goose` series (version table `tars_schema_version`), used when `DATABASE_URL` is set. The task API's `tasks` table is not read or migrated; drop it by hand.
+**Today:** `internal/store/postgres` holds this schema as a `goose` series (version table `tars_schema_version`), used when `DATABASE_URL` is set. The task API's `tasks` table is not read or migrated; drop it by hand. `harness_catalog` and `sessions.harness` / `sessions.model` are planned for Phase A of the [harness-decoupling plan](../harness-decoupling-plan.md).
 
 Only columns that carry design weight are listed. The rest mirror [api-spec.md ยง3](../../api/api-spec.md).
 
@@ -21,6 +21,7 @@ Only columns that carry design weight are listed. The rest mirror [api-spec.md ย
 | `idempotency_keys` | `(principal, path, key)` | Request hash and the session and run it produced, 24-hour expiry. |
 | `artifacts` | `(session_id, artifact_id)` | `Artifact`, plus `status`: `pending` until Hands confirms the upload, and listed only when `ready`. Bytes are in the object store under `sessions/<sessionId>/<artifactId>`. |
 | `views` | `(session_id, view_id)` | `LiveView`, one per kind, plus whether the event log has shown it since it last became active. |
+| `harness_catalog` *(planned)* | `harness` | Discovered harness status (`authenticated`, `unauthenticated`, `expired`, `error`), `default_model`, `models` JSON, `models_refreshed_at`, `error_message`. No secrets: credentials live in Kubernetes Secrets (`agent-orchestrator`). |
 
 Internal columns on `sessions`:
 
@@ -33,6 +34,7 @@ Internal columns on `sessions`:
 | `last_applied_relay_seq` | Deduplicates replayed relay frames. |
 | `translator_state` | Open message and tool-call ids, buffered updates. |
 | `acp_session_id` | The harness's own session id. |
+| `harness`, `model` *(planned)* | Selected harness and model for the session (resolved at creation). |
 | `idle_since`, `expires_at` | Inputs to the reaper. |
 
 ## Rules
