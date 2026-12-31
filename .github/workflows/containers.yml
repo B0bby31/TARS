@@ -6,22 +6,54 @@ on:
       - main
     tags:
       - "v*"
+    # GitHub Actions ignores path filters on tag pushes, so v* tags always run
+    # while main pushes only run when relevant files change.
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "pkg/**"
+      - "test/**"
+      - "build/**"
+      - "!build/skillpack.Dockerfile"
+      - "docs/api/**"
+      - "go.mod"
+      - "go.sum"
+      - ".dockerignore"
+      - ".github/workflows/containers.yml"
   pull_request:
     branches:
       - main
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "pkg/**"
+      - "test/**"
+      - "build/**"
+      - "!build/skillpack.Dockerfile"
+      - "docs/api/**"
+      - "go.mod"
+      - "go.sum"
+      - ".dockerignore"
+      - ".github/workflows/containers.yml"
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
+  LOCAL_REGISTRY: registry.de.plutode.com
+  LOCAL_REPO_PREFIX: tars
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Go Vet & Test
-    runs-on: ubuntu-latest
+    if: github.repository == 'B0bby31/TARS' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'B0bby31/TARS')
+    runs-on: galaxy-tars
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -50,8 +82,9 @@ jobs:
 
   build:
     name: Build (${{ matrix.name }}${{ matrix.suffix }})
+    if: github.repository == 'B0bby31/TARS' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'B0bby31/TARS')
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: galaxy-tars
     permissions:
       contents: read
       packages: write
@@ -59,37 +92,28 @@ jobs:
       attestations: write
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         include:
           - name: tars-orchestrator
             dockerfile: build/orchestrator.Dockerfile
-            needs_qemu: false
           - name: agy-brain
             dockerfile: build/agy-brain.Dockerfile
-            needs_qemu: false
           - name: tars-hands
             dockerfile: build/tars-hands.Dockerfile
-            needs_qemu: true
           - name: tars-stream-proxy
             dockerfile: build/stream-proxy.Dockerfile
-            needs_qemu: false
           # The Brain of the sandbox templates under deploy/ and in the chart.
           - name: session-brain
             dockerfile: build/session-brain.Dockerfile
-            needs_qemu: false
           # Its "e2e" stage, the scripted harness, under tags ending in -e2e.
           - name: session-brain
             dockerfile: build/session-brain.Dockerfile
             target: e2e
             suffix: -e2e
-            needs_qemu: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        if: matrix.needs_qemu && github.event_name != 'pull_request'
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -102,17 +126,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute lowercase image name
+      - name: Log in to local Zot registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.LOCAL_REGISTRY }}
+          username: ${{ secrets.ZOT_USERNAME }}
+          password: ${{ secrets.ZOT_PASSWORD }}
+
+      - name: Compute lowercase image names
         id: image
         run: |
           owner_lc="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          echo "name=${{ env.REGISTRY }}/${owner_lc}/tars/${{ matrix.name }}" >> "$GITHUB_OUTPUT"
+          {
+            echo "ghcr=${{ env.REGISTRY }}/${owner_lc}/tars/${{ matrix.name }}"
+            echo "zot=${{ env.LOCAL_REGISTRY }}/${{ env.LOCAL_REPO_PREFIX }}/${{ matrix.name }}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Compute image metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.image.outputs.name }}
+          images: |
+            ${{ steps.image.outputs.ghcr }}
+            ${{ steps.image.outputs.zot }}
           flavor: |
             suffix=${{ matrix.suffix }},onlatest=true
           tags: |
@@ -129,21 +165,21 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
-          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.name }}${{ matrix.suffix }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}${{ matrix.suffix }}
-          provenance: ${{ github.event_name != 'pull_request' }}
-          sbom: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=registry,ref=${{ env.LOCAL_REGISTRY }}/${{ env.LOCAL_REPO_PREFIX }}/buildcache/${{ matrix.name }}${{ matrix.suffix }}:cache
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}/{1}/buildcache/{2}{3}:cache,mode=max', env.LOCAL_REGISTRY, env.LOCAL_REPO_PREFIX, matrix.name, matrix.suffix) || '' }}
+          provenance: false
+          sbom: false
 
       - name: Attest build provenance
         if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ steps.image.outputs.name }}
+          subject-name: ${{ steps.image.outputs.ghcr }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
@@ -152,8 +188,8 @@ jobs:
   desktop:
     name: Build (hands-desktop)
     needs: build
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    if: github.repository == 'B0bby31/TARS' && github.event_name != 'pull_request'
+    runs-on: galaxy-tars
     permissions:
       contents: read
       packages: write
@@ -162,9 +198,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -176,19 +209,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to local Zot registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.LOCAL_REGISTRY }}
+          username: ${{ secrets.ZOT_USERNAME }}
+          password: ${{ secrets.ZOT_PASSWORD }}
+
       - name: Compute lowercase image names
         id: image
         run: |
           owner_lc="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          echo "name=${{ env.REGISTRY }}/${owner_lc}/tars/hands-desktop" >> "$GITHUB_OUTPUT"
-          # The tag the build job gave tars-hands for this commit.
-          echo "hands=${{ env.REGISTRY }}/${owner_lc}/tars/tars-hands:sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          {
+            echo "ghcr=${{ env.REGISTRY }}/${owner_lc}/tars/hands-desktop"
+            echo "zot=${{ env.LOCAL_REGISTRY }}/${{ env.LOCAL_REPO_PREFIX }}/hands-desktop"
+            # The tag the build job gave tars-hands for this commit.
+            echo "hands=${{ env.LOCAL_REGISTRY }}/${{ env.LOCAL_REPO_PREFIX }}/tars-hands:sha-${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Compute image metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.image.outputs.name }}
+          images: |
+            ${{ steps.image.outputs.ghcr }}
+            ${{ steps.image.outputs.zot }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
@@ -202,20 +247,20 @@ jobs:
         with:
           context: .
           file: build/hands-desktop.Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           build-args: |
             HANDS_IMAGE=${{ steps.image.outputs.hands }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=hands-desktop
-          cache-to: type=gha,mode=max,scope=hands-desktop
-          provenance: true
-          sbom: true
+          cache-from: type=registry,ref=${{ env.LOCAL_REGISTRY }}/${{ env.LOCAL_REPO_PREFIX }}/buildcache/hands-desktop:cache
+          cache-to: type=registry,ref=${{ env.LOCAL_REGISTRY }}/${{ env.LOCAL_REPO_PREFIX }}/buildcache/hands-desktop:cache,mode=max
+          provenance: false
+          sbom: false
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ steps.image.outputs.name }}
+          subject-name: ${{ steps.image.outputs.ghcr }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
