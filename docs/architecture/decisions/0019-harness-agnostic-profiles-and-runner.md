@@ -20,6 +20,7 @@
 
 ## Consequences
 
+- **Intentional breaking change:** removing `AgentProfile.spec.brain`, `agy-brain.Dockerfile`, the `seed-home` init container, and `sandboxes.brainCredentials` / `sandboxes.agy` ships cleanly without a legacy `spec.brain` shim or dual-schema support.
 - Supersedes [ADR 0012](./0012-harness-options-in-session-meta.md) (`sessionMeta` on `AgentProfile`) and the init-container and per-pool parts of [ADR 0017](./0017-agy-session-harness.md).
 - Zero model credential Secrets live in `agent-sandboxes`. Warm pods hold no credentials until claimed and pick up newly logged-in or rotated credentials immediately without rolling pools.
 - The single Brain image is larger because it carries all supported harness binaries; it remains distroless and shell-free.

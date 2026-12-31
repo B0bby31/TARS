@@ -104,7 +104,7 @@ paths:
       tags: [Harnesses]
       operationId: listHarnesses
       summary: List supported harnesses, auth status, and dynamically discovered models.
-      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false`.
       responses:
         "200":
           description: Supported harnesses and their model catalogs.
@@ -121,7 +121,7 @@ paths:
       tags: [Harnesses]
       operationId: loginHarness
       summary: Authenticate a harness directly or start an interactive 2-step OAuth flow.
-      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false`.
       parameters:
         - name: harness
           in: path
@@ -164,7 +164,7 @@ paths:
       tags: [Harnesses]
       operationId: completeHarnessLogin
       summary: Complete a pending interactive OAuth login for a harness.
-      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false`.
       parameters:
         - name: harness
           in: path
@@ -203,7 +203,7 @@ paths:
       tags: [Harnesses]
       operationId: logoutHarness
       summary: Clear stored credentials and cached models for a harness.
-      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false`.
       parameters:
         - name: harness
           in: path
@@ -222,7 +222,7 @@ paths:
       tags: [Harnesses]
       operationId: refreshHarnessModels
       summary: Re-probe an authenticated harness over ACP and refresh its model catalog.
-      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false` or absent.
+      description: Returns `501 CAPABILITY_UNSUPPORTED` when `capabilities.harnesses` is `false`.
       parameters:
         - name: harness
           in: path
@@ -931,6 +931,7 @@ components:
             - interrupts
             - workspaces
             - artifacts
+            - harnesses
             - historyEditing
             - liveViews
           properties:
@@ -990,6 +991,16 @@ components:
               type: array
               items: { type: string }
             maxChildren: { type: integer, minimum: 0 }
+        allowedHarnesses:
+          description: Optional allowlist of harnesses this profile may run on. Omitted or empty allows any authenticated harness.
+          type: array
+          items: { type: string }
+        defaults:
+          description: Optional default harness and model selected when a session omits them.
+          type: object
+          properties:
+            harness: { type: string }
+            model: { type: string }
         metadata: { type: object }
 
     ProfileList:
@@ -1151,6 +1162,7 @@ components:
         - sessionId
         - depth
         - profile
+        - harness
         - status
         - lifecycle
         - pendingInterruptCount
@@ -1164,7 +1176,7 @@ components:
         depth: { type: integer, minimum: 0 }
         profile: { type: string }
         harness: { type: string }
-        model: { type: string }
+        model: { type: [string, "null"] }
         status: { $ref: "#/components/schemas/SessionStatus" }
         workspace:
           description: Omitted for profiles that do not operate on a codebase.

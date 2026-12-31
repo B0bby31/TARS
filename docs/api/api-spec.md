@@ -173,8 +173,7 @@ Allows a client to discover what a backend supports at connection time without h
 - `backend`: Opaque backend identifier string (for example, `"remote-sandbox"` or `"local-daemon"`). Frontends SHOULD gate behavior on `capabilities` flags rather than branching on `backend`.
 - **Baseline AG-UI HTTP-SSE:** Direct AG-UI 1.0 HTTP-SSE streaming (`Accept: text/event-stream` on `POST /v1/sessions`) is required on all conformant v1 backends.
 - **Reserved capability:** `historyEditing` is reserved for a future specification revision and **MUST be `false` in v1**.
-- **Optional additive capability:** `harnesses` is optional in v1; when `false` or absent, `/v1/harnesses*` endpoints return `501 CAPABILITY_UNSUPPORTED`.
-- **Uniform capability enforcement:** Whenever a capability flag is `false` (or `liveViews` is empty), invoking the corresponding endpoint or lifecycle option MUST return **`501 CAPABILITY_UNSUPPORTED`** (for example: `GET /v1/workspaces` when `workspaces: false`, `lifecycle.onIdle: "hibernate"` when `hibernation: false`, `/views` when `liveViews` is `[]`, `/artifacts` when `artifacts: false`, or `/v1/harnesses*` when `harnesses` is `false` or absent).
+- **Uniform capability enforcement:** Whenever a capability flag is `false` (or `liveViews` is empty), invoking the corresponding endpoint or lifecycle option MUST return **`501 CAPABILITY_UNSUPPORTED`** (for example: `GET /v1/workspaces` when `workspaces: false`, `lifecycle.onIdle: "hibernate"` when `hibernation: false`, `/views` when `liveViews` is `[]`, `/artifacts` when `artifacts: false`, or `/v1/harnesses*` when `harnesses: false`).
 
 ### 3.2 `Profile` (`GET /v1/profiles`)
 
@@ -248,11 +247,18 @@ Describes an available agent configuration, embedding standard AG-UI 1.0 `AgentC
     "allowedChildProfiles": [],
     "maxChildren": 0
   },
+  "allowedHarnesses": [],
+  "defaults": {
+    "harness": "claude",
+    "model": "claude-sonnet-4-6"
+  },
   "metadata": {
     "readOnly": false
   }
 }
 ```
+
+Profiles are harness-agnostic: `capabilities.identity.type` describes the agent's role (e.g., `"coding-agent"`), never a harness name. `allowedHarnesses` optionally restricts which harnesses may run the profile (omitted or empty permits any authenticated harness), and `defaults` optionally names the harness and model used when session creation omits them.
 
 ### 3.3 `Workspace` (`GET /v1/workspaces`)
 
@@ -326,7 +332,8 @@ A `Session` is an AG-UI 1.0 thread: its `sessionId` **is** the AG-UI `threadId` 
 ```
 
 - `workspace`: Optional. Omitted for profiles that do not operate on a codebase (e.g., orchestrators or standalone research/browser agents).
-- `harness`, `model`: Optional. The resolved harness and model selected for the session at creation (fixed for the session's lifetime).
+- `harness`: Required. The resolved harness running the session, fixed for its lifetime.
+- `model`: Nullable (`string | null`). The resolved model ID selected at creation (fixed for the session's lifetime), or `null` when the harness does not expose model selection.
 - `runtime`: Optional opaque map for backend-specific diagnostic identifiers (never required by the client).
 
 #### Lifecycle Clocks (`lifecycle`)
@@ -580,6 +587,7 @@ Supply either `code` or `callbackUrl`. On success returns `200 OK` (`Cache-Contr
 | --- | --- | --- | --- |
 | `GET /v1/capabilities` | — | `200 CapabilitiesResponse` | Declares backend capabilities and AG-UI version. |
 | `GET /v1/profiles` | `?limit&cursor` | `200 { items: Profile[], nextCursor? }` | Lists runnable profiles, AG-UI `AgentCapabilities`, and lifecycle limits. |
+| `GET /v1/harnesses` | — | `200 { items: Harness[] }` | Lists supported harnesses, auth status, and dynamically discovered models (`501` if `harnesses: false`). |
 | `GET /v1/workspaces` | `?limit&cursor` | `200 { items: Workspace[], nextCursor? }` | Lists available repositories or local project directories (`501` if `workspaces: false`). |
 | `GET /v1/interrupts` | `?sessionId&limit&cursor` | `200 { items: PendingInterrupt[], fleetSeq, nextCursor? }` | Fleet-wide inbox of currently pending interrupts awaiting user input. |
 | `GET /v1/events` | `Last-Event-ID` or `?afterSeq` | `200 text/event-stream` | Global fleet SSE feed for dashboard sidebars (non-AG-UI). |
@@ -808,7 +816,7 @@ Backends that do not enable these capabilities in `GET /v1/capabilities` return 
 
 ### 4.4 Harnesses & Models (Capability-Gated)
 
-Backends that do not set `capabilities.harnesses: true` return `501 CAPABILITY_UNSUPPORTED`.
+Backends with `capabilities.harnesses: false` return `501 CAPABILITY_UNSUPPORTED`.
 
 | Method & Path | Response | Description |
 | --- | --- | --- |
@@ -866,7 +874,7 @@ All persisted events for a session (`seq = 1, 2, ...`) form **one logical AG-UI 
 A stock AG-UI 1.0 `HttpAgent` can point straight at `POST /v1/sessions` with zero custom code (using the backend's default profile, workspace, and lifecycle). For the full workspace experience (custom profiles, fleet sidebar, reconnectable streams, live views, and artifacts), a client follows a five-step lifecycle:
 
 1. **Connect & Discover:**
-   Call `GET /v1/capabilities`, `GET /v1/profiles`, and `GET /v1/workspaces` (when `workspaces: true`). Use `capabilities` flags (e.g., `sessionTrees`, `interrupts`, `liveViews`, `artifacts`) to enable or hide UI tabs dynamically.
+   Call `GET /v1/capabilities`, `GET /v1/profiles`, `GET /v1/harnesses` (when `harnesses: true`), and `GET /v1/workspaces` (when `workspaces: true`). Use `capabilities` flags (e.g., `sessionTrees`, `interrupts`, `harnesses`, `liveViews`, `artifacts`) to enable or hide UI tabs dynamically.
 2. **Subscribe to Fleet Updates:**
    Fetch `GET /v1/sessions` (paginating if needed, capturing `fleetSeq` from the **first page**) and `GET /v1/interrupts`, then open `GET /v1/events?afterSeq=<fleetSeq>` via `fetch()` SSE to keep the sidebar and interrupt badges synchronized without races.
 3. **Implement a Custom `AbstractAgent`:**

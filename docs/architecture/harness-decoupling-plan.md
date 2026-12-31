@@ -30,8 +30,12 @@ Phases B and C are independent after Phase A.
 **Build**
 
 - Run `make generate` (requires Go 1.26 or Docker) to regenerate `pkg/api/types_gen.go` from the updated `docs/api/openapi.yaml` and confirm `pkg/api` + `hack/typegen` tests pass.
+- Apply the **intentional breaking v1 contract updates** (no compatibility shims):
+  - `CapabilitiesResponse.capabilities.harnesses` is required (update `internal/apischema/apischema_test.go`, `pkg/api/types_test.go`, `test/conformance/discovery.go`).
+  - `Session.harness` is required and `Session.model` is nullable (update `internal/store`, `internal/engine`, `internal/httpapi`, `pkg/api/types_test.go`).
+  - `Profile` adds optional `allowedHarnesses` and `defaults`; `Profile.capabilities.identity.type` reports the profile role rather than a harness name.
 - Update `pkg/apis/tars/v1alpha1/types.go` and `deploy/crds/agentprofiles.tars.io.yaml` to decouple `AgentProfile` from the Brain:
-  - Replace `spec.brain` (`harness`, `image`, `auth`, `model`, `sessionMeta`) with harness-agnostic `policy`, `policyFrom`, `skills`, `capabilities` (`workspaceRead`, `webTools`, `slashCommands`), and optional `defaults` / `allowedHarnesses`.
+  - Remove `spec.brain` (`harness`, `image`, `auth`, `model`, `sessionMeta`) outright (no legacy `spec.brain` shim) and replace with harness-agnostic `policy`, `policyFrom`, `skills`, `capabilities` (`workspaceRead`, `webTools`, `slashCommands`), and optional `defaults` / `allowedHarnesses`.
   - Keep `hands`, `sandbox` (`warmPool`, `hibernate`, `liveViews`), `outputSchema`, `orchestration`, `limits`.
 - Update `internal/store` (`Session.Harness`, `Session.Model`, `HarnessRecord` and store methods for `harness_catalog`).
 - Add a `goose` migration in `internal/store/postgres` creating `harness_catalog` and adding nullable `harness` and `model` columns on `sessions`.
