@@ -2,7 +2,7 @@
 
 **Today** `deploy/` holds the session API's manifests, applied by Flux; they **have not been applied to a cluster**. `deploy/e2e/app/` is the kind overlay: the fake harness, no Kata, no Cilium policies.
 
-`charts/tars/` is a Helm chart that renders the same objects from values: pools and profiles are derived from one another, and the orchestrator's Role from the workspaces. Chart 0.1.0 was installed on a cluster on 2026-12-24 (agent-sandbox v1.0.14, Cilium, runc without Kata) and a session on the `agy` pool ran a turn; [open question 6](../open-questions.md#6-what-has-not-run-on-a-cluster) lists what that run left out. The e2e scripts still use `deploy/`; keep the two in step until one replaces the other.
+`charts/tars/` is a Helm chart that renders the same objects from values: pools and profiles are derived from one another, and the orchestrator's Role from the workspaces. CI publishes the chart to `oci://ghcr.io/b0bby31/charts/tars` via `.github/workflows/helm-chart.yml`. Chart 0.1.0 was installed on a cluster on 2026-12-24 (agent-sandbox v1.0.14, Cilium, runc without Kata) and a session on the `agy` pool ran a turn; [open question 6](../open-questions.md#6-what-has-not-run-on-a-cluster) lists what that run left out. The e2e scripts still use `deploy/`; keep the two in step until one replaces the other.
 
 ## Namespaces
 

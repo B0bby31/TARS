@@ -1,0 +1,162 @@
+name: Helm Chart OCI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    # GitHub Actions ignores path filters on tag pushes, so v* tags always run
+    # while main pushes only run when chart or workflow files change.
+    paths:
+      - "charts/tars/**"
+      - ".github/workflows/helm-chart.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "charts/tars/**"
+      - ".github/workflows/helm-chart.yml"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  LOCAL_REGISTRY: registry.de.plutode.com
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  chart:
+    name: Lint, Package & Push
+    if: github.repository == 'B0bby31/TARS' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'B0bby31/TARS')
+    runs-on: galaxy-tars
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Configure isolated Helm paths
+        run: |
+          {
+            echo "HELM_CONFIG_HOME=${RUNNER_TEMP}/helm-config"
+            echo "HELM_CACHE_HOME=${RUNNER_TEMP}/helm-cache"
+            echo "HELM_DATA_HOME=${RUNNER_TEMP}/helm-data"
+            echo "HELM_REGISTRY_CONFIG=${RUNNER_TEMP}/helm-registry.json"
+          } >> "${GITHUB_ENV}"
+
+      - name: Lint and render chart
+        run: |
+          helm lint --strict charts/tars --set auth.existingSecret=tars-orchestrator-secrets
+          helm template tars charts/tars --set auth.existingSecret=tars-orchestrator-secrets >/dev/null
+
+      - name: Package chart
+        id: package
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          dist_dir="${RUNNER_TEMP}/helm-dist"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
+
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            version="${REF_NAME#v}"
+            if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::tag '${REF_NAME}' is not valid SemVer"
+              exit 1
+            fi
+            helm package charts/tars \
+              --version "${version}" \
+              --app-version "${version}" \
+              --destination "${dist_dir}"
+          else
+            helm package charts/tars --destination "${dist_dir}"
+          fi
+
+          shopt -s nullglob
+          archives=("${dist_dir}"/*.tgz)
+          if [[ "${#archives[@]}" -ne 1 ]]; then
+            echo "::error::expected exactly one chart archive in ${dist_dir}, found ${#archives[@]}"
+            exit 1
+          fi
+          archive="${archives[0]}"
+          chart_version="$(helm show chart "${archive}" | awk '/^version:/ { print $2; exit }')"
+
+          {
+            echo "archive=${archive}"
+            echo "version=${chart_version}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          printf '%s' "${GHCR_TOKEN}" | helm registry login "${REGISTRY}" \
+            --username "${GHCR_USER}" \
+            --password-stdin
+
+      - name: Push chart to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          CHART_VERSION: ${{ steps.package.outputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          owner_lc="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          target="oci://${REGISTRY}/${owner_lc}/charts"
+          output="$(helm push "${ARCHIVE}" "${target}" 2>&1)"
+          printf '%s\n' "${output}"
+
+          digest="$(printf '%s\n' "${output}" | awk '/^Digest:/ { print $2; exit }')"
+          {
+            echo "### Published Helm chart"
+            echo
+            echo "- GHCR: \`${target}/tars:${CHART_VERSION}\`"
+            if [[ -n "${digest}" ]]; then
+              echo "  - Digest: \`${digest}\`"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Log in to local Zot registry
+        if: github.event_name != 'pull_request'
+        env:
+          ZOT_USERNAME: ${{ secrets.ZOT_USERNAME }}
+          ZOT_PASSWORD: ${{ secrets.ZOT_PASSWORD }}
+        run: |
+          if [[ -z "${ZOT_USERNAME}" || -z "${ZOT_PASSWORD}" ]]; then
+            echo "::error::ZOT_USERNAME and ZOT_PASSWORD secrets must be set to mirror to ${LOCAL_REGISTRY}"
+            exit 1
+          fi
+          printf '%s' "${ZOT_PASSWORD}" | helm registry login "${LOCAL_REGISTRY}" \
+            --username "${ZOT_USERNAME}" \
+            --password-stdin
+
+      - name: Mirror chart to local Zot registry
+        if: github.event_name != 'pull_request'
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          CHART_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          target="oci://${LOCAL_REGISTRY}/charts"
+          output="$(helm push "${ARCHIVE}" "${target}" 2>&1)"
+          printf '%s\n' "${output}"
+
+          digest="$(printf '%s\n' "${output}" | awk '/^Digest:/ { print $2; exit }')"
+          {
+            echo "- Zot: \`${target}/tars:${CHART_VERSION}\`"
+            if [[ -n "${digest}" ]]; then
+              echo "  - Digest: \`${digest}\`"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"

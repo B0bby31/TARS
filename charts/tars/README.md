@@ -16,6 +16,19 @@ Installs TARS: the orchestrator, the session sandbox pools and the agent profile
 
 ## Install
 
+From the OCI registry (GHCR):
+
+```sh
+helm install tars oci://ghcr.io/b0bby31/charts/tars \
+  --version 0.2.0 \
+  --namespace agent-orchestrator --create-namespace \
+  --set auth.apiToken="$TARS_API_TOKEN" \
+  --set auth.databaseUrl="$DATABASE_URL" \
+  --set sandboxes.brainCredentials.env.ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
+```
+
+Or from a local checkout:
+
 ```sh
 helm install tars ./charts/tars \
   --namespace agent-orchestrator --create-namespace \
@@ -24,9 +37,45 @@ helm install tars ./charts/tars \
   --set sandboxes.brainCredentials.env.ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
 ```
 
+> Newly created GHCR packages default to **private** until changed to public in GitHub Packages settings. While private, authenticate with `helm registry login ghcr.io` (or set `spec.secretRef` on a Flux `OCIRepository`).
+
 Secrets can be yours instead: `auth.existingSecret`, `sandboxes.brainCredentials.existingSecret`, `artifacts.existingSecret`, `views.signingKey.existingSecret`. The keys each must hold are in `values.yaml`.
 
 Helm creates the release namespace without Pod Security labels; the chart's pods meet `restricted`, so label it if you enforce that. The sandbox namespace is created with them.
+
+### Flux
+
+To pull the chart with Flux, define an `OCIRepository` and reference it from a `HelmRelease`:
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: tars
+  namespace: agent-orchestrator
+spec:
+  interval: 1h
+  url: oci://ghcr.io/b0bby31/charts/tars
+  ref:
+    semver: ">=0.2.0"
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: tars
+  namespace: agent-orchestrator
+spec:
+  interval: 30m
+  chartRef:
+    kind: OCIRepository
+    name: tars
+  values:
+    auth:
+      existingSecret: tars-orchestrator-secrets
+```
 
 ## What the values control
 
