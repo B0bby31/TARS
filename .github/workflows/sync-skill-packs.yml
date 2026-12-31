@@ -44,7 +44,9 @@ jobs:
     name: Validate Skill Pack Manifests
     if: github.repository == 'B0bby31/TARS' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'B0bby31/TARS')
     runs-on: galaxy-tars
-    container: golang:1.26-bookworm
+    container:
+      image: golang:1.26-bookworm
+      options: --init
     outputs:
       packs: ${{ steps.list.outputs.packs }}
     steps:
