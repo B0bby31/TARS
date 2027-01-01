@@ -7,13 +7,15 @@ const ProtocolVersion = 1
 
 // Methods.
 const (
-	MethodInitialize        = "initialize"
-	MethodSessionNew        = "session/new"
-	MethodSessionLoad       = "session/load"
-	MethodSessionPrompt     = "session/prompt"
-	MethodSessionCancel     = "session/cancel"
-	MethodSessionUpdate     = "session/update"
-	MethodRequestPermission = "session/request_permission"
+	MethodInitialize             = "initialize"
+	MethodSessionNew             = "session/new"
+	MethodSessionLoad            = "session/load"
+	MethodSessionPrompt          = "session/prompt"
+	MethodSessionCancel          = "session/cancel"
+	MethodSessionUpdate          = "session/update"
+	MethodSessionSetModel        = "session/set_model"
+	MethodSessionSetConfigOption = "session/set_config_option"
+	MethodRequestPermission      = "session/request_permission"
 )
 
 // Stop reasons of a prompt turn.
@@ -156,9 +158,99 @@ type SessionRequest struct {
 	Meta json.RawMessage `json:"_meta,omitempty"`
 }
 
+// SessionModelInfo describes one model advertised by an ACP agent.
+type SessionModelInfo struct {
+	ModelID     string `json:"modelId"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// SessionModelState holds the current and available models returned by
+// session/new.
+type SessionModelState struct {
+	CurrentModelID  string             `json:"currentModelId,omitempty"`
+	AvailableModels []SessionModelInfo `json:"availableModels,omitempty"`
+}
+
+// SessionConfigSelectOption is one selectable value of a session config option.
+type SessionConfigSelectOption struct {
+	Value       string `json:"value"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// SessionConfigOptionGroup groups selectable options in a session config option.
+type SessionConfigOptionGroup struct {
+	Group   string                      `json:"group,omitempty"`
+	Name    string                      `json:"name,omitempty"`
+	Options []SessionConfigSelectOption `json:"options,omitempty"`
+}
+
+// SessionConfigOption is one configuration option returned by session/new.
+type SessionConfigOption struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name,omitempty"`
+	Description  string          `json:"description,omitempty"`
+	Category     string          `json:"category,omitempty"`
+	Type         string          `json:"type,omitempty"`
+	CurrentValue json.RawMessage `json:"currentValue,omitempty"`
+	Options      json.RawMessage `json:"options,omitempty"`
+}
+
+// ParseConfigSelectOptions decodes either a flat list of select options or a
+// grouped list of option groups from a SessionConfigOption.Options payload.
+func ParseConfigSelectOptions(raw json.RawMessage) []SessionConfigSelectOption {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var items []struct {
+		Value       string                      `json:"value"`
+		Name        string                      `json:"name,omitempty"`
+		Description string                      `json:"description,omitempty"`
+		Options     []SessionConfigSelectOption `json:"options,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	var out []SessionConfigSelectOption
+	for _, item := range items {
+		if len(item.Options) > 0 {
+			for _, sub := range item.Options {
+				if sub.Value != "" {
+					out = append(out, sub)
+				}
+			}
+			continue
+		}
+		if item.Value != "" {
+			out = append(out, SessionConfigSelectOption{
+				Value:       item.Value,
+				Name:        item.Name,
+				Description: item.Description,
+			})
+		}
+	}
+	return out
+}
+
+// SetModelRequest is the body of session/set_model.
+type SetModelRequest struct {
+	SessionID string `json:"sessionId"`
+	ModelID   string `json:"modelId"`
+}
+
+// SetConfigOptionRequest is the body of session/set_config_option.
+type SetConfigOptionRequest struct {
+	SessionID string `json:"sessionId"`
+	ConfigID  string `json:"configId"`
+	Value     string `json:"value"`
+}
+
 // NewSessionResponse answers session/new.
 type NewSessionResponse struct {
-	SessionID string `json:"sessionId"`
+	SessionID     string                `json:"sessionId"`
+	Models        *SessionModelState    `json:"models,omitempty"`
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
 // ContentBlock is a piece of a prompt or of agent output. Only the members

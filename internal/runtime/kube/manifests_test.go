@@ -459,6 +459,35 @@ func TestUnifiedBrainImage(t *testing.T) {
 	}
 }
 
+// TestHarnessBrokerImage checks build/harness-broker.Dockerfile ships the
+// broker binary, settings.json, and pinned claude/agy binaries matching
+// session-brain.Dockerfile.
+func TestHarnessBrokerImage(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "build", "harness-broker.Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	for _, line := range []string{
+		`CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}`,
+		`./cmd/tars-harness-broker`,
+		`COPY build/session-brain/settings.json /out/app/settings.json`,
+		`CLAUDE_ACP_VERSION="0.118.1"`,
+		`AGY_URL_AMD64=`,
+		`FROM gcr.io/distroless/cc-debian13:nonroot`,
+		`USER 65532:65532`,
+		`EXPOSE 8083`,
+		`ENTRYPOINT ["/usr/local/bin/tars-harness-broker"]`,
+		`BRAIN_SETTINGS_FILE="/app/settings.json"`,
+		`BRAIN_AGY_BIN="/usr/local/bin/agy"`,
+		`BRAIN_CLAUDE_BIN="/usr/local/bin/claude-agent-acp"`,
+	} {
+		if !strings.Contains(content, line) {
+			t.Errorf("harness-broker.Dockerfile missing %s", line)
+		}
+	}
+}
+
 // TestSandboxNetworkPolicies: no sandbox template leaves its network policy
 // to agent-sandbox's default, which cuts a sandbox off from the
 // orchestrator and from cluster DNS; and the Cilium policies that govern
