@@ -1,6 +1,6 @@
 # Agent Orchestration API Specification (v1)
 
-> **Status:** v1 specification  
+> **Status:** v1.1 with optional workspace management\
 > **Audience:** Frontend / client developers and backend implementers  
 > **Wire Protocols:** HTTP REST + Server-Sent Events (SSE) + [AG-UI 1.0](https://docs.ag-ui.com/spec/1.0/index.md)
 
@@ -123,6 +123,7 @@ Canonical error codes:
 | `401` | `UNAUTHENTICATED` | Missing or invalid Bearer token. |
 | `403` | `FORBIDDEN` | Caller lacks permission for the target session (including a `threadId` that belongs to another principal's session), profile, or child spawn rule. |
 | `404` | `NOT_FOUND` | Session, run, profile, workspace, interrupt, view, or artifact not found. |
+| `409` | `WORKSPACE_EXISTS` | The repository is already configured or registered. |
 | `409` | `SESSION_CLOSED` | Attempted to start a run, cancel, or attach a view on a session that is `closed` or in `error`. |
 | `409` | `RUN_ALREADY_ACTIVE` | Attempted `POST /v1/sessions` while another run in the session is `queued` or `running`. |
 | `409` | `RUN_NOT_ACTIVE` | Attempted `POST /cancel` when no run is active (e.g., `idle` or `awaiting_interrupt`) or the specified `runId` is not active. |
@@ -135,6 +136,7 @@ Canonical error codes:
 | `429` | `CONCURRENCY_LIMIT` | Hard admission limit exceeded (e.g., max queue depth, max active sessions per principal, or parent `maxChildren`); normal slot contention queues with `status: "queued"`. |
 | `501` | `CAPABILITY_UNSUPPORTED` | Requested endpoint or lifecycle option is disabled in `GET /v1/capabilities`. |
 | `500` | `INTERNAL_ERROR` | Unexpected backend error. |
+| `503` | `REPOSITORY_UNAVAILABLE` | Repository access could not be checked. |
 
 ### 2.7 Forward Compatibility
 
@@ -268,6 +270,24 @@ Represents a repository or project directory registered with the backend.
 
 - `kind`: `"git_remote"` or `"local_path"`.
 - `location`: Remote repository URL (for `"git_remote"`) or absolute local path (for `"local_path"`).
+
+#### Optional workspace management (v1.1)
+
+Clients use these operations only when `capabilities.workspaceManagement` is true. This implies `workspaces: true`. An absent flag means management is unavailable. The base path stays `/v1` and `apiVersion` stays `"1"`.
+
+| Method and path | Success | Effect |
+| --- | --- | --- |
+| `POST /v1/workspaces` | `201 Workspace` | Register a Git remote and assign a new ID. |
+| `GET /v1/workspaces/{workspaceId}` | `200 Workspace` | Return either a configured workspace or a registration. |
+| `PATCH /v1/workspaces/{workspaceId}` | `200 Workspace` | Update `name`, `defaultRef` or both. |
+| `DELETE /v1/workspaces/{workspaceId}` | `204` | Unregister the workspace. The remote repository and its branches are untouched. |
+| `GET /v1/workspaces/{workspaceId}/branches` | `200 { items: string[], nextCursor? }` | Browse branch names in provider order. Use `limit` (up to 100) and `cursor`. Keep the page size fixed. |
+| `GET /v1/workspaces/{workspaceId}/status` | `200 { accessible: boolean }` | Check whether the backend can list branches. This does not test write access. |
+
+- Supply `name` and the selected repository’s credential-free HTTPS Git URL as `location`. The backend applies its repository policy and provides credentials. If `defaultRef` is omitted, use the remote’s HEAD. Duplicate repositories return `409 WORKSPACE_EXISTS`.
+- `GET /v1/workspaces` includes registrations with `managed: true`. Only these entries support updates, removal, branch listing and access checks. Other entries return `403 FORBIDDEN` for those operations. The location is immutable.
+- Missing repositories or rejected credentials yield `accessible: false` on `/status` and `403` on `/branches`. An inconclusive check returns `503 REPOSITORY_UNAVAILABLE`.
+- Select a workspace using the existing `forwardedProps.session.workspace.workspaceId`. Updates and removal affect future sessions only. Existing sessions retain their location, ref and history. New sessions naming a removed ID receive `422 INVALID_INPUT`.
 
 ### 3.4 `Session` (`GET /v1/sessions/{sessionId}`)
 
