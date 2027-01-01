@@ -143,6 +143,7 @@ type turn struct {
 type session struct {
 	ID      string      `json:"id"`
 	Cwd     string      `json:"cwd"`
+	Model   string      `json:"model,omitempty"`
 	History []turn      `json:"history"`
 	MCP     []mcpServer `json:"-"`
 
@@ -304,6 +305,10 @@ func (h *harness) dispatch(ctx context.Context, turns *sync.WaitGroup, msg rpcMe
 			h.newSession(msg)
 		case "session/load":
 			h.loadSession(msg)
+		case "session/set_model":
+			h.setModel(msg)
+		case "session/set_config_option":
+			h.setConfigOption(msg)
 		case "session/prompt":
 			turns.Add(1)
 			go func() {
@@ -462,6 +467,55 @@ func (h *harness) loadSession(msg rpcMessage) {
 		if t.Reply != "" {
 			h.update(s.ID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": textBlock(t.Reply)})
 		}
+	}
+	h.reply(msg.ID, map[string]any{})
+}
+
+func (h *harness) setModel(msg rpcMessage) {
+	var params struct {
+		SessionID string `json:"sessionId"`
+		ModelID   string `json:"modelId"`
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil || params.SessionID == "" || params.ModelID == "" {
+		h.fail(msg.ID, invalid("session/set_model needs sessionId and modelId"))
+		return
+	}
+	h.mu.Lock()
+	s := h.sessions[params.SessionID]
+	h.mu.Unlock()
+	if s == nil {
+		h.fail(msg.ID, &RPCError{Code: codeResourceNotFound, Message: "session not found: " + params.SessionID})
+		return
+	}
+	s.mu.Lock()
+	s.Model = params.ModelID
+	s.mu.Unlock()
+	h.persist(s)
+	h.reply(msg.ID, map[string]any{})
+}
+
+func (h *harness) setConfigOption(msg rpcMessage) {
+	var params struct {
+		SessionID string `json:"sessionId"`
+		ConfigID  string `json:"configId"`
+		Value     string `json:"value"`
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil || params.SessionID == "" || params.ConfigID == "" {
+		h.fail(msg.ID, invalid("session/set_config_option needs sessionId and configId"))
+		return
+	}
+	h.mu.Lock()
+	s := h.sessions[params.SessionID]
+	h.mu.Unlock()
+	if s == nil {
+		h.fail(msg.ID, &RPCError{Code: codeResourceNotFound, Message: "session not found: " + params.SessionID})
+		return
+	}
+	if params.ConfigID == "model" {
+		s.mu.Lock()
+		s.Model = params.Value
+		s.mu.Unlock()
+		h.persist(s)
 	}
 	h.reply(msg.ID, map[string]any{})
 }

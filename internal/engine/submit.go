@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 
+	"github.com/b0bby31/tars/internal/harness"
 	"github.com/b0bby31/tars/internal/ids"
 	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/internal/store"
@@ -49,18 +51,30 @@ func (e *Engine) Submit(ctx context.Context, principal, idempotencyKey string, r
 		return nil, unsupported("lifecycle.onIdle \"hibernate\" (hibernation)")
 	}
 
+	var catalog map[string]*store.HarnessRecord
+	if caps.Harnesses {
+		records, err := e.store.ListHarnesses(ctx)
+		if err != nil {
+			return nil, err
+		}
+		catalog = make(map[string]*store.HarnessRecord, len(records))
+		for _, rec := range records {
+			catalog[rec.Harness] = rec
+		}
+	}
+
 	// The queue's cap is checked under the admission lock, so that requests
 	// arriving together are counted one at a time. Only a request that
 	// would join the queue pays for the lock: it is sent back for it.
 	limit := e.cfg.MaxQueuedSessions
-	out, err := e.submit(ctx, principal, idempotencyKey, req, limit <= 0, false)
+	out, err := e.submit(ctx, principal, idempotencyKey, req, limit <= 0, false, catalog)
 	if errors.Is(err, errQueueUncounted) {
 		err = e.store.WithAdmission(ctx, func() error {
 			queued, err := e.store.CountSessions(ctx, api.SessionStatusQueued)
 			if err != nil {
 				return err
 			}
-			out, err = e.submit(ctx, principal, idempotencyKey, req, true, queued >= limit)
+			out, err = e.submit(ctx, principal, idempotencyKey, req, true, queued >= limit, catalog)
 			return err
 		})
 	}
@@ -76,7 +90,7 @@ var errQueueUncounted = errors.New("engine: the admission queue has not been cou
 
 // submit is Submit as one state change. counted says the admission queue
 // was counted, under the admission lock, and queueFull what came of it.
-func (e *Engine) submit(ctx context.Context, principal, idempotencyKey string, req *Request, counted, queueFull bool) (*Submission, error) {
+func (e *Engine) submit(ctx context.Context, principal, idempotencyKey string, req *Request, counted, queueFull bool, catalog map[string]*store.HarnessRecord) (*Submission, error) {
 	in := &req.Input
 	// queue lets a session into the admission queue, or does not.
 	queue := func() error {
@@ -132,7 +146,7 @@ func (e *Engine) submit(ctx context.Context, principal, idempotencyKey string, r
 			if err := queue(); err != nil {
 				return err
 			}
-			if err := t.createSession(principal, req); err != nil {
+			if err := t.createSession(principal, req, catalog); err != nil {
 				return err
 			}
 		} else {
@@ -219,7 +233,7 @@ func (e *Engine) submit(ctx context.Context, principal, idempotencyKey string, r
 }
 
 // createSession builds the session row for a new thread.
-func (t *txn) createSession(principal string, req *Request) error {
+func (t *txn) createSession(principal string, req *Request, catalog map[string]*store.HarnessRecord) error {
 	name := DefaultProfile
 	if req.Options.Profile != nil {
 		name = *req.Options.Profile
@@ -250,25 +264,13 @@ func (t *txn) createSession(principal string, req *Request) error {
 	if err != nil {
 		return err
 	}
-	harness := ""
-	if req.Options.Harness != nil && *req.Options.Harness != "" {
-		harness = *req.Options.Harness
-	} else if profile.Defaults != nil && profile.Defaults.Harness != "" {
-		harness = profile.Defaults.Harness
-	} else if t.e.cfg.DefaultHarness != "" {
-		harness = t.e.cfg.DefaultHarness
-	} else {
-		harness = DefaultHarness
-	}
-	model := ""
-	if req.Options.Model != nil && *req.Options.Model != "" {
-		model = *req.Options.Model
-	} else if profile.Defaults != nil && profile.Defaults.Model != "" {
-		model = profile.Defaults.Model
+	harnessName, model, herr := resolveHarnessAndModel(profile, req.Options, t.e.cfg.DefaultHarness, t.e.Capabilities().Harnesses, catalog)
+	if herr != nil {
+		return herr
 	}
 	expires := t.now.Add(seconds(lifecycle.MaxLifetimeSeconds))
 	t.s = &store.Session{
-		ID: req.Input.ThreadID, Profile: name, Harness: harness, Model: model, Status: api.SessionStatusQueued, Lifecycle: lifecycle,
+		ID: req.Input.ThreadID, Profile: name, Harness: harnessName, Model: model, Status: api.SessionStatusQueued, Lifecycle: lifecycle,
 		CreatedBy: principal, CreatedAt: t.now, ExpiresAt: &expires, QueuedAt: &t.now,
 		ProfileSnapshot: snapshot, NextSeq: 1,
 	}
@@ -278,6 +280,90 @@ func (t *txn) createSession(principal string, req *Request) error {
 		}
 	}
 	return t.e.placeWorkspace(t.s, profile, req.Options.Workspace)
+}
+
+func resolveHarnessAndModel(profile api.Profile, opts api.SessionOptions, defaultHarness string, harnessesEnabled bool, catalog map[string]*store.HarnessRecord) (string, string, *Error) {
+	harnessName := ""
+	if opts.Harness != nil && *opts.Harness != "" {
+		harnessName = *opts.Harness
+	} else if profile.Defaults != nil && profile.Defaults.Harness != "" {
+		harnessName = profile.Defaults.Harness
+	} else if defaultHarness != "" {
+		harnessName = defaultHarness
+	}
+
+	if !harnessesEnabled {
+		if harnessName == "" {
+			harnessName = DefaultHarness
+		}
+		if len(profile.AllowedHarnesses) > 0 && !slices.Contains(profile.AllowedHarnesses, harnessName) {
+			e := invalid("harness %q is not allowed for profile %q", harnessName, profile.Name)
+			e.Details = map[string]any{"harness": harnessName, "profile": profile.Name}
+			return "", "", e
+		}
+		model := ""
+		if opts.Model != nil && *opts.Model != "" {
+			model = *opts.Model
+		} else if profile.Defaults != nil && profile.Defaults.Model != "" {
+			model = profile.Defaults.Model
+		}
+		return harnessName, model, nil
+	}
+
+	if harnessName == "" {
+		for _, candidate := range harness.SupportedNames() {
+			if len(profile.AllowedHarnesses) > 0 && !slices.Contains(profile.AllowedHarnesses, candidate) {
+				continue
+			}
+			if rec := catalog[candidate]; rec != nil && rec.Status == api.HarnessAuthStatusAuthenticated {
+				harnessName = candidate
+				break
+			}
+		}
+		if harnessName == "" {
+			return "", "", Errorf(http.StatusUnprocessableEntity, api.CodeHarnessNotAuthenticated, "no authenticated harness is available for profile %q", profile.Name)
+		}
+	}
+	if !harness.Supported(harnessName) {
+		e := invalid("harness %q is not supported", harnessName)
+		e.Details = map[string]any{"harness": harnessName}
+		return "", "", e
+	}
+	if len(profile.AllowedHarnesses) > 0 && !slices.Contains(profile.AllowedHarnesses, harnessName) {
+		e := invalid("harness %q is not allowed for profile %q", harnessName, profile.Name)
+		e.Details = map[string]any{"harness": harnessName, "profile": profile.Name}
+		return "", "", e
+	}
+	rec := catalog[harnessName]
+	if rec == nil || rec.Status != api.HarnessAuthStatusAuthenticated {
+		e := Errorf(http.StatusUnprocessableEntity, api.CodeHarnessNotAuthenticated, "harness %q is not authenticated", harnessName)
+		e.Details = map[string]any{"harness": harnessName}
+		return "", "", e
+	}
+
+	model := ""
+	if opts.Model != nil && *opts.Model != "" {
+		model = *opts.Model
+	} else if profile.Defaults != nil && profile.Defaults.Model != "" && (profile.Defaults.Harness == "" || profile.Defaults.Harness == harnessName) {
+		model = profile.Defaults.Model
+	} else if rec.DefaultModel != "" {
+		model = rec.DefaultModel
+	}
+	if model != "" {
+		found := false
+		for _, m := range rec.Models {
+			if m.ModelID == model {
+				found = true
+				break
+			}
+		}
+		if !found {
+			e := invalid("model %q is not available for harness %q", model, harnessName)
+			e.Details = map[string]any{"harness": harnessName, "model": model}
+			return "", "", e
+		}
+	}
+	return harnessName, model, nil
 }
 
 // checkExisting applies the rules for a run on a session that exists.

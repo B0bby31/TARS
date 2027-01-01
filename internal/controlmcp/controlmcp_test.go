@@ -166,3 +166,23 @@ func TestRequestBodyIsBounded(t *testing.T) {
 		t.Fatalf("a body over the limit answered %d %.200s, and the tool ran %d times", status, text, len(asked))
 	}
 }
+
+func TestSpawnSessionPassesHarnessAndModel(t *testing.T) {
+	url, token, _ := lead(t, nil)
+	out, failed := call(t, url, token, "spawn_session", map[string]any{
+		"profile": "default",
+		"prompt":  "hello child",
+		"harness": "claude",
+		"model":   "claude-opus-4",
+	})
+	if failed {
+		t.Fatalf("spawn_session failed: %s", out)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("decode response %q: %v", out, err)
+	}
+	if resp["harness"] != "claude" || resp["model"] != "claude-opus-4" {
+		t.Fatalf("spawn_session response = %+v, want harness=claude model=claude-opus-4", resp)
+	}
+}

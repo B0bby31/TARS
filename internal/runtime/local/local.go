@@ -68,7 +68,8 @@ type agent struct {
 	// tmp holds the result socket, on a path short enough for one.
 	tmp    string
 	schema json.RawMessage // the profile's outputSchema, if any
-	token  string          // hash
+	model  string
+	token  string // hash
 	done   chan struct{}
 	// kept is set when the agent is stopped for a suspension: its
 	// workspace stays for the agent that comes next.
@@ -149,7 +150,7 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 	// killed with whatever it started beside its harness. The harness and
 	// its children are a group the relay ends itself.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	a := &agent{cmd: cmd, dir: dir, tmp: tmp, token: hash(token), done: make(chan struct{})}
+	a := &agent{cmd: cmd, dir: dir, tmp: tmp, model: s.Model, token: hash(token), done: make(chan struct{})}
 	if len(profile.OutputSchema) > 0 && string(profile.OutputSchema) != "null" {
 		a.schema = profile.OutputSchema
 	}
@@ -301,5 +302,5 @@ func (r *Runtime) Setup(_ context.Context, sessionID string) (attach.Setup, erro
 			},
 		})
 	}
-	return attach.Setup{ACP: acplink.Setup{Cwd: a.dir, MCPServers: servers, ClientVersion: r.Version}}, nil
+	return attach.Setup{ACP: acplink.Setup{Cwd: a.dir, MCPServers: servers, ClientVersion: r.Version, Model: a.model}}, nil
 }

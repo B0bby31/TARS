@@ -80,7 +80,7 @@ func (r *Runtime) Provision(ctx context.Context, s *store.Session) error {
 		})
 		stopAll()
 	}()
-	setup := acplink.Setup{Cwd: workspace}
+	setup := acplink.Setup{Cwd: workspace, Model: s.Model}
 	if r.Servers != nil {
 		servers, err := r.Servers(ctx, s.ID)
 		if err != nil {

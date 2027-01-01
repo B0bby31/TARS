@@ -18,8 +18,10 @@ import (
 
 	"github.com/b0bby31/tars/internal/app"
 	"github.com/b0bby31/tars/internal/blob"
+	"github.com/b0bby31/tars/internal/broker"
 	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/harnesscreds"
 	"github.com/b0bby31/tars/internal/leader"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/runtime/kube"
@@ -58,6 +60,7 @@ func run() int {
 		return time.Duration(count(name, def, maxDays)) * 24 * time.Hour
 	}
 	cfg := app.Config{Token: token, Logger: logger, Engine: engine.Config{
+		DefaultHarness:    strings.TrimSpace(os.Getenv("TARS_DEFAULT_HARNESS")),
 		MaxActiveSessions: int(count("TARS_MAX_ACTIVE_SESSIONS", 0, math.MaxInt32)),
 		MaxQueuedSessions: int(count("TARS_MAX_QUEUED_SESSIONS", 0, math.MaxInt32)),
 		NoAdmission:       os.Getenv("TARS_ADMISSION") == "off",
@@ -68,6 +71,12 @@ func run() int {
 		RelayGrace:        seconds("TARS_RELAY_GRACE_SECONDS"),
 		MaxArtifactBytes:  count("TARS_ARTIFACT_MAX_BYTES", 0, math.MaxInt64),
 	}}
+	brokerURL := strings.TrimSpace(os.Getenv("TARS_HARNESS_BROKER_URL"))
+	brokerToken := strings.TrimSpace(os.Getenv("TARS_HARNESS_BROKER_TOKEN"))
+	modelRefresh := time.Duration(count("TARS_MODEL_REFRESH_INTERVAL_SECONDS", 3600, maxSeconds)) * time.Second
+	if brokerURL != "" && brokerToken == "" {
+		invalid = append(invalid, errors.New("TARS_HARNESS_BROKER_URL requires TARS_HARNESS_BROKER_TOKEN"))
+	}
 	// How long a replica told to stop goes on serving, answering its
 	// readiness probe with no, before it closes anything: the time it takes
 	// the cluster to stop sending it requests.
@@ -186,6 +195,17 @@ func run() int {
 	if cfg.Views, err = liveViews(); err != nil {
 		logger.Error("configure live views", "error", err)
 		return 1
+	}
+	if brokerURL != "" {
+		var creds harnesscreds.Store = harnesscreds.NewMemory()
+		if cfg.Kube != nil {
+			creds = harnesscreds.NewKube(cfg.Kube.Client, env("TARS_NAMESPACE", "agent-orchestrator"))
+		}
+		cfg.Harnesses = &app.Harnesses{
+			Broker:          broker.NewClient(brokerURL, brokerToken, nil),
+			Creds:           creds,
+			RefreshInterval: modelRefresh,
+		}
 	}
 	a := app.New(cfg)
 	a.Start()

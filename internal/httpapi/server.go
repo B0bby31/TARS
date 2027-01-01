@@ -47,11 +47,22 @@ type Server struct {
 	// Download signs a short-lived URL for an artifact's bytes. It is set
 	// when the artifacts capability is on.
 	Download func(a *store.Artifact) (url string, expiresAt time.Time, err error)
+	// Harnesses handles /v1/harnesses* when the harnesses capability is on.
+	Harnesses HarnessService
 	// Control, when set, is served at ControlPath beside the API: the
 	// control-plane MCP server.
 	Control     http.Handler
 	ControlPath string
 	Logger      *slog.Logger
+}
+
+// HarnessService implements the operations behind /v1/harnesses*.
+type HarnessService interface {
+	List(ctx context.Context) (api.HarnessList, error)
+	Login(ctx context.Context, harnessName string, req api.HarnessLoginRequest) (status int, resp api.HarnessLoginResponse, err error)
+	CompleteLogin(ctx context.Context, harnessName, loginID string, req api.HarnessLoginCompleteRequest) (api.HarnessLoginResponse, error)
+	Logout(ctx context.Context, harnessName string) error
+	RefreshModels(ctx context.Context, harnessName string) (api.Harness, error)
 }
 
 func (s *Server) store() store.Store { return s.Engine.Store() }
@@ -85,14 +96,12 @@ func (s *Server) Handler() http.Handler {
 	}
 	route("GET /v1/capabilities", s.getCapabilities)
 	route("GET /v1/profiles", s.listProfiles)
-	harnessNotImplemented := func(http.ResponseWriter, *http.Request) error {
-		return engine.Errorf(http.StatusNotImplemented, api.CodeCapabilityUnsupported, "harnesses is not supported by this backend")
-	}
-	route("GET /v1/harnesses", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
-	route("POST /v1/harnesses/{harness}/login", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
-	route("POST /v1/harnesses/{harness}/login/{loginId}/complete", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
-	route("DELETE /v1/harnesses/{harness}/auth", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
-	route("POST /v1/harnesses/{harness}/models/refresh", gated(caps.Harnesses, "harnesses", harnessNotImplemented))
+	harnessesOn := caps.Harnesses && s.Harnesses != nil
+	route("GET /v1/harnesses", gated(harnessesOn, "harnesses", s.listHarnesses))
+	route("POST /v1/harnesses/{harness}/login", gated(harnessesOn, "harnesses", s.loginHarness))
+	route("POST /v1/harnesses/{harness}/login/{loginId}/complete", gated(harnessesOn, "harnesses", s.completeHarnessLogin))
+	route("DELETE /v1/harnesses/{harness}/auth", gated(harnessesOn, "harnesses", s.logoutHarness))
+	route("POST /v1/harnesses/{harness}/models/refresh", gated(harnessesOn, "harnesses", s.refreshHarnessModels))
 	route("GET /v1/workspaces", gated(caps.Workspaces, "workspaces", s.listWorkspaces))
 	route("GET /v1/interrupts", gated(caps.Interrupts, "interrupts", s.listInterrupts))
 	route("GET /v1/events", s.fleetEvents)

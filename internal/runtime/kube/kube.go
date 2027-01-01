@@ -463,7 +463,7 @@ func (r *Runtime) Setup(ctx context.Context, sessionID string) (attach.Setup, er
 
 	out := attach.Setup{
 		Start: relay.Start{Harness: s.Harness, Model: s.Model},
-		ACP:   acplink.Setup{Cwd: WorkspaceDir, ClientVersion: r.Version},
+		ACP:   acplink.Setup{Cwd: WorkspaceDir, ClientVersion: r.Version, Model: s.Model},
 	}
 	bundle := harness.SessionBundle{
 		Profile:      s.Profile,

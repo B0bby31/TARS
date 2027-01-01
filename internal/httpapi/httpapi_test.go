@@ -16,6 +16,7 @@ import (
 	"github.com/b0bby31/tars/internal/app"
 	"github.com/b0bby31/tars/internal/engine"
 	"github.com/b0bby31/tars/internal/fakeharness"
+	"github.com/b0bby31/tars/internal/httpapi"
 	"github.com/b0bby31/tars/internal/stream"
 	"github.com/b0bby31/tars/pkg/api"
 )
@@ -360,5 +361,115 @@ func TestContentPartsAreCheckedAndNormalized(t *testing.T) {
 	res = request(t, http.MethodPost, base+"/v1/sessions", body)
 	if res.StatusCode != http.StatusAccepted {
 		t.Fatalf("the replay answered %d", res.StatusCode)
+	}
+}
+
+type fakeHarnessAPI struct {
+	listFn     func(context.Context) (api.HarnessList, error)
+	loginFn    func(context.Context, string, api.HarnessLoginRequest) (int, api.HarnessLoginResponse, error)
+	completeFn func(context.Context, string, string, api.HarnessLoginCompleteRequest) (api.HarnessLoginResponse, error)
+	logoutFn   func(context.Context, string) error
+	refreshFn  func(context.Context, string) (api.Harness, error)
+}
+
+func (f *fakeHarnessAPI) List(ctx context.Context) (api.HarnessList, error) { return f.listFn(ctx) }
+func (f *fakeHarnessAPI) Login(ctx context.Context, h string, r api.HarnessLoginRequest) (int, api.HarnessLoginResponse, error) {
+	return f.loginFn(ctx, h, r)
+}
+func (f *fakeHarnessAPI) CompleteLogin(ctx context.Context, h, id string, r api.HarnessLoginCompleteRequest) (api.HarnessLoginResponse, error) {
+	return f.completeFn(ctx, h, id, r)
+}
+func (f *fakeHarnessAPI) Logout(ctx context.Context, h string) error { return f.logoutFn(ctx, h) }
+func (f *fakeHarnessAPI) RefreshModels(ctx context.Context, h string) (api.Harness, error) {
+	return f.refreshFn(ctx, h)
+}
+
+func TestHarnessesEndpointsGatingAndResponses(t *testing.T) {
+	// Disabled by default -> 501 CAPABILITY_UNSUPPORTED.
+	base := serve(t, engine.Config{})
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/v1/harnesses", ""},
+		{http.MethodPost, "/v1/harnesses/claude/login", `{"method":"api_key","apiKey":"sk-1"}`},
+		{http.MethodPost, "/v1/harnesses/claude/login/login_1/complete", `{"code":"c1"}`},
+		{http.MethodDelete, "/v1/harnesses/claude/auth", ""},
+		{http.MethodPost, "/v1/harnesses/claude/models/refresh", ""},
+	} {
+		res := request(t, tc.method, base+tc.path, tc.body)
+		wantError(t, res, http.StatusNotImplemented, api.CodeCapabilityUnsupported)
+	}
+
+	// Enabled via server.Harnesses + capabilities.Harnesses.
+	model := "claude-sonnet-4"
+	svc := &fakeHarnessAPI{
+		listFn: func(context.Context) (api.HarnessList, error) {
+			return api.HarnessList{Items: []api.Harness{{
+				Harness: "claude", Status: api.HarnessAuthStatusAuthenticated,
+				AuthMethods:  []api.HarnessAuthMethod{api.HarnessAuthMethodApiKey},
+				DefaultModel: &model,
+				Models:       []api.HarnessModel{{ModelID: model, Name: "Sonnet 4"}},
+			}}}, nil
+		},
+		loginFn: func(_ context.Context, h string, r api.HarnessLoginRequest) (int, api.HarnessLoginResponse, error) {
+			if r.Method == api.HarnessAuthMethodOauth {
+				return http.StatusAccepted, api.HarnessLoginResponse{Status: api.HarnessLoginStatusPending, LoginID: "login_1", AuthURL: "https://example.com"}, nil
+			}
+			return http.StatusOK, api.HarnessLoginResponse{Status: api.HarnessLoginStatusAuthenticated}, nil
+		},
+		completeFn: func(_ context.Context, _, id string, _ api.HarnessLoginCompleteRequest) (api.HarnessLoginResponse, error) {
+			if id == "expired" {
+				return api.HarnessLoginResponse{}, engine.Errorf(http.StatusGone, "LOGIN_EXPIRED", "expired")
+			}
+			return api.HarnessLoginResponse{Status: api.HarnessLoginStatusAuthenticated}, nil
+		},
+		logoutFn: func(context.Context, string) error { return nil },
+		refreshFn: func(_ context.Context, h string) (api.Harness, error) {
+			return api.Harness{Harness: h, Status: api.HarnessAuthStatusAuthenticated, Models: []api.HarnessModel{{ModelID: model, Name: "Sonnet 4"}}}, nil
+		},
+	}
+
+	a := app.New(app.Config{Token: token, Engine: engine.Config{Capabilities: engine.Capabilities{Harnesses: true}}})
+	srv := httptest.NewServer((&httpapi.Server{Engine: a.Engine, Token: token, Backend: "tars", Version: "test", Harnesses: svc}).Handler())
+	defer func() {
+		srv.CloseClientConnections()
+		srv.Close()
+		a.Close()
+	}()
+
+	res := request(t, http.MethodGet, srv.URL+"/v1/harnesses", "")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/harnesses = %d", res.StatusCode)
+	}
+
+	res = request(t, http.MethodPost, srv.URL+"/v1/harnesses/claude/login", `not-json`)
+	wantError(t, res, http.StatusBadRequest, api.CodeInvalidInput)
+
+	res = request(t, http.MethodPost, srv.URL+"/v1/harnesses/claude/login", `{"method":"api_key","apiKey":"sk-1"}`)
+	if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("direct login status=%d cache-control=%q", res.StatusCode, res.Header.Get("Cache-Control"))
+	}
+
+	res = request(t, http.MethodPost, srv.URL+"/v1/harnesses/claude/login", `{"method":"oauth"}`)
+	if res.StatusCode != http.StatusAccepted || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("oauth login status=%d cache-control=%q", res.StatusCode, res.Header.Get("Cache-Control"))
+	}
+
+	res = request(t, http.MethodPost, srv.URL+"/v1/harnesses/claude/login/login_1/complete", `{"code":"c1"}`)
+	if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("oauth complete status=%d cache-control=%q", res.StatusCode, res.Header.Get("Cache-Control"))
+	}
+
+	res = request(t, http.MethodPost, srv.URL+"/v1/harnesses/claude/login/expired/complete", `{"code":"c1"}`)
+	wantError(t, res, http.StatusGone, "LOGIN_EXPIRED")
+
+	res = request(t, http.MethodDelete, srv.URL+"/v1/harnesses/claude/auth", "")
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout status=%d", res.StatusCode)
+	}
+
+	res = request(t, http.MethodPost, srv.URL+"/v1/harnesses/claude/models/refresh", "")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("refresh status=%d", res.StatusCode)
 	}
 }

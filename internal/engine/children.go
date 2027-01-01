@@ -200,6 +200,8 @@ func (t *txn) adopt(parentID string, profile api.Profile) error {
 type SpawnRequest struct {
 	Profile        string
 	Prompt         string
+	Harness        string
+	Model          string
 	IdleTTLSeconds *int64
 	WorkspaceID    string
 	Ref            string
@@ -218,6 +220,22 @@ func (e *Engine) Spawn(ctx context.Context, c Caller, in SpawnRequest) (*Submiss
 		return nil, forbidden("This session may not spawn profile %q.", in.Profile)
 	}
 	session := map[string]any{"profile": in.Profile}
+	harnessName := strings.TrimSpace(in.Harness)
+	model := strings.TrimSpace(in.Model)
+	if parent, err := e.store.GetSession(ctx, c.SessionID); err == nil {
+		if harnessName == "" {
+			harnessName = parent.Harness
+			if model == "" {
+				model = parent.Model
+			}
+		}
+	}
+	if harnessName != "" {
+		session["harness"] = harnessName
+	}
+	if model != "" {
+		session["model"] = model
+	}
 	if in.IdleTTLSeconds != nil {
 		ttl := *in.IdleTTLSeconds
 		// A parent agent asking for more than the child's profile allows

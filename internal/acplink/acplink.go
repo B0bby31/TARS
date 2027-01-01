@@ -31,6 +31,9 @@ type Setup struct {
 	// Meta is the profile's _meta for session/new: options of the harness
 	// that ACP has no field for, such as tool restrictions. Opaque here.
 	Meta json.RawMessage
+	// Model, when non-empty, is applied after session/new or session/load via
+	// session/set_model (falling back to session/set_config_option).
+	Model string
 	// Rehydrate is the state of the link the session had before it
 	// hibernated. With it the harness is asked to load the session it had
 	// then, instead of starting a new one.
@@ -108,10 +111,12 @@ var _ engine.Link = (*Link)(nil)
 // the credentials of the replica that makes it, and the session a harness
 // made for a replica that stored nothing is not one to go on with.
 const (
-	idInitialize  = "tars-initialize"
-	idSessionNew  = "tars-session-new:"
-	idSessionLoad = "tars-session-load:"
-	idPrompt      = "tars-prompt:"
+	idInitialize      = "tars-initialize"
+	idSessionNew      = "tars-session-new:"
+	idSessionLoad     = "tars-session-load:"
+	idSetModel        = "tars-set-model:"
+	idSetConfigOption = "tars-set-config-option:"
+	idPrompt          = "tars-prompt:"
 )
 
 // state is a link between two messages, as one replica hands it to another.
@@ -350,7 +355,7 @@ func (l *Link) handshake(ctx context.Context, setup Setup, initialized <-chan re
 			l.session, l.Loaded = before.Session, true
 			l.meter = bridge.Meter{Last: before.Meter.Last}
 			l.mu.Unlock()
-			return nil
+			return l.applyModel(setup.Model, acp.NewSessionResponse{}, await)
 		case !errors.As(err, &refused):
 			return fmt.Errorf("session/load: %w", err)
 		}
@@ -370,8 +375,63 @@ func (l *Link) handshake(ctx context.Context, setup Setup, initialized <-chan re
 		return errors.New("session/new returned no session id")
 	}
 	l.session = created.SessionID
+	if err := l.applyModel(setup.Model, created, await); err != nil {
+		return err
+	}
 	if len(setup.Rehydrate) > 0 {
 		l.seed = setup.Seed
+	}
+	return nil
+}
+
+// applyModel selects model on l.session when requested and not already active.
+// It tries session/set_model first and falls back to session/set_config_option
+// when the agent reports MethodNotFound.
+func (l *Link) applyModel(model string, created acp.NewSessionResponse, await func(<-chan reply, any) error) error {
+	if model == "" {
+		return nil
+	}
+	if created.Models != nil && created.Models.CurrentModelID == model {
+		return nil
+	}
+	configID := "model"
+	for _, opt := range created.ConfigOptions {
+		if opt.Category != "model" && opt.ID != "model" {
+			continue
+		}
+		if opt.ID != "" {
+			configID = opt.ID
+		}
+		if created.Models == nil && len(opt.CurrentValue) > 0 {
+			var cur string
+			if json.Unmarshal(opt.CurrentValue, &cur) == nil && cur == model {
+				return nil
+			}
+		}
+		break
+	}
+	call := func(idPrefix, method string, params any) error {
+		id := idPrefix + ids.New("req")
+		answer := l.expect(id)
+		if err := l.conn.SendAs(id, method, params); err != nil {
+			return err
+		}
+		return await(answer, nil)
+	}
+	err := call(idSetModel, acp.MethodSessionSetModel, acp.SetModelRequest{
+		SessionID: l.session,
+		ModelID:   model,
+	})
+	var rpcErr *acp.Error
+	if errors.As(err, &rpcErr) && rpcErr.Code == acp.CodeMethodNotFound {
+		err = call(idSetConfigOption, acp.MethodSessionSetConfigOption, acp.SetConfigOptionRequest{
+			SessionID: l.session,
+			ConfigID:  configID,
+			Value:     model,
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("select model %q: %w", model, err)
 	}
 	return nil
 }

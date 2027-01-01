@@ -99,6 +99,8 @@ type noArgs struct{}
 type spawnArgs struct {
 	Profile        string `json:"profile" jsonschema:"Name of the profile to run, from list_profiles"`
 	Prompt         string `json:"prompt" jsonschema:"The task for the child, as its first user message"`
+	Harness        string `json:"harness,omitempty" jsonschema:"Harness for the child session; omitted, inherits from parent"`
+	Model          string `json:"model,omitempty" jsonschema:"Model ID for the child session; omitted, inherits from parent when using the same harness"`
 	IdleTTLSeconds *int64 `json:"idleTtlSeconds,omitempty" jsonschema:"Seconds the child stays open after a run; 0 closes it when its run ends. Capped by the profile"`
 	WorkspaceID    string `json:"workspaceId,omitempty" jsonschema:"Workspace the child works on; omitted, the default workspace if its profile takes one"`
 	Ref            string `json:"ref,omitempty" jsonschema:"Branch, tag or commit the child starts from; needs workspaceId"`
@@ -212,14 +214,20 @@ func (s *Server) server() *mcp.Server {
 	tool(server, s.log, "spawn_session", "Create a child session and start its first run with the prompt. Returns at once; use wait_for_runs for the outcome.",
 		func(ctx context.Context, c engine.Caller, a spawnArgs) (any, error) {
 			sub, err := e.Spawn(ctx, c, engine.SpawnRequest{
-				Profile: a.Profile, Prompt: a.Prompt, IdleTTLSeconds: a.IdleTTLSeconds, WorkspaceID: a.WorkspaceID, Ref: a.Ref,
+				Profile: a.Profile, Prompt: a.Prompt, Harness: a.Harness, Model: a.Model,
+				IdleTTLSeconds: a.IdleTTLSeconds, WorkspaceID: a.WorkspaceID, Ref: a.Ref,
 			})
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{
-				"sessionId": sub.Session.ID, "runId": sub.Run.ID, "sessionStatus": sub.Session.Status, "workspace": sub.Session.Workspace,
-			}, nil
+			out := map[string]any{
+				"sessionId": sub.Session.ID, "runId": sub.Run.ID, "sessionStatus": sub.Session.Status,
+				"harness": sub.Session.Harness, "workspace": sub.Session.Workspace,
+			}
+			if sub.Session.Model != "" {
+				out["model"] = sub.Session.Model
+			}
+			return out, nil
 		})
 
 	tool(server, s.log, "get_session", "Report a child's status and one of its runs (the latest unless runId is given), with the run's result and any pending interrupts.",

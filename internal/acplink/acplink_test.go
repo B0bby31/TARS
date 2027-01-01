@@ -254,3 +254,88 @@ func TestSessionMetaIsSentAsGiven(t *testing.T) {
 		}
 	}
 }
+
+func TestModelSelection(t *testing.T) {
+	runCase := func(t *testing.T, name string, loadSession bool, newResult string, setModelErr string, wantModel string, wantCalls []string, wantErr bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			toHarness, clientOut := io.Pipe()
+			clientIn, fromHarness := io.Pipe()
+			var calls []string
+			go func() {
+				dec := json.NewDecoder(toHarness)
+				for {
+					var msg struct {
+						ID     json.RawMessage `json:"id"`
+						Method string          `json:"method"`
+						Params json.RawMessage `json:"params"`
+					}
+					if dec.Decode(&msg) != nil {
+						return
+					}
+					calls = append(calls, msg.Method)
+					switch msg.Method {
+					case acp.MethodInitialize:
+						capLoad := "false"
+						if loadSession {
+							capLoad = "true"
+						}
+						_, _ = io.WriteString(fromHarness, `{"jsonrpc":"2.0","id":`+string(msg.ID)+`,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":`+capLoad+`}}}`+"\n")
+					case acp.MethodSessionNew:
+						_, _ = io.WriteString(fromHarness, `{"jsonrpc":"2.0","id":`+string(msg.ID)+`,"result":`+newResult+"}\n")
+					case acp.MethodSessionLoad:
+						_, _ = io.WriteString(fromHarness, `{"jsonrpc":"2.0","id":`+string(msg.ID)+`,"result":{}}`+"\n")
+					case acp.MethodSessionSetModel:
+						if setModelErr != "" {
+							_, _ = io.WriteString(fromHarness, `{"jsonrpc":"2.0","id":`+string(msg.ID)+`,"error":`+setModelErr+"}\n")
+						} else {
+							_, _ = io.WriteString(fromHarness, `{"jsonrpc":"2.0","id":`+string(msg.ID)+`,"result":{}}`+"\n")
+						}
+					case acp.MethodSessionSetConfigOption:
+						_, _ = io.WriteString(fromHarness, `{"jsonrpc":"2.0","id":`+string(msg.ID)+`,"result":{}}`+"\n")
+					}
+				}
+			}()
+			setup := acplink.Setup{Cwd: "/w", Model: wantModel}
+			if loadSession {
+				setup.Rehydrate = json.RawMessage(`{"session":"old-sess"}`)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			l, err := acplink.Open(ctx, acp.NewLineTransport(clientIn, clientOut, nil), setup)
+			cancel()
+			if l != nil {
+				l.Close()
+			}
+			for _, c := range []io.Closer{toHarness, clientOut, clientIn, fromHarness} {
+				_ = c.Close()
+			}
+			if wantErr && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if strings.Join(calls, ",") != strings.Join(wantCalls, ",") {
+				t.Fatalf("calls = %v, want %v", calls, wantCalls)
+			}
+		})
+	}
+
+	runCase(t, "set_model", false, `{"sessionId":"s1"}`, "", "claude-opus-4",
+		[]string{acp.MethodInitialize, acp.MethodSessionNew, acp.MethodSessionSetModel}, false)
+	runCase(t, "fallback_to_set_config_option", false,
+		`{"sessionId":"s1","configOptions":[{"id":"llm_model","category":"model","currentValue":"old"}]}`,
+		`{"code":-32601,"message":"method not found"}`, "gemini-2.5-pro",
+		[]string{acp.MethodInitialize, acp.MethodSessionNew, acp.MethodSessionSetModel, acp.MethodSessionSetConfigOption}, false)
+	runCase(t, "skip_when_current_model_matches", false,
+		`{"sessionId":"s1","models":{"currentModelId":"claude-sonnet-4"}}`, "", "claude-sonnet-4",
+		[]string{acp.MethodInitialize, acp.MethodSessionNew}, false)
+	runCase(t, "skip_when_config_current_matches", false,
+		`{"sessionId":"s1","configOptions":[{"id":"model","category":"model","currentValue":"gemini-2.5-pro"}]}`, "", "gemini-2.5-pro",
+		[]string{acp.MethodInitialize, acp.MethodSessionNew}, false)
+	runCase(t, "set_model_error_propagates", false, `{"sessionId":"s1"}`,
+		`{"code":-32602,"message":"unknown model"}`, "bad-model",
+		[]string{acp.MethodInitialize, acp.MethodSessionNew, acp.MethodSessionSetModel}, true)
+	runCase(t, "rehydrate_session_load_applies_model", true, `{}`, "", "claude-opus-4",
+		[]string{acp.MethodInitialize, acp.MethodSessionLoad, acp.MethodSessionSetModel}, false)
+}

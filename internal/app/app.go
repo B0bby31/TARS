@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -18,6 +19,9 @@ import (
 	"github.com/b0bby31/tars/internal/blob"
 	"github.com/b0bby31/tars/internal/controlmcp"
 	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/harness"
+	"github.com/b0bby31/tars/internal/harnesscreds"
+	"github.com/b0bby31/tars/internal/harnesses"
 	"github.com/b0bby31/tars/internal/httpapi"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/runtime/inprocess"
@@ -60,12 +64,21 @@ type Config struct {
 	ArtifactCaller func(ctx context.Context, r *http.Request) (string, error)
 	// Views turns live views on: nil, no session has any.
 	Views *Views
+	// Harnesses turns /v1/harnesses* and dynamic model discovery on.
+	Harnesses *Harnesses
 	// ControlURL is where agents reach this deployment's control plane:
 	// the API's address followed by controlmcp.Path. Empty, sessions get
 	// no control plane and cannot spawn. SetControlURL changes it.
 	ControlURL string
 	Stream     stream.Options
 	Logger     *slog.Logger
+}
+
+// Harnesses configures harness login and dynamic ACP model discovery.
+type Harnesses struct {
+	Broker          harnesses.BrokerClient
+	Creds           harnesscreds.Store
+	RefreshInterval time.Duration
 }
 
 // Views is what live views need: a key to sign viewer tokens with and the
@@ -121,16 +134,21 @@ type App struct {
 	// Runtime is the in-process runtime, for tests that steer it; nil when
 	// agents are local processes.
 	Runtime *inprocess.Runtime
-	local   *local.Runtime
-	store   store.Store
-	log     *slog.Logger
+	local     *local.Runtime
+	store     store.Store
+	harnesses *harnesses.Service
+	refresh   time.Duration
+	leader    func() bool
+	log       *slog.Logger
 	// synced reports whether the profiles have been listed; nil for
 	// profiles that are simply there.
 	synced   func() bool
 	draining atomic.Bool
 
-	mu         sync.Mutex
-	controlURL string
+	mu          sync.Mutex
+	controlURL  string
+	refreshStop context.CancelFunc
+	refreshWG   sync.WaitGroup
 }
 
 // SetControlURL says where agents reach the control plane, for a listener
@@ -256,12 +274,44 @@ func New(cfg Config) *App {
 			cfg.Engine.Capabilities.LiveViews = []string{engine.ViewVNC, engine.ViewTerminal}
 		}
 	}
+	if cfg.Harnesses != nil {
+		cfg.Engine.Capabilities.Harnesses = true
+	}
 	if cfg.Engine.Logger == nil {
 		cfg.Engine.Logger = cfg.Logger
 	}
-	a := &App{store: st, controlURL: cfg.ControlURL, log: cfg.Logger}
+	a := &App{store: st, controlURL: cfg.ControlURL, leader: cfg.Engine.Leader, log: cfg.Logger}
 	if a.log == nil {
 		a.log = slog.Default()
+	}
+	var harnessSvc *harnesses.Service
+	if h := cfg.Harnesses; h != nil {
+		creds := h.Creds
+		if creds == nil {
+			creds = harnesscreds.NewMemory()
+		}
+		interval := h.RefreshInterval
+		if interval <= 0 {
+			interval = time.Hour
+		}
+		harnessSvc = &harnesses.Service{
+			Store:  st,
+			Creds:  creds,
+			Broker: h.Broker,
+			Now:    cfg.Engine.Now,
+			Logger: cfg.Logger,
+		}
+		a.harnesses = harnessSvc
+		a.refresh = interval
+		if cfg.Kube != nil && cfg.Kube.HarnessCredential == nil {
+			cfg.Kube.HarnessCredential = func(ctx context.Context, name string) (*harness.Credential, error) {
+				cred, err := creds.Get(ctx, name)
+				if errors.Is(err, harnesscreds.ErrNotFound) {
+					return nil, store.ErrNotFound
+				}
+				return cred, err
+			}
+		}
 	}
 	if p, ok := profiles.(interface{ Synced() bool }); ok {
 		a.synced = p.Synced
@@ -285,7 +335,7 @@ func New(cfg Config) *App {
 		rt = a.Runtime
 	}
 	a.Engine = engine.New(st, profiles, rt, cfg.Engine)
-	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Logger: cfg.Logger}
+	api := &httpapi.Server{Engine: a.Engine, Token: cfg.Token, Backend: "tars", Version: Version, Stream: cfg.Stream, Harnesses: harnessSvc, Logger: cfg.Logger}
 	serveAttach := func(backend attach.Backend) {
 		internal.Handle("GET "+relay.AttachPath, &attach.Server{
 			Backend: waking{Backend: backend, engine: a.Engine}, Servers: a.controlServers, Attach: a.Engine.Attach, Resume: a.Engine.Checkpoint,
@@ -419,12 +469,38 @@ func (a *App) readyz(w http.ResponseWriter, r *http.Request) {
 // sent no new requests while it finishes those it has.
 func (a *App) Drain() { a.draining.Store(true) }
 
-// Start runs the engine's loops.
-func (a *App) Start() { a.Engine.Start() }
+// Start runs the engine's loops and, when configured, leader-elected
+// periodic harness model catalog refresh.
+func (a *App) Start() {
+	a.Engine.Start()
+	if a.harnesses != nil && a.refresh > 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		a.mu.Lock()
+		a.refreshStop = cancel
+		a.mu.Unlock()
+		a.refreshWG.Add(1)
+		go func() {
+			defer a.refreshWG.Done()
+			ticker := time.NewTicker(a.refresh)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if a.leader == nil || a.leader() {
+						a.harnesses.RefreshAll(ctx)
+					}
+				}
+			}
+		}()
+	}
+}
 
 // Abort ends the replica as a crash would: nothing is stored, and agents
 // are cut off without a word. Tests use it to play one out.
 func (a *App) Abort() {
+	a.stopRefresh()
 	a.Engine.Abort()
 	a.store.Close()
 }
@@ -432,10 +508,22 @@ func (a *App) Abort() {
 // Stop stops the engine and its agents. The store stays open: requests
 // still under way read and write it until Close.
 func (a *App) Stop() {
+	a.stopRefresh()
 	a.Engine.Stop()
 	if a.local != nil {
 		a.local.Close()
 	}
+}
+
+func (a *App) stopRefresh() {
+	a.mu.Lock()
+	cancel := a.refreshStop
+	a.refreshStop = nil
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.refreshWG.Wait()
 }
 
 // Close stops the engine and closes the store. Whatever serves Handler and
