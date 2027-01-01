@@ -28,9 +28,11 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/b0bby31/tars/internal/attach"
+	"github.com/b0bby31/tars/internal/harness"
 	"github.com/b0bby31/tars/internal/store"
 	"github.com/b0bby31/tars/internal/stream"
 	"github.com/b0bby31/tars/pkg/api"
+	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
 )
 
 const ns = "agent-sandboxes"
@@ -352,9 +354,9 @@ func TestSetup(t *testing.T) {
 	ctx := context.Background()
 	schemaJSON := `{"outputSchema":{"type":"object"}}`
 	ss := sessions{
-		"w": {ID: "w", Profile: "worker", ProfileSnapshot: json.RawMessage(schemaJSON),
+		"w": {ID: "w", Profile: "worker", Harness: "claude", Model: "claude-sonnet-4-6", ProfileSnapshot: json.RawMessage(schemaJSON),
 			Workspace: &api.SessionWorkspace{WorkspaceID: "ws_app", Location: "https://example.com/app.git", Ref: "main", BranchName: "tars/w-1"}},
-		"m": {ID: "m", Profile: "meta", ProfileSnapshot: json.RawMessage(`{}`)},
+		"m": {ID: "m", Profile: "meta", Harness: "agy", ProfileSnapshot: json.RawMessage(`{}`)},
 	}
 	r := newRuntime(t, ss, nil)
 	w, err := r.Setup(ctx, "w")
@@ -364,12 +366,13 @@ func TestSetup(t *testing.T) {
 	raw, _ := json.Marshal(w.ACP.MCPServers)
 	want := `[{"type":"http","name":"hands","url":"http://localhost:8000/mcp","headers":[]},` +
 		`{"name":"tars-result","command":"/usr/local/bin/tars-brain-runner","args":["result-tool"],"env":[{"name":"TARS_OUTPUT_SCHEMA","value":"{\"type\":\"object\"}"},{"name":"TARS_RESULT_SOCKET","value":"/tmp/tars-result.sock"}]}]`
-	if string(raw) != want || w.ACP.Cwd != "/workspace" || w.Start.Repository != "https://example.com/app.git" || w.Start.Ref != "main" || w.Start.Branch != "tars/w-1" {
-		t.Fatalf("worker setup: %s %+v", raw, w.Start)
+	if string(raw) != want || w.ACP.Cwd != "/workspace" || w.Start.Repository != "https://example.com/app.git" || w.Start.Ref != "main" || w.Start.Branch != "tars/w-1" ||
+		w.Start.Harness != "claude" || w.Start.Model != "claude-sonnet-4-6" || !strings.Contains(string(w.ACP.Meta), `"claudeCode"`) {
+		t.Fatalf("worker setup: %s %+v meta=%s", raw, w.Start, w.ACP.Meta)
 	}
 	m, err := r.Setup(ctx, "m")
-	if err != nil || len(m.ACP.MCPServers) != 0 || m.Start.Repository != "" {
-		t.Fatalf("meta setup: %+v %v", m, err)
+	if err != nil || len(m.ACP.MCPServers) != 0 || m.Start.Repository != "" || m.Start.Harness != "agy" || len(m.ACP.Meta) != 0 {
+		t.Fatalf("meta setup: %+v meta=%s %v", m, m.ACP.Meta, err)
 	}
 	ss["m"].Status = api.SessionStatusError
 	if _, err := r.Setup(ctx, "m"); err == nil {
@@ -1060,5 +1063,180 @@ func TestFollowKeepsCharactersWhole(t *testing.T) {
 	}
 	if !strings.Contains(sent.String(), "brain: \u20acb") {
 		t.Error("the euro sign did not arrive whole")
+	}
+}
+
+func TestHarnessCredential(t *testing.T) {
+	ctx := context.Background()
+	ss := sessions{
+		"s1": {ID: "s1", Profile: "worker", Harness: "claude", Status: api.SessionStatusStarting},
+	}
+	tk := tokens{
+		"brain-a":    tokenOf("pod-a", "uid-1", AudienceAttach),
+		"hands-a":    tokenOf("pod-a", "uid-1", AudienceWorkspace),
+		"brain-warm": podToken("pod-warm", AudienceAttach),
+		"brain-a2":   tokenOf("pod-a", "uid-2", AudienceAttach),
+		"brain-b":    podToken("pod-b", AudienceAttach),
+	}
+	claudeSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: HarnessSecretPrefix + "claude", Namespace: "agent-orchestrator"},
+		Data:       map[string][]byte{"ANTHROPIC_API_KEY": []byte("sk-ant-only\n")},
+	}
+	agySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: HarnessSecretPrefix + "agy", Namespace: "agent-orchestrator"},
+		Data:       map[string][]byte{"GEMINI_API_KEY": []byte("gem-never-leaked\n")},
+	}
+	first := sandboxPod("pod-a", "sb-a")
+	first.UID = "uid-1"
+	r := newRuntime(t, ss, tk, claudeSecret, agySecret, first, sandboxPod("pod-warm", "sb-warm"))
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sb-a")
+
+	get := func(tok string) (int, string, string) {
+		req := httptest.NewRequest(http.MethodPost, HarnessCredentialPath, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		r.ServeHarnessCredential(rec, req)
+		return rec.Code, strings.TrimSpace(rec.Body.String()), rec.Header().Get("Cache-Control")
+	}
+
+	// Wrong audience, missing token, and warm pod are refused without secrets.
+	for tok, want := range map[string]int{"hands-a": 401, "nobody": 401, "brain-warm": 403} {
+		if code, body, _ := get(tok); code != want || strings.Contains(body, "sk-ant") || strings.Contains(body, "gem-") {
+			t.Errorf("%s: %d %s, want %d", tok, code, body, want)
+		}
+	}
+	code, body, cc := get("brain-a")
+	if code != 200 || cc != "no-store" || !strings.Contains(body, "sk-ant-only") || strings.Contains(body, "gem-never-leaked") {
+		t.Fatalf("brain-a: %d cc=%q %s", code, cc, body)
+	}
+	// Second request from the same pod UID is refused.
+	if code, body, _ := get("brain-a"); code != 403 || strings.Contains(body, "sk-ant") {
+		t.Fatalf("second request: %d %s", code, body)
+	}
+
+	// Resume as a new pod UID while the old pod terminates -> 503; once gone -> 200 once.
+	pods := r.Client.CoreV1().Pods(ns)
+	leaving := metav1.Now()
+	first.DeletionTimestamp, first.Finalizers = &leaving, []string{"example.com/slow"}
+	if _, err := pods.Update(ctx, first, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pods.Create(ctx, sandboxPod("pod-b", "sb-a"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := get("brain-b"); code != 503 {
+		t.Fatalf("while old pod terminates: %d", code)
+	}
+	if err := pods.Delete(ctx, "pod-a", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := get("brain-b"); code != 200 {
+		t.Fatalf("successor pod after old pod gone: %d", code)
+	}
+	if code, _, _ := get("brain-b"); code != 403 {
+		t.Fatalf("successor pod second request: %d", code)
+	}
+}
+
+func TestHarnessCredentialIssuedOnceConcurrently(t *testing.T) {
+	ctx := context.Background()
+	const requests = 8
+	ss := sessions{"s1": {ID: "s1", Profile: "worker", Harness: "claude", Status: api.SessionStatusStarting}}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: HarnessSecretPrefix + "claude", Namespace: "agent-orchestrator"},
+		Data:       map[string][]byte{"ANTHROPIC_API_KEY": []byte("sk-race")},
+	}
+	r := newRuntime(t, ss, tokens{"brain-a": podToken("pod-a", AudienceAttach)}, secret, sandboxPod("pod-a", "sb-a"))
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sb-a")
+	r.Sessions = &reading{sessions: ss, all: make(chan struct{}), want: requests}
+	codes := make(chan int, requests)
+	for range requests {
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, HarnessCredentialPath, nil)
+			req.Header.Set("Authorization", "Bearer brain-a")
+			rec := httptest.NewRecorder()
+			r.ServeHarnessCredential(rec, req)
+			codes <- rec.Code
+		}()
+	}
+	okCount := 0
+	for range requests {
+		if <-codes == http.StatusOK {
+			okCount++
+		}
+	}
+	if okCount != 1 {
+		t.Fatalf("expected strictly 1 OK response, got %d", okCount)
+	}
+}
+
+func TestSessionBundle(t *testing.T) {
+	ctx := context.Background()
+	ss := sessions{"s1": {ID: "s1", Profile: "worker", Harness: "agy", Status: api.SessionStatusStarting}}
+	tk := tokens{
+		"brain-a":    podToken("pod-a", AudienceAttach),
+		"hands-a":    podToken("pod-a", AudienceWorkspace),
+		"brain-warm": podToken("pod-warm", AudienceAttach),
+	}
+	r := newRuntime(t, ss, tk, sandboxPod("pod-a", "sb-a"), sandboxPod("pod-warm", "sb-warm"))
+	tr := true
+	r.Sandboxes = func(profile string) (Sandbox, bool) {
+		if profile != "worker" {
+			return Sandbox{}, false
+		}
+		return Sandbox{
+			WarmPool:     "tars-worker",
+			Hands:        true,
+			PolicyFrom:   &v1alpha1.PolicyFromRef{SkillPackRef: "local-policies", Path: "policies/worker.md"},
+			Skills:       []v1alpha1.SkillRef{{SkillPackRef: "core", Path: "skills/sec"}, {SkillPackRef: "core", Path: "rules/ro.md"}},
+			Capabilities: v1alpha1.ProfileCapabilities{WorkspaceRead: &tr},
+		}, true
+	}
+	r.SkillPackFiles = func(_ context.Context, pack string) (map[string][]byte, error) {
+		switch pack {
+		case "local-policies":
+			return map[string][]byte{"policies--worker.md": []byte("# Worker Policy")}, nil
+		case "core":
+			return map[string][]byte{
+				"skills/sec/SKILL.md": []byte("# Sec"),
+				"rules/ro.md":         []byte("# RO"),
+			}, nil
+		}
+		return nil, store.ErrNotFound
+	}
+	if err := r.Provision(ctx, ss["s1"]); err != nil {
+		t.Fatal(err)
+	}
+	bind(t, r, "s1", "sb-a")
+
+	get := func(tok string) (int, []byte) {
+		req := httptest.NewRequest(http.MethodPost, SessionBundlePath, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		r.ServeSessionBundle(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+	if code, _ := get("hands-a"); code != 401 {
+		t.Fatalf("hands token: %d", code)
+	}
+	if code, _ := get("brain-warm"); code != 403 {
+		t.Fatalf("warm pod: %d", code)
+	}
+	code, raw := get("brain-a")
+	if code != 200 {
+		t.Fatalf("brain-a: %d %s", code, raw)
+	}
+	var got harness.SessionBundle
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Policy != "# Worker Policy" || !got.Capabilities.WorkspaceRead || len(got.Skills) != 1 || len(got.Rules) != 1 {
+		t.Fatalf("unexpected bundle: %+v", got)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"reflect"
 	"sort"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/b0bby31/tars/internal/acp"
 	"github.com/b0bby31/tars/internal/acplink"
 	"github.com/b0bby31/tars/internal/attach"
+	"github.com/b0bby31/tars/internal/harness"
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/internal/store"
@@ -60,8 +62,14 @@ const (
 	AudienceAttach    = "tars-attach"
 	AudienceWorkspace = "tars-workspace-token"
 
-	// WorkspaceTokenPath is served on the internal port.
-	WorkspaceTokenPath = "/internal/workspace-token"
+	// WorkspaceTokenPath, HarnessCredentialPath, and SessionBundlePath are
+	// served on the internal port.
+	WorkspaceTokenPath    = "/internal/workspace-token"
+	HarnessCredentialPath = "/internal/harness-credential"
+	SessionBundlePath     = "/internal/session-bundle"
+
+	// HarnessSecretPrefix prefixes per-harness credential Secrets in SecretNamespace.
+	HarnessSecretPrefix = "tars-harness-cred-"
 
 	// Paths inside the Brain container, fixed by the sandbox template.
 	WorkspaceDir = "/workspace"
@@ -79,6 +87,10 @@ const (
 	// Session.runtime keys naming the pod that has the repository token.
 	issuedTo    = "workspaceTokenIssuedTo"
 	issuedToUID = "workspaceTokenIssuedToUID"
+
+	// Session.runtime keys naming the pod that has the harness credential.
+	credIssuedTo    = "harnessCredIssuedTo"
+	credIssuedToUID = "harnessCredIssuedToUID"
 )
 
 // Sessions is what the runtime needs from the engine and its store.
@@ -119,6 +131,12 @@ type Runtime struct {
 	// whose "token" key is its repository token.
 	WorkspaceSecrets map[string]string
 	SecretNamespace  string
+	// HarnessCredential, when set, resolves the credential for harnessName.
+	// When nil, the runtime reads Secret tars-harness-cred-<harnessName> in
+	// SecretNamespace.
+	HarnessCredential func(ctx context.Context, harnessName string) (*harness.Credential, error)
+	// SkillPackFiles, when set, resolves ConfigMap-backed files for packName.
+	SkillPackFiles func(ctx context.Context, packName string) (map[string][]byte, error)
 	// Grace is how long after a session's lifetime limit its sandbox is
 	// shut down regardless. Zero means ten minutes.
 	Grace   time.Duration
@@ -138,6 +156,10 @@ type Sandbox struct {
 	Hands bool
 	// Policy is the profile's harness-agnostic standing instructions.
 	Policy string
+	// PolicyFrom loads policy from a SkillPack when Policy is empty.
+	PolicyFrom *v1alpha1.PolicyFromRef
+	// Skills lists SkillPack entries staged into the Brain on claim.
+	Skills []v1alpha1.SkillRef
 	// Capabilities are the profile's harness-agnostic tool restrictions.
 	Capabilities v1alpha1.ProfileCapabilities
 }
@@ -439,7 +461,18 @@ func (r *Runtime) Setup(ctx context.Context, sessionID string) (attach.Setup, er
 	}
 	_ = json.Unmarshal(s.ProfileSnapshot, &profile)
 
-	out := attach.Setup{ACP: acplink.Setup{Cwd: WorkspaceDir, ClientVersion: r.Version}}
+	out := attach.Setup{
+		Start: relay.Start{Harness: s.Harness, Model: s.Model},
+		ACP:   acplink.Setup{Cwd: WorkspaceDir, ClientVersion: r.Version},
+	}
+	bundle := harness.SessionBundle{
+		Profile:      s.Profile,
+		Policy:       sandbox.Policy,
+		Capabilities: resolvedCapabilities(sandbox),
+	}
+	if meta := harness.BuildSessionMeta(s.Harness, bundle); len(meta) > 0 {
+		out.ACP.Meta = meta
+	}
 	if sandbox.Hands {
 		out.ACP.MCPServers = append(out.ACP.MCPServers, acp.MCPServer{Type: "http", Name: "hands", URL: HandsURL})
 	}
@@ -453,7 +486,9 @@ func (r *Runtime) Setup(ctx context.Context, sessionID string) (attach.Setup, er
 		})
 	}
 	if w := s.Workspace; w != nil && sandbox.Hands {
-		out.Start = relay.Start{Repository: w.Location, Ref: w.Ref, Branch: w.BranchName}
+		out.Start.Repository = w.Location
+		out.Start.Ref = w.Ref
+		out.Start.Branch = w.BranchName
 	}
 	return out, nil
 }
@@ -566,6 +601,259 @@ func (r *Runtime) WorkspaceToken(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
+}
+
+// ServeHarnessCredential serves only the calling session's chosen harness
+// credential to the Brain container, at most once per pod UID.
+func (r *Runtime) ServeHarnessCredential(w http.ResponseWriter, req *http.Request) {
+	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
+	defer cancel()
+	refuse := func(status int, why string, err error) {
+		r.log().Warn("harness credential refused", "reason", why, "error", err)
+		http.Error(w, why, status)
+	}
+	later := func(err error) {
+		w.Header().Set("Retry-After", attach.RetryAfter)
+		refuse(http.StatusServiceUnavailable, "unavailable", err)
+	}
+	pod, err := r.pod(ctx, req, AudienceAttach)
+	if errors.Is(err, attach.ErrUnavailable) {
+		later(err)
+		return
+	}
+	if err != nil {
+		refuse(http.StatusUnauthorized, "unauthorized", err)
+		return
+	}
+	sessionID, err := r.sessionOf(ctx, pod)
+	if errors.Is(err, attach.ErrUnavailable) {
+		later(err)
+		return
+	}
+	if err != nil || sessionID == "" {
+		refuse(http.StatusForbidden, "this sandbox belongs to no session", err)
+		return
+	}
+	s, err := r.Sessions.GetSession(ctx, sessionID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		later(err)
+		return
+	}
+	if err != nil || s.Status == api.SessionStatusClosed || s.Status == api.SessionStatusError {
+		refuse(http.StatusForbidden, "the session is over", err)
+		return
+	}
+	if s.Harness == "" {
+		refuse(http.StatusNotFound, "the session has no harness", nil)
+		return
+	}
+	had := map[string]any{credIssuedTo: s.Runtime[credIssuedTo], credIssuedToUID: s.Runtime[credIssuedToUID]}
+	if had[credIssuedTo] != nil {
+		again, leaving, err := r.successor(ctx, pod, had[credIssuedTo], had[credIssuedToUID])
+		if err != nil {
+			later(err)
+			return
+		}
+		if leaving {
+			w.Header().Set("Retry-After", "2")
+			refuse(http.StatusServiceUnavailable, "the pod that has the credential is still terminating", nil)
+			return
+		}
+		if !again {
+			refuse(http.StatusForbidden, "the credential was already issued", nil)
+			return
+		}
+	}
+	cred, err := r.loadHarnessCredential(ctx, s.Harness)
+	if errors.Is(err, store.ErrNotFound) || apierrors.IsNotFound(err) {
+		refuse(http.StatusNotFound, "no credential is stored for this harness", nil)
+		return
+	}
+	if err != nil {
+		refuse(http.StatusInternalServerError, "the harness credential is unavailable", nil)
+		return
+	}
+	if cred.Harness == "" {
+		cred.Harness = s.Harness
+	}
+	issued, err := r.Sessions.AnnotateIf(ctx, sessionID, had, map[string]any{credIssuedTo: pod.Name, credIssuedToUID: string(pod.UID)})
+	if err != nil {
+		refuse(http.StatusInternalServerError, "could not record the issue", err)
+		return
+	}
+	if !issued {
+		refuse(http.StatusForbidden, "the credential was already issued", nil)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(cred)
+}
+
+func (r *Runtime) loadHarnessCredential(ctx context.Context, harnessName string) (*harness.Credential, error) {
+	if r.HarnessCredential != nil {
+		return r.HarnessCredential(ctx, harnessName)
+	}
+	secret, err := r.Client.CoreV1().Secrets(r.SecretNamespace).Get(ctx, HarnessSecretPrefix+harnessName, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if raw, ok := secret.Data["credential.json"]; ok && len(raw) > 0 {
+		var cred harness.Credential
+		if err := json.Unmarshal(raw, &cred); err != nil {
+			return nil, fmt.Errorf("decode credential.json: %w", err)
+		}
+		if cred.Harness == "" {
+			cred.Harness = harnessName
+		}
+		return &cred, nil
+	}
+	if bundle, ok := secret.Data["oauth-seed.tar.gz"]; ok && len(bundle) > 0 {
+		return &harness.Credential{Harness: harnessName, OAuthBundle: bundle}, nil
+	}
+	env := make(map[string]string, len(secret.Data))
+	for k, v := range secret.Data {
+		env[k] = strings.TrimSpace(string(v))
+	}
+	return &harness.Credential{Harness: harnessName, Env: env}, nil
+}
+
+// ServeSessionBundle serves the calling session's resolved policy,
+// harness-agnostic capabilities, and ConfigMap-backed skills/rules to the
+// Brain container.
+func (r *Runtime) ServeSessionBundle(w http.ResponseWriter, req *http.Request) {
+	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
+	defer cancel()
+	refuse := func(status int, why string, err error) {
+		r.log().Warn("session bundle refused", "reason", why, "error", err)
+		http.Error(w, why, status)
+	}
+	later := func(err error) {
+		w.Header().Set("Retry-After", attach.RetryAfter)
+		refuse(http.StatusServiceUnavailable, "unavailable", err)
+	}
+	pod, err := r.pod(ctx, req, AudienceAttach)
+	if errors.Is(err, attach.ErrUnavailable) {
+		later(err)
+		return
+	}
+	if err != nil {
+		refuse(http.StatusUnauthorized, "unauthorized", err)
+		return
+	}
+	sessionID, err := r.sessionOf(ctx, pod)
+	if errors.Is(err, attach.ErrUnavailable) {
+		later(err)
+		return
+	}
+	if err != nil || sessionID == "" {
+		refuse(http.StatusForbidden, "this sandbox belongs to no session", err)
+		return
+	}
+	s, err := r.Sessions.GetSession(ctx, sessionID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		later(err)
+		return
+	}
+	if err != nil || s.Status == api.SessionStatusClosed || s.Status == api.SessionStatusError {
+		refuse(http.StatusForbidden, "the session is over", err)
+		return
+	}
+	sandbox, ok := r.Sandboxes(s.Profile)
+	if !ok {
+		refuse(http.StatusNotFound, "profile is not known", nil)
+		return
+	}
+	bundle := harness.SessionBundle{
+		Profile:      s.Profile,
+		Policy:       sandbox.Policy,
+		Capabilities: resolvedCapabilities(sandbox),
+	}
+	packs := map[string]map[string][]byte{}
+	getPack := func(name string) (map[string][]byte, error) {
+		if files, ok := packs[name]; ok {
+			return files, nil
+		}
+		if r.SkillPackFiles == nil {
+			return nil, fmt.Errorf("skill pack resolver is not configured")
+		}
+		files, err := r.SkillPackFiles(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		packs[name] = files
+		return files, nil
+	}
+	if bundle.Policy == "" && sandbox.PolicyFrom != nil {
+		files, err := getPack(sandbox.PolicyFrom.SkillPackRef)
+		if err != nil {
+			refuse(http.StatusInternalServerError, "could not load policyFrom skill pack", err)
+			return
+		}
+		if data, ok := lookupPackFile(files, sandbox.PolicyFrom.Path); ok {
+			bundle.Policy = string(data)
+		} else {
+			refuse(http.StatusNotFound, "policyFrom file not found in skill pack", nil)
+			return
+		}
+	}
+	for _, ref := range sandbox.Skills {
+		files, err := getPack(ref.SkillPackRef)
+		if err != nil {
+			refuse(http.StatusInternalServerError, "could not load skill pack", err)
+			return
+		}
+		clean := path.Clean(strings.Trim(ref.Path, "/"))
+		isRule := strings.HasPrefix(clean, "rules/")
+		if data, ok := lookupPackFile(files, clean); ok {
+			if isRule {
+				bundle.Rules = append(bundle.Rules, harness.BundleFile{Path: path.Base(clean), Content: data})
+			} else {
+				name := path.Base(clean)
+				if name == "SKILL.md" {
+					name = path.Base(path.Dir(clean))
+				}
+				bundle.Skills = append(bundle.Skills, harness.BundleFile{Path: name + "/SKILL.md", Content: data})
+			}
+			continue
+		}
+		// Match directory prefix (literal "/" or ConfigMap "--" flattened).
+		flat := strings.ReplaceAll(clean, "/", "--")
+		for k, data := range files {
+			switch {
+			case strings.HasPrefix(k, clean+"/"):
+				rel := strings.TrimPrefix(k, clean+"/")
+				target := path.Base(clean) + "/" + rel
+				if isRule {
+					bundle.Rules = append(bundle.Rules, harness.BundleFile{Path: rel, Content: data})
+				} else {
+					bundle.Skills = append(bundle.Skills, harness.BundleFile{Path: target, Content: data})
+				}
+			case strings.HasPrefix(k, flat+"--"):
+				rel := strings.ReplaceAll(strings.TrimPrefix(k, flat+"--"), "--", "/")
+				if isRule {
+					bundle.Rules = append(bundle.Rules, harness.BundleFile{Path: rel, Content: data})
+				} else {
+					bundle.Skills = append(bundle.Skills, harness.BundleFile{Path: path.Base(clean) + "/" + rel, Content: data})
+				}
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(bundle)
+}
+
+func lookupPackFile(files map[string][]byte, p string) ([]byte, bool) {
+	clean := path.Clean(strings.Trim(p, "/"))
+	if data, ok := files[clean]; ok {
+		return data, true
+	}
+	flat := strings.ReplaceAll(clean, "/", "--")
+	if data, ok := files[flat]; ok {
+		return data, true
+	}
+	return nil, false
 }
 
 // successor reports whether a pod may have the token that went to another

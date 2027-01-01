@@ -34,12 +34,14 @@ type Frame struct {
 	LastAckedSeq *int64 `json:"lastAckedSeq,omitempty"`
 }
 
-// Start describes the workspace a session works in. All of it is empty for
-// a session with no repository.
+// Start describes the workspace and harness a session runs with. Repository
+// fields are empty for a session with no repository.
 type Start struct {
 	Repository string `json:"repository,omitempty"`
 	Ref        string `json:"ref,omitempty"`
 	Branch     string `json:"branch,omitempty"`
+	Harness    string `json:"harness,omitempty"`
+	Model      string `json:"model,omitempty"`
 }
 
 // Version is the envelope version this code speaks.

@@ -35,7 +35,11 @@ type Runner struct {
 	// at every dial, since a projected token is rotated.
 	Token func() (string, error)
 	// Harness is the command that speaks ACP on its standard streams.
+	// Optional when Resolve is set.
 	Harness []string
+	// Resolve, when set, selects and stages the harness at claim time and
+	// returns its launch command and sanitized environment.
+	Resolve func(ctx context.Context, start Start) (cmd []string, env []string, err error)
 	// Dir is the workspace, where the harness runs.
 	Dir string
 	// Env is the harness's environment; nil means this process's.
@@ -136,8 +140,8 @@ type run struct {
 // no orchestrator can be reached any more, or ctx is done. It always
 // returns an error saying which.
 func (r *Runner) Run(ctx context.Context) error {
-	if len(r.Harness) == 0 {
-		return errors.New("relay: no harness command")
+	if len(r.Harness) == 0 && r.Resolve == nil {
+		return errors.New("relay: no harness command or resolver")
 	}
 	s := &run{r: r, log: r.Logger, seen: map[string]struct{}{}, exited: make(chan struct{}), gone: make(chan struct{})}
 	if s.log == nil {
@@ -487,12 +491,25 @@ func (s *run) start(start Start) {
 				return
 			}
 		}
-		s.end(s.runHarness())
+		cmd, env := s.r.Harness, s.r.Env
+		if s.r.Resolve != nil {
+			var err error
+			cmd, env, err = s.r.Resolve(s.ctx, start)
+			if err != nil {
+				s.end(fmt.Errorf("resolve harness: %w", err))
+				return
+			}
+			if len(cmd) == 0 {
+				s.end(errors.New("resolve harness: empty command"))
+				return
+			}
+		}
+		s.end(s.runHarness(cmd, env))
 	}()
 }
 
 // runHarness starts the harness and reads it until it ends.
-func (s *run) runHarness() error {
+func (s *run) runHarness(harnessCmd, harnessEnv []string) error {
 	r := s.r
 	// The socket is there before anything that could look for it.
 	if r.ResultSocket != "" {
@@ -504,8 +521,8 @@ func (s *run) runHarness() error {
 			return fmt.Errorf("listen for results: %w", err)
 		}
 	}
-	cmd := exec.Command(r.Harness[0], r.Harness[1:]...)
-	cmd.Dir, cmd.Env = r.Dir, r.Env
+	cmd := exec.Command(harnessCmd[0], harnessCmd[1:]...)
+	cmd.Dir, cmd.Env = r.Dir, harnessEnv
 	cmd.Stderr = r.Stderr
 	if cmd.Stderr == nil {
 		cmd.Stderr = os.Stderr
@@ -531,7 +548,7 @@ func (s *run) runHarness() error {
 	if err != nil {
 		return fmt.Errorf("start the harness: %w", err)
 	}
-	s.log.Info("harness started", "command", r.Harness[0], "pid", cmd.Process.Pid)
+	s.log.Info("harness started", "command", harnessCmd[0], "pid", cmd.Process.Pid)
 	group := -cmd.Process.Pid
 	reaped := make(chan struct{})
 	var exit error

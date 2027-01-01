@@ -19,7 +19,6 @@ import (
 	"github.com/b0bby31/tars/internal/relay"
 	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/pkg/apis/tars/v1alpha1"
-	"github.com/b0bby31/tars/pkg/contract"
 )
 
 // documents reads a multi-document manifest under deploy.
@@ -409,77 +408,12 @@ func TestHibernationManifests(t *testing.T) {
 	}
 }
 
-// TestAgyManifests: the agy pool seeds the Brain's home in an init
-// container that alone mounts the login, the profile's configuration is
-// one the runner accepts, and the image's settings name the MCP servers a
-// session is given.
-func TestAgyManifests(t *testing.T) {
-	docs := documents(t, "agy/agy.yaml")
-	kinds := map[string]map[string]any{}
-	for _, doc := range docs {
-		kinds[doc["kind"].(string)+"/"+dig(doc, "metadata", "name").(string)] = doc
-	}
-	profile := kinds["AgentProfile/agy"]
-	pool, _ := dig(profile, "spec", "sandbox", "warmPool").(string)
-	template, _ := dig(kinds["SandboxWarmPool/"+pool], "spec", "sandboxTemplateRef", "name").(string)
-	pod := dig(kinds["SandboxTemplate/"+template], "spec", "podTemplate", "spec")
-	if dig(profile, "spec", "brain", "harness") != "agy" || pod == nil {
-		t.Fatalf("profile %v, pool %q, template %q", dig(profile, "spec"), pool, template)
-	}
-	mounts := func(c map[string]any) map[string]string {
-		out := map[string]string{}
-		for _, m := range c["volumeMounts"].([]any) {
-			out[m.(map[string]any)["name"].(string)] = m.(map[string]any)["mountPath"].(string)
-		}
-		return out
-	}
-	seed := named(dig(pod, "initContainers"), "seed-home")
-	brain := named(dig(pod, "containers"), "brain")
-	handsC := named(dig(pod, "containers"), "hands")
-	if seed == nil || brain == nil || handsC == nil {
-		t.Fatalf("containers: %v", pod)
-	}
-	if seed["image"] != brain["image"] || seed["image"] != dig(profile, "spec", "brain", "image") || fmt.Sprint(seed["args"]) != "[seed-home]" {
-		t.Errorf("seed-home runs %v %v, the brain %v", seed["image"], seed["args"], brain["image"])
-	}
-	// The runner's defaults: its home, the bundle and the profile's files.
-	if m := mounts(seed); m["brain-home"] != "/home/brain" || m["oauth-seed"] != "/oauth-seed" || m["profile-cfg"] != contract.ProfileCfgDir {
-		t.Errorf("seed-home mounts %v", m)
-	}
-	if m := mounts(brain); m["brain-home"] != "/home/brain" || m["oauth-seed"] != "" || brain["envFrom"] != nil {
-		t.Errorf("the brain mounts %v and reads its environment from %v", m, brain["envFrom"])
-	}
-	if m := mounts(handsC); m["brain-home"] != "" || m["oauth-seed"] != "" || m["profile-cfg"] != "" {
-		t.Errorf("Hands mounts %v", m)
-	}
-	for _, c := range []map[string]any{seed, brain} {
-		sc := c["securityContext"].(map[string]any)
-		if sc["readOnlyRootFilesystem"] != true || sc["allowPrivilegeEscalation"] != false || sc["runAsUser"] != float64(65532) {
-			t.Errorf("%v: security context %v", c["name"], sc)
-		}
-	}
-
-	files, _ := dig(kinds["ConfigMap/tars-agy-profile"], "data").(map[string]any)
-	var caps contract.Capabilities
-	raw, _ := files[contract.CapabilitiesFile].(string)
-	if err := contract.DecodeObject([]byte(raw), &caps, true); err != nil {
-		t.Fatalf("%s: %v", contract.CapabilitiesFile, err)
-	}
-	if err := caps.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if policy, _ := files[contract.PolicyFile].(string); strings.TrimSpace(policy) == "" {
-		t.Errorf("no %s", contract.PolicyFile)
-	}
-	for name := range files {
-		if name != contract.CapabilitiesFile && name != contract.PolicyFile && name != contract.SkillsFile {
-			t.Errorf("the runner reads no %s", name)
-		}
-	}
-
-	// The image: what it allows without asking is reading and the MCP
-	// servers a session gets; running and writing are denied outright.
-	rawSettings, err := os.ReadFile(filepath.Join("..", "..", "..", "build", "agy-brain", "settings.json"))
+// TestUnifiedBrainImage checks the unified session-brain image ships both
+// harnesses, keeps the agy lockdown settings in sync with session MCP server
+// names, defaults to runtime harness selection (CMD ["relay"]), and preserves
+// the e2e stage.
+func TestUnifiedBrainImage(t *testing.T) {
+	rawSettings, err := os.ReadFile(filepath.Join("..", "..", "..", "build", "session-brain", "settings.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,16 +439,22 @@ func TestAgyManifests(t *testing.T) {
 	if settings.AllowNonWorkspaceAccess == nil || *settings.AllowNonWorkspaceAccess {
 		t.Error("the image lets the harness out of the workspace")
 	}
-	dockerfile, err := os.ReadFile(filepath.Join("..", "..", "..", "build", "agy-brain.Dockerfile"))
+	dockerfile, err := os.ReadFile(filepath.Join("..", "..", "..", "build", "session-brain.Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range []string{
 		`HOME="/home/brain"`,
-		`CMD ["relay", "/usr/local/bin/agy", "--settings", "/home/brain/.gemini/antigravity-cli/settings.json", "acp", "--disable-telemetry"]`,
+		`BRAIN_SETTINGS_FILE="/app/settings.json"`,
+		`BRAIN_AGY_BIN="/usr/local/bin/agy"`,
+		`BRAIN_CLAUDE_BIN="/usr/local/bin/claude-agent-acp"`,
+		`FROM runtime-base AS e2e`,
+		`CMD ["relay", "/usr/local/bin/tars-fake-harness"]`,
+		`FROM runtime-base AS unified`,
+		`CMD ["relay"]`,
 	} {
 		if !strings.Contains(string(dockerfile), line) {
-			t.Errorf("the image has no %s", line)
+			t.Errorf("session-brain.Dockerfile missing %s", line)
 		}
 	}
 }
@@ -525,7 +465,7 @@ func TestAgyManifests(t *testing.T) {
 // instead let the kubelet probe Hands.
 func TestSandboxNetworkPolicies(t *testing.T) {
 	templates := 0
-	for _, file := range []string{"sandboxes/sandboxes.yaml", "views/views.yaml", "hibernation/hibernation.yaml", "agy/agy.yaml"} {
+	for _, file := range []string{"sandboxes/sandboxes.yaml", "views/views.yaml", "hibernation/hibernation.yaml"} {
 		for _, doc := range documents(t, file) {
 			if doc["kind"] != "SandboxTemplate" {
 				continue
@@ -545,7 +485,7 @@ func TestSandboxNetworkPolicies(t *testing.T) {
 			}
 		}
 	}
-	if templates != 6 {
+	if templates != 5 {
 		t.Errorf("%d sandbox templates", templates)
 	}
 	// The e2e cluster has no Cilium: there the policy is managed, with rules.

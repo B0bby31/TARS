@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/b0bby31/tars/internal/engine"
+	"github.com/b0bby31/tars/internal/harness"
 	"github.com/b0bby31/tars/internal/resulttool"
 	"github.com/b0bby31/tars/pkg/agui"
 	"github.com/b0bby31/tars/pkg/api"
@@ -128,8 +129,10 @@ func (p *Profiles) Sandbox(name string) (Sandbox, bool) {
 
 func sandboxOf(spec *v1alpha1.AgentProfile) Sandbox {
 	out := Sandbox{
-		Hands:  spec.Spec.Hands.Provider != "none",
-		Policy: spec.Spec.Policy,
+		Hands:      spec.Spec.Hands.Provider != "none",
+		Policy:     spec.Spec.Policy,
+		PolicyFrom: spec.Spec.PolicyFrom,
+		Skills:     append([]v1alpha1.SkillRef(nil), spec.Spec.Skills...),
 	}
 	if spec.Spec.Sandbox != nil {
 		out.WarmPool = spec.Spec.Sandbox.WarmPool
@@ -138,6 +141,20 @@ func sandboxOf(spec *v1alpha1.AgentProfile) Sandbox {
 		out.Capabilities = *spec.Spec.Capabilities
 	}
 	return out
+}
+
+func resolvedCapabilities(s Sandbox) harness.Capabilities {
+	caps := harness.Capabilities{WorkspaceRead: s.Hands}
+	if s.Capabilities.WorkspaceRead != nil {
+		caps.WorkspaceRead = *s.Capabilities.WorkspaceRead
+	}
+	if s.Capabilities.WebTools != nil {
+		caps.WebTools = *s.Capabilities.WebTools
+	}
+	if s.Capabilities.SlashCommands != nil {
+		caps.SlashCommands = *s.Capabilities.SlashCommands
+	}
+	return caps
 }
 
 // ResolvesChildInterrupts implements engine.ChildInterruptPolicy.

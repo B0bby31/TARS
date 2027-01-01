@@ -64,9 +64,6 @@ jobs:
           - name: tars-orchestrator
             dockerfile: build/orchestrator.Dockerfile
             needs_qemu: false
-          - name: agy-brain
-            dockerfile: build/agy-brain.Dockerfile
-            needs_qemu: false
           - name: tars-hands
             dockerfile: build/tars-hands.Dockerfile
             needs_qemu: true

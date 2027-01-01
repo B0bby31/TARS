@@ -11,27 +11,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/b0bby31/tars/internal/harness"
 	"github.com/b0bby31/tars/internal/resulttool"
-	"github.com/b0bby31/tars/pkg/contract"
 )
 
 const (
-	defaultHomeDir      = "/home/brain"
-	defaultOAuthSeedDir = "/oauth-seed"
-	defaultSettingsFile = "/app/settings.json"
-	defaultAgyBin       = "/usr/local/bin/agy"
+	defaultHomeDir = "/home/brain"
+	defaultAgyBin  = harness.DefaultAgyBin
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <seed-home|auth|relay|result-tool>")
+		fmt.Fprintln(os.Stderr, "usage: tars-brain-runner <relay|result-tool|auth>")
 		os.Exit(2)
 	}
 
 	var err error
 	switch os.Args[1] {
-	case "seed-home":
-		err = runSeedHome()
 	case "auth":
 		err = runAgyAuth()
 	case "relay":
@@ -39,7 +35,7 @@ func main() {
 	case "result-tool":
 		err = resulttool.Main(context.Background())
 	default:
-		err = fmt.Errorf("unknown subcommand %q (expected seed-home, auth, relay or result-tool)", os.Args[1])
+		err = fmt.Errorf("unknown subcommand %q (expected relay, result-tool or auth)", os.Args[1])
 	}
 
 	if err != nil {
@@ -53,17 +49,6 @@ func envOrDefault(key, fallback string) string {
 		return val
 	}
 	return fallback
-}
-
-func runSeedHome() error {
-	return seedHome(seedConfig{
-		HomeDir:       envOrDefault("HOME", defaultHomeDir),
-		OAuthSeedDir:  envOrDefault("OAUTH_SEED_DIR", defaultOAuthSeedDir),
-		ProfileCfgDir: envOrDefault("PROFILE_CFG_DIR", contract.ProfileCfgDir),
-		SkillPacksDir: envOrDefault("SKILL_PACKS_DIR", contract.SkillPacksDir),
-		SettingsFile:  envOrDefault("BRAIN_SETTINGS_FILE", defaultSettingsFile),
-		AgyBin:        envOrDefault("BRAIN_AGY_BIN", defaultAgyBin),
-	})
 }
 
 func runAgyAuth() error {

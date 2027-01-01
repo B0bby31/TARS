@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/b0bby31/tars/internal/harness"
 )
 
 const (
@@ -154,7 +156,7 @@ func leadsOutside(homeDir, path string) bool {
 		return !errors.Is(err, fs.ErrNotExist)
 	}
 	home, err := filepath.EvalSymlinks(homeDir)
-	return err != nil || !isWithinRoot(home, resolved)
+	return err != nil || !harness.IsWithinRoot(home, resolved)
 }
 
 func packOAuthTarGz(homeDir string) ([]byte, error) {
@@ -210,7 +212,7 @@ func packOAuthTarGz(homeDir string) ([]byte, error) {
 			// seed-home refuses a bundle with a link that leads out of
 			// the home, and what such a link points at is not in the
 			// bundle anyway.
-			if validateSymlinkTarget(homeDir, path, target) != nil || leadsOutside(homeDir, path) {
+			if harness.ValidateSymlinkTarget(homeDir, path, target) != nil || leadsOutside(homeDir, path) {
 				fmt.Fprintf(os.Stderr, "skipping %s: a link to outside %s\n", slashRel, homeDir)
 				return nil
 			}

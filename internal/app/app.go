@@ -301,6 +301,8 @@ func New(cfg Config) *App {
 		k.Sessions = sessions{engine: a.Engine, store: st}
 		serveAttach(k)
 		internal.HandleFunc("POST "+kube.WorkspaceTokenPath, k.WorkspaceToken)
+		internal.HandleFunc("POST "+kube.HarnessCredentialPath, k.ServeHarnessCredential)
+		internal.HandleFunc("POST "+kube.SessionBundlePath, k.ServeSessionBundle)
 		api.Logs = k.Logs
 	default:
 		a.Runtime.Attach = a.Engine.Attach
